@@ -1,0 +1,1677 @@
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index bd3639b..e926bf1 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -64,6 +64,7 @@ export type AuditChart = {
+     query_flag: boolean
+     query_text: string | null
+     auditor_notes: string | null
++    flagged?: boolean
+   } | null
+ }
+ 
+@@ -79,6 +80,18 @@ export type AuditSessionData = {
+   form?: FormSpec
+   charts: AuditChart[]
+   results?: AuditResultRow[]
++  /** The configured pass line; sent with results. */
++  pass_threshold?: number
++  summary?: AuditSummary | null
++}
++
++/** One line of an auditor's own results: an error they missed, a correction
++ *  that was wrong, or a change that needed none — with the right answer. */
++export type AuditResultLine = {
++  outcome: 'missed' | 'detected_not_corrected' | 'over_call'
++  action?: string; section?: string; field?: string | null; line?: number | null
++  claim_value?: string | null; correct_value?: string | null; pcs_character?: string | null
++  auditor_value?: string | null
+ }
+ 
+ /**
+@@ -89,6 +102,11 @@ export type AuditSessionData = {
+ export type AuditResultRow = {
+   chart_id: number
+   chart_number: string
++  /** The chart's Audit Score (detection and review blended). */
++  audit_score?: number | null
++  review_score?: number | null
++  review_correct?: number | null
++  review_total?: number | null
+   audit_accuracy: number
+   add_accuracy: number | null
+   revise_accuracy: number | null
+@@ -97,10 +115,15 @@ export type AuditResultRow = {
+   detected_not_corrected: Record<string, unknown>[]
+   over_calls: number
+   query_correct: boolean | null
++  lines?: AuditResultLine[]
++  /** The coder-shaped review: every line, classified (services/audit_review.py). */
++  review?: { sections: any[]; summary: Record<string, number> }
+ }
+ 
+ export type AuditSummary = {
+   charts: number
++  audit_score?: number | null
++  review_score?: number | null
+   audit_accuracy: number
+   audit_accuracy_basis: string
+   clean_charts: number
+@@ -137,6 +160,7 @@ export type ChartWork = {
+   query_flag: boolean
+   query_text?: string | null
+   auditor_notes?: string | null
++  flagged?: boolean
+ }
+ 
+ // ── auditor-facing ───────────────────────────────────────────────────────────
+@@ -156,6 +180,7 @@ export async function submitAuditSession(sessionId: number, charts: ChartWork[])
+   return data as {
+     submitted: boolean
+     show_results: boolean
++    pass_threshold?: number
+     summary: AuditSummary
+     results: AuditResultRow[]
+   }
+@@ -406,3 +431,47 @@ export async function setAuditCcBoundary(chartId: number, value: string,
+     { cc_boundary: value, passphrase })
+   return data as { chart_id: number; cc_boundary: string | null }
+ }
++
++// ── 2026-12: exports the Auditor module lacked beside PracticeLab ────────────
++
++/** The trainer's line-by-line workbook for one audit session. */
++export function downloadAuditSessionReview(sessionId: number, auditorName: string) {
++  return downloadFile(`/auditor/sessions/${sessionId}/review/export`,
++    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
++}
++
++/** The auditor's own workbook, by access code — refused until results are released. */
++export function downloadAuditSessionReviewByToken(token: string, auditorName: string) {
++  return downloadFile(`/auditor/sessions/by-token/${token}/review/export`,
++    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
++}
++
++/** One audit session as a PDF report. */
++export function downloadAuditSessionReportPdf(sessionId: number, auditorName: string) {
++  return downloadFile(`/auditor/sessions/${sessionId}/report.pdf`,
++    `AuditSession_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.pdf`)
++}
++
++/** The audit batch list as filtered on screen. */
++export function downloadAuditBatchList(filters: { status?: string; search?: string }) {
++  return downloadFile('/auditor/batches/export.xlsx', 'Audit_Batches.xlsx',
++    { status: filters.status || undefined, search: filters.search || undefined })
++}
++
++/** Audit performance by chart topic (PracticeLab's Topic Mastery, for auditors). */
++export async function getAuditTopics(params: Record<string, unknown> = {}) {
++  const { data } = await api.get('/auditor/analytics/topics', { params })
++  return data as { topics: Record<string, any>[]; pass_threshold: number }
++}
++
++/** Auditors against specialties or batches (PracticeLab's Coder Matrix). */
++export async function getAuditMatrix(params: Record<string, unknown> = {}) {
++  const { data } = await api.get('/auditor/analytics/matrix', { params })
++  return data as { group_by: string; columns: string[]; rows: Record<string, any>[]; pass_threshold: number }
++}
++
++/** Show or hide auditors' Accuracy (DPO) for one batch (PracticeLab's batch switch). */
++export async function setAuditBatchDpo(batchId: number, useDpo: boolean) {
++  const { data } = await api.patch(`/auditor/batches/${batchId}/dpo`, { use_dpo: useDpo })
++  return data as { batch_id: number; use_dpo: boolean }
++}
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index c8bfd22..47483a3 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -734,3 +734,19 @@ export async function getPLEmLevels(f: PLFilters = {}, scope = 'formal') {
+     graded_charts: number; code_pairs_examined: number
+   }
+ }
++
++/**
++ * Every analytics tab in one workbook, a sheet per tab, current filters and
++ * scope applied — the same pattern as the Auditor module's export (2026-12).
++ */
++export async function downloadPLAnalyticsWorkbook(f: PLFilters = {}, scope = 'formal') {
++  const { data } = await api.get('/practicelab/analytics/workbook.xlsx', {
++    params: { ...fp(f), scope }, responseType: 'blob',
++  })
++  const url = URL.createObjectURL(data as Blob)
++  const a = document.createElement('a')
++  a.href = url
++  a.download = 'PracticeLab_Analytics.xlsx'
++  document.body.appendChild(a); a.click(); a.remove()
++  URL.revokeObjectURL(url)
++}
+diff --git a/frontend/src/components/SessionShell.tsx b/frontend/src/components/SessionShell.tsx
+new file mode 100644
+index 0000000..ce01ebd
+--- /dev/null
++++ b/frontend/src/components/SessionShell.tsx
+@@ -0,0 +1,154 @@
++import { AlertTriangle, CheckCircle, Circle, Flag } from 'lucide-react'
++import { REVIEW_STATUS } from '../theme'
++
++/**
++ * The pieces every working session is built from — the coder's PracticeLab
++ * session and the auditor's audit session.
++ *
++ * Both screens have the same shape (a chart list with progress, the work,
++ * a check before submitting, a submitted card) and were built as two copies
++ * that drifted: different status icons for the same state, "Edit" on one and
++ * "Open" on the other, a saved-and-exit card on one only. One copy here.
++ *
++ * What stays per module, deliberately: each module's own accent and button
++ * colours (the user's choice, 2026-11-19), the work area itself (coding from
++ * blank against correcting a claim), and the submit rule — an auditor must
++ * give every section a verdict, because "no changes" is itself the finding
++ * being scored, while a coder may submit with charts left after a confirm.
++ */
++
++export type ChartProgress = 'complete' | 'partial' | 'empty'
++
++/** One icon per state, the same on both screens and in both places on each. */
++export function ProgressIcon({ state, size = 14 }: { state: ChartProgress; size?: number }) {
++  if (state === 'complete') return <CheckCircle size={size} color={REVIEW_STATUS.correct.color} />
++  if (state === 'partial') return <AlertTriangle size={size} color="#d97706" />
++  return <Circle size={size} color="#d1d5db" />
++}
++
++/** "x of y done" with a bar. `extra` sits on the right (findings, percent). */
++export function SessionProgress({ done, total, noun, extra, accent }: {
++  done: number; total: number; noun: string; extra?: string; accent: string
++}) {
++  const pct = total ? Math.round((done / total) * 100) : 0
++  return (
++    <div>
++      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
++        <span>{done} of {total} {noun}</span>
++        <span style={{ fontWeight: 700, color: pct === 100 ? REVIEW_STATUS.correct.color : '#374151' }}>{extra ?? `${pct}%`}</span>
++      </div>
++      <div style={{ height: 5, background: '#e5e7eb', borderRadius: 3, overflow: 'hidden' }}>
++        <div style={{ width: `${pct}%`, height: '100%', borderRadius: 3, transition: 'width 0.3s',
++                      background: pct === 100 ? REVIEW_STATUS.correct.color : accent }} />
++      </div>
++    </div>
++  )
++}
++
++/** A chart in the left-hand list. */
++export function ChartListItem({ state, number, sub, count, flagged, active, accent, onClick }: {
++  state: ChartProgress; number: string; sub?: string | null; count?: number
++  flagged?: boolean; active: boolean; accent: string; onClick: () => void
++}) {
++  return (
++    <button onClick={onClick} style={{
++      display: 'block', width: '100%', padding: '9px 12px', border: 'none', cursor: 'pointer',
++      textAlign: 'left', borderRadius: 0, background: active ? '#fff' : 'transparent',
++      borderLeft: `3px solid ${active ? accent : 'transparent'}`,
++      boxShadow: active ? '0 1px 4px rgba(0,0,0,0.06)' : 'none',
++    }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
++        <ProgressIcon state={state} size={13} />
++        <span style={{ fontWeight: active ? 700 : 600, fontSize: 13, flex: 1 }}>{number}</span>
++        {flagged && <Flag size={12} color="#d97706" />}
++        {!!count && <span style={{ fontSize: 11, color: '#9ca3af' }}>{count}</span>}
++      </div>
++      {sub && (
++        <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2, paddingLeft: 19,
++                      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</div>
++      )}
++    </button>
++  )
++}
++
++/** The chart's flag control. Optional on both modules and never scored. */
++export function FlagButton({ flagged, onToggle }: { flagged: boolean; onToggle: () => void }) {
++  return (
++    <button onClick={onToggle} title="Mark this chart to come back to — not scored"
++      style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6, padding: '7px 12px', borderRadius: 8,
++               border: `1.5px solid ${flagged ? '#f59e0b' : '#d1d5db'}`, background: flagged ? '#fef9c3' : '#fff',
++               cursor: 'pointer', fontSize: 13, fontWeight: 600, color: flagged ? '#b45309' : '#6b7280', whiteSpace: 'nowrap' }}>
++      <Flag size={14} /> {flagged ? 'Flagged' : 'Flag'}
++    </button>
++  )
++}
++
++/** One chart on the "Review before submit" list. */
++export function PreSubmitRow({ state, number, detail, badges, problem, accent, onOpen }: {
++  state: ChartProgress; number: string; detail?: string | null; badges?: any
++  problem?: string | null; accent: string; onOpen: () => void
++}) {
++  return (
++    <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', borderRadius: 10,
++                  background: problem ? '#fffafa' : '#fff', border: `1px solid ${problem ? '#fecaca' : '#e5e7eb'}` }}>
++      <ProgressIcon state={state} size={16} />
++      <span style={{ fontWeight: 700, fontSize: 14 }}>{number}</span>
++      <span style={{ fontSize: 13, color: '#6b7280', flex: 1 }}>{detail}</span>
++      {badges}
++      {problem && <span style={{ fontSize: 11.5, color: '#dc2626', fontWeight: 600, maxWidth: 260, textAlign: 'right' }}>{problem}</span>}
++      <button onClick={onOpen} style={{ fontSize: 12, fontWeight: 600, color: accent, background: 'none', border: 'none', cursor: 'pointer' }}>Open</button>
++    </div>
++  )
++}
++
++const card = { background: '#fff', borderRadius: 16, padding: 28, display: 'flex', flexDirection: 'column' as const,
++               alignItems: 'center', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }
++const center = { display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh',
++                 fontFamily: 'system-ui, sans-serif', background: '#f9fafb' }
++
++/** Shown after "Save & exit": nothing is submitted, here is how to come back. */
++export function SavedExitCard({ token, what, accent, onBack }: {
++  token: string; what: string; accent: string; onBack: () => void
++}) {
++  return (
++    <div style={center}>
++      <div style={{ ...card, maxWidth: 480, textAlign: 'center', gap: 14 }}>
++        <CheckCircle size={34} color={REVIEW_STATUS.correct.color} />
++        <div style={{ fontWeight: 700, fontSize: 17 }}>Your work is saved</div>
++        <div style={{ fontSize: 13, color: '#6b7280', lineHeight: 1.6 }}>
++          Nothing has been submitted yet. Open the same link again to carry on from
++          where you stopped — every {what} will still be there.
++        </div>
++        <div style={{ background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8, padding: '10px 14px' }}>
++          <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 3 }}>Your access code</div>
++          <div style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 700, color: '#111' }}>{token}</div>
++        </div>
++        <button onClick={onBack} style={{ padding: '9px 18px', borderRadius: 8, border: '1px solid #e5e7eb',
++          background: '#fff', color: accent, fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
++          Back to my charts
++        </button>
++      </div>
++    </div>
++  )
++}
++
++/** The moment after submitting, results or not. `children` carries results. */
++export function SubmittedCard({ title, name, withheld, maxWidth = 480, children }: {
++  title: string; name: string; withheld: boolean; maxWidth?: number; children?: any
++}) {
++  return (
++    <div style={center}>
++      <div style={{ ...card, maxWidth, width: '100%', gap: 16 }}>
++        <CheckCircle size={38} color={REVIEW_STATUS.correct.color} />
++        <div style={{ fontWeight: 800, fontSize: 20 }}>{title}</div>
++        <div style={{ fontSize: 13, color: '#6b7280' }}>Thank you, {name}.</div>
++        {withheld ? (
++          <div style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', lineHeight: 1.6 }}>
++            Your trainer will review your work and share your results.
++          </div>
++        ) : children}
++        <div style={{ fontSize: 12, color: '#9ca3af' }}>You may now close this window.</div>
++      </div>
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SubmissionReview.tsx b/frontend/src/components/SubmissionReview.tsx
+index c31335c..3da18e9 100644
+--- a/frontend/src/components/SubmissionReview.tsx
++++ b/frontend/src/components/SubmissionReview.tsx
+@@ -88,7 +88,9 @@ export function ReviewHeader({ chartNumber, score, passFail, flagged, children }
+     <div style={s.head}>
+       <span style={{ fontWeight: 700, fontSize: 14 }}>{chartNumber}</span>
+       {score !== null && score !== undefined && (
+-        <span style={{ fontWeight: 800, fontSize: 15, color: reviewScoreColor(score) }}>{Number(score).toFixed(1)}%</span>
++        // The grader's own PASS/FAIL decides the colour where there is one,
++        // so the screen can never disagree with a configured pass line.
++        <span style={{ fontWeight: 800, fontSize: 15, color: passFail ? pf.color : reviewScoreColor(score) }}>{Number(score).toFixed(1)}%</span>
+       )}
+       {passFail && <span style={{ ...s.badge, color: pf.color, background: pf.bg }}>{passFail}</span>}
+       {flagged && <span title="Flagged by the coder"><Flag size={13} color="#d97706" /></span>}
+@@ -107,7 +109,12 @@ function fmtPts(sec: ReviewSection) {
+     : `${sec.points.toFixed(1)} pts`
+ }
+ 
+-export function SubmissionReview({ review }: { review?: ChartReview | null }) {
++/** Column names: the coder's by default; an auditor's review passes its own,
++ *  since the auditor corrected a claim rather than coded from blank. */
++export interface ReviewColumns { key: string; coded: string }
++const CODER_COLUMNS: ReviewColumns = { key: 'Answer key', coded: 'Coded' }
++
++export function SubmissionReview({ review, columns = CODER_COLUMNS }: { review?: ChartReview | null; columns?: ReviewColumns }) {
+   if (!review || !review.sections?.length) return null
+   const groups: Array<'Coding' | 'Reasoning'> = ['Coding', 'Reasoning']
+   const { summary } = review
+@@ -129,7 +136,7 @@ export function SubmissionReview({ review }: { review?: ChartReview | null }) {
+             {review.sections.some(x => x.group === 'Reasoning') && (
+               <div style={{ ...s.groupHead, color: GROUP_ACCENT[g] }}>{g === 'Coding' ? 'Coding' : 'Reasoning (MDM / Time)'}</div>
+             )}
+-            {secs.map(sec => <Section key={sec.key} sec={sec} accent={GROUP_ACCENT[g]} />)}
++            {secs.map(sec => <Section key={sec.key} sec={sec} accent={GROUP_ACCENT[g]} columns={columns} />)}
+           </div>
+         )
+       })}
+@@ -137,7 +144,7 @@ export function SubmissionReview({ review }: { review?: ChartReview | null }) {
+   )
+ }
+ 
+-function Section({ sec, accent }: { sec: ReviewSection; accent: string }) {
++function Section({ sec, accent, columns }: { sec: ReviewSection; accent: string; columns: ReviewColumns }) {
+   const pts = fmtPts(sec)
+   const [showCorrect, setShowCorrect] = useState(false)
+   const nCorrect = sec.rows.filter(r => r.status === 'correct').length
+@@ -159,8 +166,8 @@ function Section({ sec, accent }: { sec: ReviewSection; accent: string }) {
+           <thead>
+             <tr>
+               <th style={{ ...s.th, width: '24%' }}>Item</th>
+-              <th style={{ ...s.th, width: '27%' }}>Answer key</th>
+-              <th style={{ ...s.th, width: '27%' }}>Coded</th>
++              <th style={{ ...s.th, width: '27%' }}>{columns.key}</th>
++              <th style={{ ...s.th, width: '27%' }}>{columns.coded}</th>
+               <th style={{ ...s.th, width: '22%' }}>Result</th>
+             </tr>
+           </thead>
+@@ -266,3 +273,48 @@ export function ReviewExportButton({ sessionId, token, coderName }: {
+     </button>
+   )
+ }
++
++export interface ChartDpo {
++  overall: number
++  parts: { label: string; accuracy: number | null; correct: number; total: number }[]
++}
++
++/**
++ * Accuracy (DPO) for one chart, shown only when the batch is scored on it.
++ * Same name and the same pooled basis as the trainer reports and the auditor
++ * module (2026-12): every part prints correct / opportunities.
++ */
++export function DpoStrip({ dpo }: { dpo?: ChartDpo | null }) {
++  if (!dpo) return null
++  return (
++    <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', fontSize: 12, marginTop: 6,
++                  padding: '6px 10px', background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8 }}>
++      <span style={{ fontWeight: 700, color: '#374151' }}>Accuracy (DPO)</span>
++      <span style={{ fontWeight: 800, color: '#111827' }}>{dpo.overall}%</span>
++      {dpo.parts.map(p => (
++        <span key={p.label} style={{ color: '#6b7280' }}>
++          {p.label} <strong style={{ color: '#374151' }}>{p.accuracy == null ? 'NA' : `${p.accuracy}%`}</strong>
++          <span style={{ color: '#9ca3af' }}> ({p.correct}/{p.total})</span>
++        </span>
++      ))}
++    </div>
++  )
++}
++
++/**
++ * What the person typed while working the chart — their query to the
++ * physician, or their notes — shown with their result, as the trainer sees it
++ * (2026-12). Nothing is drawn when nothing was typed.
++ */
++export function TypedNotes({ query, notes }: { query?: string | null; notes?: string | null }) {
++  const q = (query || '').trim(), n = (notes || '').trim()
++  if (!q && !n) return null
++  const box = { fontSize: 12.5, lineHeight: 1.5, color: '#374151', background: '#f8fafc', border: '1px solid #e5e7eb',
++                borderRadius: 8, padding: '7px 10px', marginTop: 6, whiteSpace: 'pre-wrap' as const }
++  return (
++    <div>
++      {q && <div style={box}><strong>Your query to the physician:</strong> {q}</div>}
++      {n && <div style={box}><strong>Your notes:</strong> {n}</div>}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/AuditSession.tsx b/frontend/src/pages/AuditSession.tsx
+index bd144e8..7252f0a 100644
+--- a/frontend/src/pages/AuditSession.tsx
++++ b/frontend/src/pages/AuditSession.tsx
+@@ -2,18 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react'
+ import { PoaSelect } from '../components/PoaSelect'
+ import { useParams } from 'react-router-dom'
+ import {
+-  AlertTriangle, Check, CheckCircle, ChevronRight, Circle, Copy, Plus,
++  AlertTriangle, Check, CheckCircle, ChevronRight, Circle, Copy, Download, Flag, Plus,
+   Save, Send, Trash2, X,
+ } from 'lucide-react'
+ import {
+   AuditChart, AuditResultRow, AuditSessionData, AuditSummary, ChartWork,
+-  Finding, SectionSpec, openAuditSession, saveAuditDraft, submitAuditSession,
++  Finding, SectionSpec, downloadAuditSessionReviewByToken, openAuditSession, saveAuditDraft, submitAuditSession,
+ } from '../api/auditorApi'
+ import { ISSUE_COLORS } from './practicelab/shared'
+ import { checkField, isBlocking } from '../codeFormat'
+ import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
+ import { CodeInfo } from '../api/codesApi'
+ import { CodeSuggest } from '../components/CodeSuggest'
++import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
++import { REVIEW_STATUS, reviewScoreColor } from '../theme'
++import { SubmissionReview, TypedNotes } from '../components/SubmissionReview'
+ 
+ /**
+  * The auditor's working screen.
+@@ -35,10 +38,11 @@ type ChartState = {
+   query_flag: boolean
+   query_text: string
+   notes: string
++  flagged: boolean
+ }
+ 
+ const EMPTY_STATE = (): ChartState => ({
+-  verdicts: {}, findings: [], query_flag: false, query_text: '', notes: '',
++  verdicts: {}, findings: [], query_flag: false, query_text: '', notes: '', flagged: false,
+ })
+ 
+ function rowsFor(chart: AuditChart, section: string) {
+@@ -104,7 +108,7 @@ export function AuditSession() {
+   const [saving, setSaving] = useState(false)
+   const [savedAt, setSavedAt] = useState('')
+   const [submitting, setSubmitting] = useState(false)
+-  const [outcome, setOutcome] = useState<{ summary: AuditSummary; results: AuditResultRow[]; show: boolean } | null>(null)
++  const [outcome, setOutcome] = useState<{ summary: AuditSummary; results: AuditResultRow[]; show: boolean; passLine: number } | null>(null)
+   const [toast, setToast] = useState('')
+   const [dirty, setDirty] = useState(false)
+   const [exiting, setExiting] = useState(false)
+@@ -131,7 +135,7 @@ export function AuditSession() {
+     openAuditSession(token).then(data => {
+       setSession(data)
+       if (data.status === 'submitted') {
+-        setOutcome({ summary: {} as AuditSummary, results: data.results || [], show: data.show_results })
++        setOutcome({ summary: data.summary || ({} as AuditSummary), results: data.results || [], show: data.show_results, passLine: data.pass_threshold ?? 90 })
+         setView('submitted')
+       } else {
+         const initial: Record<number, ChartState> = {}
+@@ -143,6 +147,7 @@ export function AuditSession() {
+               query_flag: !!c.draft.query_flag,
+               query_text: c.draft.query_text || '',
+               notes: c.draft.auditor_notes || '',
++              flagged: !!c.draft.flagged,
+             }
+             : EMPTY_STATE()
+         }
+@@ -206,6 +211,7 @@ export function AuditSession() {
+         query_flag: st.query_flag,
+         query_text: st.query_text,
+         auditor_notes: st.notes,
++        flagged: st.flagged,
+       }
+     })
+   }
+@@ -221,6 +227,17 @@ export function AuditSession() {
+     setSaving(false)
+   }
+ 
++  // Autosave, as the coder session has: every three minutes while there is
++  // unsaved work. Before this an auditor saved only by the button or by moving
++  // chart, so twenty minutes on one chart and a lost tab lost all of it.
++  const saveRef = useRef(save)
++  saveRef.current = save
++  useEffect(() => {
++    if (!dirty || view !== 'working') return
++    const t = setInterval(() => { saveRef.current() }, 3 * 60 * 1000)
++    return () => clearInterval(t)
++  }, [dirty, view])
++
+   async function submit() {
+     if (!session) return
+     const blocked = session.charts.filter(
+@@ -235,7 +252,7 @@ export function AuditSession() {
+     setSubmitting(true)
+     try {
+       const res = await submitAuditSession(session.session_id, toWork())
+-      setOutcome({ summary: res.summary, results: res.results || [], show: res.show_results })
++      setOutcome({ summary: res.summary, results: res.results || [], show: res.show_results, passLine: res.pass_threshold ?? 90 })
+       setDirty(false)
+       setView('submitted')
+     } catch (e) {
+@@ -262,29 +279,9 @@ export function AuditSession() {
+   )
+   if (!session) return null
+ 
+-  if (view === 'submitted') return <SubmittedView outcome={outcome} name={session.auditor_name} />
++  if (view === 'submitted') return <SubmittedView outcome={outcome} name={session.auditor_name} token={token || ''} />
+ 
+-  if (exiting) return (
+-    <div style={s.center}>
+-      <div style={{ ...s.card, maxWidth: 480, textAlign: 'center', gap: 14 }}>
+-        <CheckCircle size={34} color="#059669" />
+-        <div style={{ fontWeight: 700, fontSize: 17 }}>Your work is saved</div>
+-        <div style={{ fontSize: 13, color: '#6b7280', lineHeight: 1.6 }}>
+-          Nothing has been submitted yet. Open the same link again to carry on from
+-          where you stopped — every finding you recorded will still be there.
+-        </div>
+-        <div style={{ background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8, padding: '10px 14px' }}>
+-          <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 3 }}>Your access code</div>
+-          <div style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 700 }}>{token}</div>
+-        </div>
+-        <button onClick={() => setExiting(false)} style={{ padding: '9px 18px', borderRadius: 8,
+-          border: '1px solid #e5e7eb', background: '#fff', color: '#9333ea',
+-          fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
+-          Back to my charts
+-        </button>
+-      </div>
+-    </div>
+-  )
++  if (exiting) return <SavedExitCard token={token || ''} what="finding you recorded" accent="#9333ea" onBack={() => setExiting(false)} />
+ 
+   if (view === 'review') {
+     const incomplete = session.charts.filter(
+@@ -302,20 +299,12 @@ export function AuditSession() {
+             const st = states[c.chart_id] || EMPTY_STATE()
+             const done = chartComplete(st, sectionsFor(c), supportsQuery)
+             return (
+-              <div key={c.chart_id} style={{ ...s.reviewRow, borderColor: done ? '#e5e7eb' : '#fecaca', background: done ? '#fff' : '#fffafa' }}>
+-                {done ? <CheckCircle size={16} color="#059669" /> : <AlertTriangle size={16} color="#dc2626" />}
+-                <span style={{ fontWeight: 700, fontSize: 14 }}>{c.chart_number}</span>
+-                <span style={{ fontSize: 13, color: '#6b7280', flex: 1 }}>
+-                  {st.findings.length} finding{st.findings.length !== 1 ? 's' : ''}
+-                  {st.query_flag ? ' · query raised' : ''}
+-                </span>
+-                {!done && (
+-                  <span style={{ fontSize: 11.5, color: '#dc2626', fontWeight: 600, maxWidth: 260, textAlign: 'right' }}>
+-                    {chartGaps(st, sectionsFor(c), supportsQuery)[0]}
+-                  </span>
+-                )}
+-                <button onClick={() => { setActiveId(c.chart_id); setView('working') }} style={s.linkBtn}>Open</button>
+-              </div>
++              <PreSubmitRow key={c.chart_id} state={done ? 'complete' : chartTouched(st) ? 'partial' : 'empty'}
++                number={c.chart_number} accent="#9333ea"
++                detail={`${st.findings.length} finding${st.findings.length !== 1 ? 's' : ''}${st.query_flag ? ' · query raised' : ''}`}
++                badges={st.flagged ? <Flag size={13} color="#d97706" /> : null}
++                problem={done ? null : chartGaps(st, sectionsFor(c), supportsQuery)[0]}
++                onOpen={() => { setActiveId(c.chart_id); setView('working') }} />
+             )
+           })}
+         </div>
+@@ -352,43 +341,23 @@ export function AuditSession() {
+         <div style={s.who}>
+           {session.auditor_name}{session.emp_id ? ` (${session.emp_id})` : ''} · {session.specialty}
+         </div>
+-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 16 }}>
++        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 16, marginLeft: -14, marginRight: -14 }}>
+           {session.charts.map(c => {
+             const st = states[c.chart_id] || EMPTY_STATE()
+             const done = chartComplete(st, sectionsFor(c), supportsQuery)
+-            const started = chartTouched(st)
+-            const on = c.chart_id === activeId
+             return (
+-              <button
+-                key={c.chart_id}
+-                onClick={() => goToChart(c.chart_id)}
+-                style={{ ...s.chartTab, background: on ? '#fff' : 'transparent', boxShadow: on ? '0 1px 4px rgba(0,0,0,0.08)' : 'none' }}
+-              >
+-                {done ? <CheckCircle size={14} color="#059669" />
+-                  : started ? <Circle size={14} color="#d97706" />
+-                    : <Circle size={14} color="#d1d5db" />}
+-                <span style={{ fontWeight: on ? 700 : 600, fontSize: 13 }}>{c.chart_number}</span>
+-                <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>
+-                  {st.findings.length || ''}
+-                </span>
+-              </button>
++              <ChartListItem key={c.chart_id} number={c.chart_number} sub={c.category}
++                state={done ? 'complete' : chartTouched(st) ? 'partial' : 'empty'}
++                count={st.findings.length} flagged={st.flagged}
++                active={c.chart_id === activeId} accent="#9333ea" onClick={() => goToChart(c.chart_id)} />
+             )
+           })}
+         </div>
+         <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+           {/* Progress against the whole sitting, so an auditor can see how far
+               in they are without counting icons. */}
+-          <div>
+-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
+-              <span>{doneCount} of {session.charts.length} reviewed</span>
+-              <span>{findingCount} finding{findingCount !== 1 ? 's' : ''}</span>
+-            </div>
+-            <div style={{ height: 5, background: '#e5e7eb', borderRadius: 3, overflow: 'hidden' }}>
+-              <div style={{ height: '100%', borderRadius: 3, background: '#9333ea',
+-                            width: `${Math.round(doneCount / Math.max(1, session.charts.length) * 100)}%`,
+-                            transition: 'width 0.3s' }} />
+-            </div>
+-          </div>
++          <SessionProgress noun="reviewed" accent="#9333ea" done={doneCount} total={session.charts.length}
++            extra={`${findingCount} finding${findingCount !== 1 ? 's' : ''}`} />
+           <button onClick={save} disabled={saving} style={s.saveBtn}>
+             <Save size={14} /> {saving ? 'Saving…' : dirty ? 'Save progress •' : 'Save progress'}
+           </button>
+@@ -454,12 +423,16 @@ function ChartPanel({ chart, state, sections, supportsQuery, onChange }: {
+           <div style={s.chartNum}>{chart.chart_number}</div>
+           <div style={s.chartMeta}>{chart.category}</div>
+         </div>
+-        <button
+-          onClick={() => { navigator.clipboard.writeText(chart.chart_number); setCopied(true); setTimeout(() => setCopied(false), 1500) }}
+-          style={s.copyBtn}
+-        >
+-          {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy number'}
+-        </button>
++        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
++          <button
++            onClick={() => { navigator.clipboard.writeText(chart.chart_number); setCopied(true); setTimeout(() => setCopied(false), 1500) }}
++            style={s.copyBtn}
++          >
++            {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy number'}
++          </button>
++          {/* Optional, never scored (the user, 2026-11-19). */}
++          <FlagButton flagged={state.flagged} onToggle={() => onChange({ flagged: !state.flagged })} />
++        </div>
+       </div>
+ 
+       <div style={s.intro}>
+@@ -1151,54 +1124,110 @@ function Segmented<T extends string | boolean>({ value, onChange, options }: {
+ 
+ // ── after submission ─────────────────────────────────────────────────────────
+ 
+-function SubmittedView({ outcome, name }: {
+-  outcome: { summary: AuditSummary; results: AuditResultRow[]; show: boolean } | null
+-  name: string
++function SubmittedView({ outcome, name, token }: {
++  outcome: { summary: AuditSummary; results: AuditResultRow[]; show: boolean; passLine: number } | null
++  name: string; token: string
+ }) {
+   const summary = outcome?.summary
++  const show = !!outcome?.show && (outcome.results.length > 0 || !!summary?.charts)
++  const passLine = outcome?.passLine ?? 90
+   return (
+-    <div style={s.center}>
+-      <div style={{ ...s.card, maxWidth: 720, gap: 18 }}>
+-        <CheckCircle size={38} color="#059669" />
+-        <div style={{ fontWeight: 800, fontSize: 20 }}>Audit submitted</div>
+-        <div style={{ fontSize: 13, color: '#6b7280' }}>Thank you, {name}.</div>
++    <SubmittedCard title="Audit submitted" name={name} withheld={!show} maxWidth={760}>
++      {summary?.charts ? (
++        <div style={s.scoreRow}>
++          {/* Analytics says "Score", never "Accuracy" (CLAUDE.md). The headline is
++              the Audit Score the verdict is decided on; the three beside it are
++              detection rates, each with its found/introduced basis. */}
++          <Stat label="Audit Score" value={pct(summary.audit_score ?? summary.audit_accuracy)} big
++            color={reviewScoreColor(summary.audit_score ?? summary.audit_accuracy, passLine)}
++            sub={`pass mark ${passLine}%`} />
++          {/* Only when the batch shows DPO to auditors; absent, not "NA". */}
++          {'review_score' in summary && (
++            <Stat label="Accuracy (DPO)" value={pct(summary.review_score)} sub="codes and POA judged correctly" />
++          )}
++          <Stat label="Add detection" value={pct(summary.add_accuracy)} sub={`${summary.add_found}/${summary.add_planted}`} />
++          <Stat label="Revise detection" value={pct(summary.revise_accuracy)} sub={`${summary.revise_found}/${summary.revise_planted}`} />
++          <Stat label="Delete detection" value={pct(summary.delete_accuracy)} sub={`${summary.delete_found}/${summary.delete_planted}`} />
++        </div>
++      ) : null}
++      {summary?.verdict_withheld_reason && <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>}
++      {(outcome?.results.length || 0) > 0 && token && (
++        <button onClick={() => downloadAuditSessionReviewByToken(token, name).catch(() => {})}
++          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff',
++                   color: '#9333ea', border: '1.5px solid #c084fc', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
++          <Download size={14} /> Export to Excel
++        </button>
++      )}
++      {(outcome?.results.length || 0) > 0 && (
++        <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
++          {outcome!.results.map(r => <AuditResultCard key={r.chart_id} r={r} passLine={passLine} />)}
++        </div>
++      )}
++    </SubmittedCard>
++  )
++}
+ 
+-        {outcome?.show && summary?.charts ? (
+-          <>
+-            <div style={s.scoreRow}>
+-              <Stat label="Audit accuracy" value={`${summary.audit_accuracy}%`} big />
+-              <Stat label="Add" value={pct(summary.add_accuracy)} sub={`${summary.add_found}/${summary.add_planted}`} />
+-              <Stat label="Revise" value={pct(summary.revise_accuracy)} sub={`${summary.revise_found}/${summary.revise_planted}`} />
+-              <Stat label="Delete" value={pct(summary.delete_accuracy)} sub={`${summary.delete_found}/${summary.delete_planted}`} />
+-            </div>
+-            {summary.verdict_withheld_reason && (
+-              <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>
+-            )}
+-            {outcome.results.length > 0 && (
+-              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
+-                {outcome.results.map(r => (
+-                  <div key={r.chart_id} style={s.resultRow}>
+-                    <span style={{ fontWeight: 700, fontSize: 13 }}>{r.chart_number}</span>
+-                    <span style={{ fontWeight: 700, fontSize: 13, color: r.audit_accuracy >= 90 ? '#059669' : '#dc2626' }}>
+-                      {r.audit_accuracy}%
+-                    </span>
+-                    <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 'auto' }}>
+-                      {r.missed.length > 0 ? `${r.missed.length} missed` : 'nothing missed'}
+-                      {r.detected_not_corrected.length > 0 ? ` · ${r.detected_not_corrected.length} corrected wrongly` : ''}
+-                      {r.over_calls > 0 ? ` · ${r.over_calls} extra call(s)` : ''}
+-                    </span>
+-                  </div>
+-                ))}
+-              </div>
+-            )}
+-          </>
+-        ) : (
+-          <div style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', lineHeight: 1.6 }}>
+-            Your trainer will review your findings and share your results.
+-          </div>
++/**
++ * One chart of the auditor's own results: the score, then each line that cost
++ * them, with the right answer. Lines they got right are not listed — counting
++ * them would print how many errors the chart carried (see _auditor_lines).
++ */
++function AuditResultCard({ r, passLine }: { r: AuditResultRow; passLine: number }) {
++  const lines = r.lines || []
++  const LABEL = {
++    missed: { ...REVIEW_STATUS.missed, label: '✗ Missed' },
++    detected_not_corrected: { ...REVIEW_STATUS.different, label: '≠ Corrected wrongly' },
++    over_call: { ...REVIEW_STATUS.extra, label: '+ Not needed' },
++  } as const
++  return (
++    <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflow: 'hidden' }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 14px', background: '#f9fafb' }}>
++        <span style={{ fontWeight: 700, fontSize: 14 }}>{r.chart_number}</span>
++        <span style={{ fontWeight: 800, fontSize: 14, color: reviewScoreColor(r.audit_score ?? r.audit_accuracy, passLine) }}>{pct(r.audit_score ?? r.audit_accuracy)}</span>
++        <span style={{ fontSize: 11, color: '#6b7280' }}>Audit Score</span>
++        {r.review_score != null && (
++          <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 8 }}>
++            Accuracy (DPO) <strong style={{ color: '#374151' }}>{r.review_score}%</strong>
++            <span style={{ color: '#9ca3af' }}> ({r.review_correct}/{r.review_total})</span>
++          </span>
++        )}
++        {r.query_correct === false && (
++          <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, color: REVIEW_STATUS.missed.color, background: REVIEW_STATUS.missed.bg }}>Query decision wrong</span>
++        )}
++        {!r.review && !lines.length && r.query_correct !== false && (
++          <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 'auto' }}>Nothing to correct</span>
+         )}
+-        <div style={{ fontSize: 12, color: '#9ca3af' }}>You may now close this window.</div>
+       </div>
++      {/* The coder's review, line for line (2026-12): every claim line,
++          errors open, correct lines folded, code descriptions — built
++          server-side by services/audit_review.py. The older error-only list
++          stays as a fallback for a result with no review. */}
++      {r.review ? (
++        <div style={{ padding: '4px 14px 12px' }}>
++          <TypedNotes query={(r as any).query_flag ? (r as any).query_text : ''} notes={(r as any).auditor_notes} />
++          <SubmissionReview review={r.review as any} columns={{ key: 'Should read', coded: 'You left it as' }} />
++        </div>
++      ) : lines.map((l, i) => {
++        const st = LABEL[l.outcome]
++        const where = `${l.section || ''}${l.field && l.field !== 'code' ? ` ${l.field}` : ''}${typeof l.line === 'number' && l.action !== 'Add' ? ` line ${l.line + 1}` : ''}`
++        const what = l.outcome === 'over_call'
++          ? (l.claim_value
++              ? <>you changed <code>{l.claim_value}</code>{l.correct_value ? <> to <code>{l.correct_value}</code></> : null}; it was right as coded</>
++              : <>you changed it{l.correct_value ? <> to <code>{l.correct_value}</code></> : null}; it was right as coded</>)
++          : l.action === 'Add' ? <>should have added <code>{l.correct_value}</code></>
++          : l.action === 'Delete' ? <>should have deleted <code>{l.claim_value}</code></>
++          : <><code>{l.claim_value}</code> should be <code>{l.correct_value}</code>{l.pcs_character ? ` (${l.pcs_character})` : ''}</>
++        return (
++          <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '7px 14px', borderTop: '1px solid #f3f4f6', fontSize: 12.5 }}>
++            <span style={{ fontSize: 11, fontWeight: 700, borderRadius: 6, padding: '2px 8px', color: st.color, background: st.bg, whiteSpace: 'nowrap' }}>{st.label}</span>
++            <span style={{ fontWeight: 600, color: '#374151', whiteSpace: 'nowrap' }}>{where}</span>
++            <span style={{ color: '#374151' }}>
++              {what}
++              {l.outcome === 'detected_not_corrected' && l.auditor_value ? <> — you entered <code>{l.auditor_value}</code></> : null}
++            </span>
++          </div>
++        )
++      })}
+     </div>
+   )
+ }
+@@ -1207,10 +1236,10 @@ function pct(v: number | null | undefined) {
+   return v === null || v === undefined ? 'NA' : `${v}%`
+ }
+ 
+-function Stat({ label, value, sub, big }: { label: string; value: string; sub?: string; big?: boolean }) {
++function Stat({ label, value, sub, big, color }: { label: string; value: string; sub?: string; big?: boolean; color?: string }) {
+   return (
+     <div style={{ textAlign: 'center', minWidth: 92 }}>
+-      <div style={{ fontSize: big ? 30 : 20, fontWeight: 800, color: value === 'NA' ? '#9ca3af' : '#111' }}>{value}</div>
++      <div style={{ fontSize: big ? 30 : 20, fontWeight: 800, color: value === 'NA' ? '#9ca3af' : (color || '#111') }}>{value}</div>
+       <div style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>{label}</div>
+       {sub && <div style={{ fontSize: 10, color: '#9ca3af' }}>{sub}</div>}
+     </div>
+@@ -1271,7 +1300,9 @@ const POA_VALUES = ['Y', 'N', 'U', 'W', 'E']
+ 
+ const s: Record<string, React.CSSProperties> = {
+   shell: { fontFamily: 'system-ui, sans-serif', display: 'flex', minHeight: '100vh', background: '#f9fafb' },
+-  sidebar: { width: 236, flexShrink: 0, borderRight: '1px solid #e5e7eb', background: '#f3f4f6', padding: '20px 14px', display: 'flex', flexDirection: 'column' },
++  // Pinned to the window, as the coder's chart list is: on a long chart the
++  // progress and the Save / Review buttons otherwise scroll far out of sight.
++  sidebar: { width: 236, flexShrink: 0, borderRight: '1px solid #e5e7eb', background: '#f3f4f6', padding: '20px 14px', display: 'flex', flexDirection: 'column', position: 'sticky', top: 0, height: '100vh', overflowY: 'auto', boxSizing: 'border-box' },
+   brand: { fontSize: 13, fontWeight: 800, color: '#9333ea' },
+   who: { fontSize: 11, color: '#6b7280', marginTop: 2 },
+   chartTab: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 11px', border: 'none', borderRadius: 8, cursor: 'pointer', textAlign: 'left', width: '100%' },
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index be8b85e..0b71712 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -1,8 +1,9 @@
+ import { useState, useEffect, useCallback, useRef } from 'react'
+ import { deviceId } from '../hooks/useDeviceId'
+ import { GradingFeedback } from '../components/GradingFeedback'
++import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
+ import { PoaSelect } from '../components/PoaSelect'
+-import { SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartReview } from '../components/SubmissionReview'
++import { DpoStrip, TypedNotes, SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
+ import { checkCpt, checkDx, checkModifier, checkPcs } from '../codeFormat'
+ import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
+ import { CodeSuggest } from '../components/CodeSuggest'
+@@ -495,49 +496,14 @@ export function PracticeSession() {
+   // ── Saved & exited ──────────────────────────────────────────────────────────
+   // The token IS the way back in, so an exit screen that does not show it
+   // leaves the coder holding a saved session they cannot reopen.
+-  if (exiting) return (
+-    <div style={s.center}>
+-      <div style={{ ...s.card, maxWidth: 480, textAlign: 'center', gap: 14 }}>
+-        <CheckCircle size={34} color="#059669" />
+-        <div style={{ fontWeight: 700, fontSize: 17 }}>Your work is saved</div>
+-        <div style={{ fontSize: 13, color: '#6b7280', lineHeight: 1.6 }}>
+-          Nothing has been submitted yet. Open the same link again to carry on from
+-          where you stopped — every chart you had entered will still be there.
+-        </div>
+-        <div style={{ background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8, padding: '10px 14px' }}>
+-          <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 3 }}>Your session token</div>
+-          <div style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 700, color: '#111' }}>{token}</div>
+-        </div>
+-        <button
+-          onClick={() => setExiting(false)}
+-          style={{ padding: '9px 18px', borderRadius: 8, border: '1px solid #e5e7eb',
+-                   background: '#fff', color: '#4f46e5', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}
+-        >
+-          Back to my charts
+-        </button>
+-      </div>
+-    </div>
+-  )
++  if (exiting) return <SavedExitCard token={token || ''} what="chart you had entered" accent="#7c3aed" onBack={() => setExiting(false)} />
+ 
+   // ── Submitted view ──────────────────────────────────────────────────────────
+   if (view === 'submitted') {
+     if (submitResult?.show_results && submitResult.results) {
+       return <ResultsView results={submitResult.results as ReturnType<typeof _shapeResult>[]} coderName={session.coder_name} token={token} />
+     }
+-    return (
+-      <div style={s.center}>
+-        <div style={{ ...s.card, maxWidth: 460, textAlign: 'center', gap: 16 }}>
+-          <div style={{ width: 64, height: 64, borderRadius: '50%', background: '#d1fae5', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto' }}>
+-            <CheckCircle size={32} color="#059669" />
+-          </div>
+-          <div style={{ fontSize: 20, fontWeight: 800, color: '#111' }}>Submission Complete</div>
+-          <div style={{ fontSize: 14, color: '#6b7280', lineHeight: 1.6 }}>
+-            Your responses have been submitted successfully. Your trainer will review your coding and share feedback.
+-          </div>
+-          <div style={{ fontSize: 12, color: '#9ca3af' }}>You may now close this window.</div>
+-        </div>
+-      </div>
+-    )
++    return <SubmittedCard title="Submission complete" name={session.coder_name} withheld />
+   }
+ 
+   // ── Pre-submit review view ──────────────────────────────────────────────────
+@@ -574,17 +540,15 @@ export function PracticeSession() {
+             const qGap = queryTextMissing(entries[c.chart_id], ip)
+             const qOn = ip && entries[c.chart_id]?.query_flag
+             return (
+-              <div key={c.chart_id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', background: qGap ? '#fffafa' : '#fff', border: `1px solid ${qGap ? '#fecaca' : '#e5e7eb'}`, borderRadius: 10 }}>
+-                {st === 'complete' ? <CheckCircle size={16} color="#059669" /> : st === 'partial' ? <AlertTriangle size={16} color="#f59e0b" /> : <Circle size={16} color="#d1d5db" />}
+-                <span style={{ fontWeight: 600, fontSize: 14 }}>{c.chart_number}</span>
+-                <span style={{ fontSize: 13, color: '#6b7280', flex: 1 }}>{c.category}</span>
+-                {fl && <Flag size={13} color="#f59e0b" />}
+-                {qOn && !qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>Query raised</span>}
+-                {qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fee2e2', color: '#dc2626' }}>Query not written</span>}
+-                {st === 'empty' && <span style={{ fontSize: 12, color: '#9ca3af' }}>Not started</span>}
+-                {st === 'partial' && <span style={{ fontSize: 12, color: '#f59e0b' }}>{ed ? 'Incomplete' : 'Missing POA'}</span>}
+-                <button onClick={() => { setActiveChartId(c.chart_id); setView('coding') }} style={{ fontSize: 12, color: '#7c3aed', background: 'none', border: 'none', cursor: 'pointer' }}>Edit</button>
+-              </div>
++              <PreSubmitRow key={c.chart_id} state={st} number={c.chart_number} detail={c.category}
++                accent="#7c3aed"
++                problem={qGap ? 'Query not written' : st === 'partial' ? (ed ? 'Incomplete' : 'Missing POA') : null}
++                badges={<>
++                  {fl && <Flag size={13} color="#d97706" />}
++                  {qOn && !qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>Query raised</span>}
++                  {st === 'empty' && <span style={{ fontSize: 12, color: '#9ca3af' }}>Not started</span>}
++                </>}
++                onOpen={() => { setActiveChartId(c.chart_id); setView('coding') }} />
+             )
+           })}
+         </div>
+@@ -669,22 +633,10 @@ export function PracticeSession() {
+             <span style={{ fontWeight: 800, fontSize: 13, color: '#111', flex: 1 }}>{session.coder_name}</span>
+           </div>
+           <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2, marginLeft: 24 }}>{session.specialty}</div>
+-          {(() => {
+-            const done = charts.filter(c => chartStatus(entries[c.chart_id], c.specialty, ip, ed, em) === 'complete').length
+-            const total = charts.length
+-            const pct = total ? Math.round((done / total) * 100) : 0
+-            return (
+-              <div style={{ marginTop: 10, marginLeft: 0 }}>
+-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
+-                  <span>{done}/{total} charts coded</span>
+-                  <span style={{ fontWeight: 700, color: pct === 100 ? '#059669' : '#374151' }}>{pct}%</span>
+-                </div>
+-                <div style={{ height: 4, background: '#e5e7eb', borderRadius: 4, overflow: 'hidden' }}>
+-                  <div style={{ width: `${pct}%`, height: '100%', background: pct === 100 ? '#059669' : '#7c3aed', borderRadius: 4, transition: 'width 0.3s' }} />
+-                </div>
+-              </div>
+-            )
+-          })()}
++          <div style={{ marginTop: 10 }}>
++            <SessionProgress noun="charts coded" accent="#7c3aed" total={charts.length}
++              done={charts.filter(c => chartStatus(entries[c.chart_id], c.specialty, ip, ed, em) === 'complete').length} />
++          </div>
+         </div>
+ 
+         <div style={{ flex: 1, overflowY: 'auto', padding: '8px 0' }}>
+@@ -693,22 +645,8 @@ export function PracticeSession() {
+             const fl = entries[c.chart_id]?.flagged
+             const active = c.chart_id === activeChartId
+             return (
+-              <button
+-                key={c.chart_id}
+-                onClick={() => navigateTo(c.chart_id)}
+-                style={{
+-                  ...s.chartBtn,
+-                  background: active ? '#ede9fe' : '#fff',
+-                  borderLeft: active ? '3px solid #7c3aed' : '3px solid transparent',
+-                }}
+-              >
+-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
+-                  {st === 'complete' ? <CheckCircle size={13} color="#059669" /> : st === 'partial' ? <AlertTriangle size={13} color="#f59e0b" /> : <Circle size={13} color="#d1d5db" />}
+-                  <span style={{ fontWeight: 600, fontSize: 13, flex: 1, textAlign: 'left' }}>{c.chart_number}</span>
+-                  {fl && <Flag size={12} color="#f59e0b" />}
+-                </div>
+-                <div style={{ fontSize: 11, color: '#6b7280', textAlign: 'left', marginTop: 2, paddingLeft: 19, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.category}</div>
+-              </button>
++              <ChartListItem key={c.chart_id} state={st} number={c.chart_number} sub={c.category}
++                flagged={fl} active={active} accent="#7c3aed" onClick={() => navigateTo(c.chart_id)} />
+             )
+           })}
+         </div>
+@@ -927,13 +865,7 @@ function CodeEntryForm({ chart, entry, ip, ed, em, onChange, onSave, saving, sav
+                 sends it either. */}
+           </div>
+         </div>
+-        <button
+-          onClick={() => onChange({ flagged: !entry.flagged })}
+-          style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6, padding: '7px 12px', borderRadius: 8, border: entry.flagged ? '1.5px solid #f59e0b' : '1.5px solid #d1d5db', background: entry.flagged ? '#fef9c3' : '#fff', cursor: 'pointer', fontSize: 13, fontWeight: 600, color: entry.flagged ? '#b45309' : '#6b7280', whiteSpace: 'nowrap' }}
+-        >
+-          <Flag size={14} />
+-          {entry.flagged ? 'Flagged' : 'Flag'}
+-        </button>
++        <FlagButton flagged={!!entry.flagged} onToggle={() => onChange({ flagged: !entry.flagged })} />
+       </div>
+ 
+       {/* ── E/M MDM form ── */}
+@@ -1777,6 +1709,7 @@ interface ResultRow {
+   sdx_answer_key?: Array<{ code: string; poa?: string; ccmcc?: string }>
+   flagged: boolean
+   review?: ChartReview
++  dpo?: ChartDpo | null
+ }
+ 
+ function _shapeResult(r: unknown): ResultRow { return r as ResultRow }
+@@ -1834,7 +1767,10 @@ function EMResultCard({ r }: { r: ResultRow }) {
+       {/* Classified like IP/OP: E/M level, diagnoses, CPT — then the
+           reasoning, COPA / Data Review / Risk element by element, so a
+           partial score (6.7 of 10) shows which element it lost. */}
+-      <SubmissionReview review={r.review} />
++      <DpoStrip dpo={r.dpo} />
++              {/* On an inpatient chart the notes box IS the physician query. */}
++              <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
++              <SubmissionReview review={r.review} />
+     </div>
+   )
+ }
+@@ -1884,6 +1820,9 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+           return (
+             <div key={i} style={reviewCardStyle}>
+               <ReviewHeader chartNumber={r.chart_number} score={r.total_score} passFail={r.pass_fail} flagged={r.flagged} />
++              <DpoStrip dpo={r.dpo} />
++              {/* On an inpatient chart the notes box IS the physician query. */}
++              <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
+               <SubmissionReview review={r.review} />
+               {/* Only when the review could not be built for this result:
+                   otherwise every fact here is already on a review row. */}
+diff --git a/frontend/src/pages/auditor/AuditAnalytics.tsx b/frontend/src/pages/auditor/AuditAnalytics.tsx
+index b668efa..ce685f7 100644
+--- a/frontend/src/pages/auditor/AuditAnalytics.tsx
++++ b/frontend/src/pages/auditor/AuditAnalytics.tsx
+@@ -10,12 +10,13 @@ import {
+   downloadAuditAnalytics, downloadAuditAuditorReportPdf, downloadAuditBatchReportPdf,
+   downloadAuditBatchResults,
+   getAuditByAuditor, getAuditByBatch, getAuditBySpecialty, getAuditChartSignals,
+-  getAuditDetection, getAuditOverview, getAuditPattern,
++  getAuditDetection, getAuditMatrix, getAuditOverview, getAuditPattern, getAuditTopics,
+ } from '../../api/auditorApi'
++import { reviewScoreColor } from '../../theme'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+ 
+-const TABS = ['Overview', 'Review Metrics', 'Auditors', 'Batches', 'Specialties', 'Error Patterns', 'Chart Signals'] as const
++const TABS = ['Overview', 'Accuracy (DPO)', 'Auditors', 'Batches', 'Specialties', 'Topics', 'Matrix', 'Error Patterns', 'Chart Signals'] as const
+ type Tab = typeof TABS[number]
+ type Filters = { from_date?: string; to_date?: string; specialty?: string }
+ type ScoreKind = 'audit' | 'review' | 'detection'
+@@ -28,9 +29,9 @@ const SCORE_FIELD: Record<ScoreKind, { label: string; field: string; title: stri
+     title: 'Weighted score used for the auditor training verdict.',
+   },
+   review: {
+-    label: 'Review Score',
++    label: 'Accuracy (DPO)',
+     field: 'review_score',
+-    title: 'Code-line review score: how often audited lines were judged correctly.',
++    title: 'Accuracy (DPO): code lines and POA judged correctly, pooled over every opportunity — the same measure as the coder module.',
+   },
+   detection: {
+     label: 'Error Detection Rate',
+@@ -93,6 +94,9 @@ export function AuditAnalytics() {
+   }, { replace: false })
+   const [overview, setOverview] = useState<any>(null)
+   const [specialties, setSpecialties] = useState<any[]>([])
++  const [topics, setTopics] = useState<any[]>([])
++  const [matrix, setMatrix] = useState<any>(null)
++  const [matrixBy, setMatrixBy] = useState<'specialty' | 'batch'>('specialty')
+   const [batches, setBatches] = useState<any[]>([])
+   const [auditors, setAuditors] = useState<any[]>([])
+   const [chartSignals, setChartSignals] = useState<any>(null)
+@@ -134,7 +138,7 @@ export function AuditAnalytics() {
+     async function fetchFor(t: Tab) {
+       if (loaded[t]) return
+       try {
+-        if (t === 'Specialties' || t === 'Review Metrics') {
++        if (t === 'Specialties' || t === 'Accuracy (DPO)') {
+           const sp = await getAuditBySpecialty(filters)
+           if (cancelled) return
+           setSpecialties(sp.specialties)
+@@ -142,6 +146,10 @@ export function AuditAnalytics() {
+           const d = await getAuditDetection(filters)
+           if (cancelled) return
+           setDetection(d)
++        } else if (t === 'Topics') {
++          const tp = await getAuditTopics(filters)
++          if (cancelled) return
++          setTopics(tp.topics)
+         } else if (t === 'Chart Signals') {
+           const ch = await getAuditChartSignals(filters)
+           if (cancelled) return
+@@ -154,6 +162,16 @@ export function AuditAnalytics() {
+     return () => { cancelled = true }
+   }, [tab, filters, loaded])
+ 
++  // The matrix reloads when its grouping changes, not only on a filter change.
++  useEffect(() => {
++    if (tab !== 'Matrix') return
++    let cancelled = false
++    getAuditMatrix({ ...filters, group_by: matrixBy })
++      .then(m => { if (!cancelled) setMatrix(m) })
++      .catch(() => { if (!cancelled) toast.error('Could not load Matrix') })
++    return () => { cancelled = true }
++  }, [tab, filters, matrixBy])
++
+   // Auditors search the server rather than a loaded page, so someone past the
+   // cap is still findable. Debounced, because it fires per keystroke.
+   useEffect(() => {
+@@ -249,7 +267,7 @@ export function AuditAnalytics() {
+           {refreshing && <div style={s.sub}>Updating...</div>}
+         </div>
+         <button style={s.outlineBtn} onClick={() => downloadAuditAnalytics(filters)}>
+-          <Download size={15} /> Export Workbook
++          <Download size={15} /> Export to Excel
+         </button>
+       </div>
+ 
+@@ -278,7 +296,7 @@ export function AuditAnalytics() {
+             <OverviewTab overview={overview} trend={trend}
+               cleanOpportunity={cleanOpportunity} threshold={threshold} />
+           )}
+-          {tab === 'Review Metrics' && (
++          {tab === 'Accuracy (DPO)' && (
+             <ReviewMetricsTab overview={overview} specialties={specialties} threshold={threshold} />
+           )}
+           {tab === 'Auditors' && (
+@@ -292,6 +310,8 @@ export function AuditAnalytics() {
+             query={batchSearch} setQuery={setBatchSearch}
+             sort={batchSort} setSort={setBatchSort} threshold={threshold} />}
+           {tab === 'Specialties' && <SpecialtiesTab rows={specialties} threshold={threshold} />}
++          {tab === 'Topics' && <TopicsTab rows={topics} threshold={threshold} />}
++          {tab === 'Matrix' && <MatrixTab data={matrix} by={matrixBy} setBy={setMatrixBy} threshold={threshold} />}
+           {tab === 'Error Patterns' && <ErrorPatternsTab data={detection} threshold={threshold} filters={filters} />}
+           {tab === 'Chart Signals' && <ChartSignalsTab data={chartSignals} query={chartSearch} setQuery={setChartSearch} threshold={threshold} />}
+         </>
+@@ -750,7 +770,7 @@ function AuditorsTab({ rows, matched, query, setQuery, selected, setSelected, pr
+         <Panel title="Auditor Profile"
+           right={<button style={s.outlineBtn}
+             onClick={() => downloadAuditAuditorReportPdf(selected.auditor_key || selected.auditor_name, filters)}>
+-            <FileText size={14} /> PDF
++            <FileText size={14} /> PDF report
+           </button>}>
+           {!profile ? <div style={s.empty}>Loading profile...</div> : (
+             <div style={stackStyle}>
+@@ -832,7 +852,7 @@ function SpecialtiesTab({ rows, threshold }: { rows: any[]; threshold: number })
+             <Tooltip formatter={(v: any, name: any) => [`${v}%`, name]} contentStyle={tooltipStyle} />
+             <Legend wrapperStyle={{ fontSize: 11 }} />
+             <Bar dataKey="audit_score" name="Audit Score" fill="#7c3aed" radius={[0, 5, 5, 0]} />
+-            <Bar dataKey="review_score" name="Review Score" fill="#2563eb" radius={[0, 5, 5, 0]} />
++            <Bar dataKey="review_score" name="Accuracy (DPO)" fill="#2563eb" radius={[0, 5, 5, 0]} />
+             <Bar dataKey="audit_accuracy" name="Error Detection Rate" fill="#059669" radius={[0, 5, 5, 0]} />
+           </BarChart>
+         </ResponsiveContainer>
+@@ -1101,7 +1121,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
+   const { shown: visible, control } = useShowMore(rows)
+   const headerDefs: Record<string, string> = {
+     'Audit Score': SCORE_FIELD.audit.title,
+-    'Review Score': SCORE_FIELD.review.title,
++    'Accuracy (DPO)': SCORE_FIELD.review.title,
+     'Error Detection Rate': SCORE_FIELD.detection.title,
+     'Clean Chart Score': 'Performance on charts with no introduced errors.',
+     'Opportunity Chart Score': 'Performance on charts with introduced errors.',
+@@ -1113,7 +1133,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
+       <div style={{ overflowX: 'auto' }}>
+         <table style={tableStyle}>
+           <thead>
+-            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Review Score', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'PCS/CPT Score', 'Overcalls'].map(h => (
++            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'PCS/CPT Score', 'Overcalls'].map(h => (
+               <th key={h} style={th} title={headerDefs[h]}>{h}</th>
+             ))}</tr>
+           </thead>
+@@ -1149,7 +1169,7 @@ function CompactBatchTable({ rows, showActions = false, threshold = 90 }: {
+     <div style={{ overflowX: 'auto', marginTop: 12 }}>
+       <table style={tableStyle}>
+         <thead>
+-          <tr>{['Batch', 'Specialty', 'Auditors', 'Charts', 'Audit Score', 'Review Score', 'Error Detection Rate', 'Clean', 'Opportunity', 'Procedure', 'Last Scored', showActions ? '' : null].filter(Boolean).map(h => <th key={String(h)} style={th}>{h}</th>)}</tr>
++          <tr>{['Batch', 'Specialty', 'Auditors', 'Charts', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean', 'Opportunity', 'Procedure', 'Last Scored', showActions ? '' : null].filter(Boolean).map(h => <th key={String(h)} style={th}>{h}</th>)}</tr>
+         </thead>
+         <tbody>
+           {rows.map(r => (
+@@ -1168,8 +1188,8 @@ function CompactBatchTable({ rows, showActions = false, threshold = 90 }: {
+               {showActions && (
+                 <td style={{ ...td, textAlign: 'right' }}>
+                   <span style={{ display: 'inline-flex', gap: 6 }}>
+-                    <button style={miniBtn} onClick={() => downloadAuditBatchReportPdf(r.batch_id)}>PDF</button>
+-                    <button style={miniBtn} onClick={() => downloadAuditBatchResults(r.batch_id)}>Workbook</button>
++                    <button style={miniBtn} onClick={() => downloadAuditBatchReportPdf(r.batch_id)}>PDF report</button>
++                    <button style={miniBtn} onClick={() => downloadAuditBatchResults(r.batch_id)}>Export to Excel</button>
+                   </span>
+                 </td>
+               )}
+@@ -1650,3 +1670,88 @@ const th: React.CSSProperties = { textAlign: 'left', fontSize: 11, fontWeight: 8
+ const td: React.CSSProperties = { padding: '10px 12px', borderBottom: '1px solid #f9fafb', whiteSpace: 'nowrap' }
+ const miniBtn: React.CSSProperties = { fontSize: 11, fontWeight: 800, color: '#7c3aed', background: '#fff', border: '1px solid #ddd6fe', borderRadius: 6, padding: '4px 9px', cursor: 'pointer' }
+ const signalChipStyle: React.CSSProperties = { fontSize: 10.5, fontWeight: 800, padding: '2px 7px', borderRadius: 6, whiteSpace: 'nowrap' }
++
++
++/** Audit performance by chart topic — PracticeLab's Topics tab, for auditors. */
++function TopicsTab({ rows, threshold }: { rows: any[]; threshold: number }) {
++  const { shown, control } = useShowMore(rows)
++  if (!rows.length) return <div style={s.empty}>No topic data yet.</div>
++  return (
++    <div style={stackStyle}>
++      <Panel title="Topics, weakest first">
++        <div style={{ overflowX: 'auto' }}>
++          <table style={tableStyle}>
++            <thead><tr>{['Topic', 'Charts', 'Auditors', 'Audit Score', 'Error Detection Rate', 'Over-calls'].map(h =>
++              <th key={h} style={th}>{h}</th>)}</tr></thead>
++            <tbody>
++              {shown.map((r, i) => (
++                <tr key={i}>
++                  <td style={td}><strong>{r.topic}</strong></td>
++                  <td style={td}>{r.charts}</td>
++                  <td style={td}>{r.auditors}</td>
++                  <td style={{ ...td, fontWeight: 700, color: reviewScoreColor(r.audit_score, threshold) }}>
++                    {r.audit_score == null ? 'NA' : `${r.audit_score}%`}</td>
++                  <td style={td} title="Pooled: errors found and corrected / errors introduced">
++                    {r.detection_rate == null ? 'NA' : `${r.detection_rate}%`}
++                    <span style={{ color: '#9ca3af', marginLeft: 6 }}>{r.found}/{r.introduced}</span></td>
++                  <td style={td}>{r.over_calls}</td>
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        </div>
++        {control}
++      </Panel>
++    </div>
++  )
++}
++
++/** Auditors against specialties or batches — PracticeLab's Matrix tab. */
++function MatrixTab({ data, by, setBy, threshold }: {
++  data: any; by: 'specialty' | 'batch'; setBy: (v: 'specialty' | 'batch') => void; threshold: number
++}) {
++  const toggle = (
++    <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
++      {(['specialty', 'batch'] as const).map(v => (
++        <button key={v} onClick={() => setBy(v)} style={{ ...miniBtn, fontWeight: by === v ? 800 : 500 }}>
++          By {v}
++        </button>
++      ))}
++    </div>
++  )
++  if (!data || !data.rows?.length) return <div style={stackStyle}>{toggle}<div style={s.empty}>No matrix data yet.</div></div>
++  return (
++    <div style={stackStyle}>
++      <Panel title={`Auditors by ${by} — Audit Score`}>
++        {toggle}
++        <div style={{ overflowX: 'auto' }}>
++          <table style={tableStyle}>
++            <thead><tr>
++              <th style={th}>Auditor</th>
++              {data.columns.map((c: string) => <th key={c} style={th}>{c}</th>)}
++              <th style={th}>Overall</th>
++            </tr></thead>
++            <tbody>
++              {data.rows.map((r: any, i: number) => (
++                <tr key={i}>
++                  <td style={td}><strong>{r.auditor}</strong></td>
++                  {data.columns.map((c: string) => {
++                    const cell = r.cells[c]
++                    return (
++                      <td key={c} style={{ ...td, color: cell ? reviewScoreColor(cell.score, threshold) : '#d1d5db', fontWeight: 700 }}
++                        title={cell ? `${cell.charts} chart(s)` : 'No charts here'}>
++                        {cell && cell.score != null ? `${cell.score}%` : 'NA'}
++                      </td>
++                    )
++                  })}
++                  <td style={{ ...td, fontWeight: 800, color: reviewScoreColor(r.overall, threshold) }}>
++                    {r.overall == null ? 'NA' : `${r.overall}%`}</td>
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        </div>
++      </Panel>
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index c8cc431..411116a 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -13,7 +13,7 @@ import {
+   reopenAuditBatch, runAuditAllocation,
+ } from '../../api/auditorApi'
+ import {
+-  downloadCoderListTemplate, getPoolPreview, parseCoderList, searchCharts,
++  downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
+ } from '../../api'
+ import { CoderPicker } from '../../components/CoderPicker'
+ import { DIFFICULTIES } from '../practicelab/shared'
+@@ -197,6 +197,13 @@ export function AuditBatches({ trainer }: { trainer: string }) {
+             </button>
+           )}
+         </div>
++        <button style={s.ghostBtn} title="Export this list to Excel — current filters, all matching rows"
++          onClick={() => downloadAuditBatchList({
++            search: search.trim() || undefined,
++            status: statusFilter === 'all' ? undefined : statusFilter === 'open' ? 'Open' : 'Closed',
++          }).catch((e: any) => toast.error(e?.message || 'Export failed'))}>
++          <Download size={13} /> Export to Excel
++        </button>
+       </div>
+ 
+       {filtered.length === 0 ? (
+@@ -331,6 +338,7 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
+   const [tier, setTier] = useState('')
+   const [busy, setBusy] = useState(false)
+   const [showResults, setShowResults] = useState(false)
++  const [useDpo, setUseDpo] = useState(false)
+ 
+   // Roster entry mirrors the coder batch screen exactly — same picker, same
+   // Quick Add / Upload List toggle, same Excel template. Auditors and coders
+@@ -422,6 +430,7 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
+         quota_auto: mode === 'guided' ? quotaAuto : null,
+         difficulty_tier: tier || null,
+         show_results_to_auditor: showResults,
++        use_dpo: useDpo,
+       })
+       if (res.warning) toast(res.warning, { icon: '⚠️', duration: 6000 })
+       toast.success('Audit batch created')
+@@ -606,9 +615,20 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
+           Show auditors their own results after submitting
+         </label>
+         <div style={s.note}>
+-          On by default — seeing what you missed is most of the learning. Turn it off
+-          if you plan to reuse these charts soon: the missed-error list describes what
+-          was in the chart, though a chart met again carries a different version.
++          Off by default, as for coders. Seeing what you missed is most of the learning;
++          leave it off if you plan to reuse these charts soon, since the missed-error list
++          describes what was in the chart.
++        </div>
++      </div>
++
++      <div style={{ marginBottom: 16 }}>
++        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
++          <input type="checkbox" checked={useDpo} onChange={e => setUseDpo(e.target.checked)} />
++          Show auditors their Accuracy (DPO)
++        </label>
++        <div style={s.note}>
++          The same switch a PracticeLab batch has. Accuracy (DPO) is always calculated — it is
++          part of the Audit Score — this only decides whether auditors see it in their results.
+         </div>
+       </div>
+ 
+@@ -907,6 +927,16 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+             {batch.specialty} · {batch.auditors.length} auditor(s) · {batch.allocation_mode} ·{' '}
+             {batch.status}
+           </div>
++          {/* PracticeLab's batch DPO switch, for auditors. Always calculated
++              (it is half the Audit Score); this decides whether auditors see it. */}
++          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
++            <input type="checkbox" checked={!!batch.use_dpo}
++              onChange={async e => {
++                try { await setAuditBatchDpo(batchId, e.target.checked); await load() }
++                catch { toast.error('Could not change the DPO setting') }
++              }} />
++            Show auditors their Accuracy (DPO)
++          </label>
+         </div>
+         {batch.status === 'Open' && (
+           <div style={s.actionRow}>
+@@ -921,12 +951,12 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+                     try { await downloadAuditBatchReportPdf(batchId) }
+                     catch { toast.error('No PDF report could be generated for this audit batch') }
+                   }}>
+-                  <FileSearch size={15} /> Report
++                  <FileSearch size={15} /> PDF report
+                 </button>
+                 <button style={s.outlineBtn}
+                   title="Per-chart scores and every finding, as Excel (.xlsx)"
+                   onClick={() => downloadAuditBatchResults(batchId)}>
+-                  <Download size={15} /> Export Results (.xlsx)
++                  <Download size={15} /> Export to Excel
+                 </button>
+               </>
+             )}
+@@ -1006,7 +1036,7 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+             <button style={s.outlineBtn}
+               title="Per-chart scores and every finding, as Excel (.xlsx)"
+               onClick={() => downloadAuditBatchResults(batchId)}>
+-              <Download size={15} /> Export Results (.xlsx)
++              <Download size={15} /> Export to Excel
+             </button>
+             <input style={{ ...s.input, width: 170 }} type="password" placeholder="Passphrase"
+               value={reopenPass} onChange={e => setReopenPass(e.target.value)} />
+diff --git a/frontend/src/pages/auditor/AuditConfig.tsx b/frontend/src/pages/auditor/AuditConfig.tsx
+index 753fb88..92c7b2b 100644
+--- a/frontend/src/pages/auditor/AuditConfig.tsx
++++ b/frontend/src/pages/auditor/AuditConfig.tsx
+@@ -146,7 +146,7 @@ export function AuditConfig({ trainer }: { trainer: string }) {
+ 
+       <Block title="Passing"
+         note="The verdict is decided on the Audit Score — the Error Detection Rate and
+-              the Review Score blended by the weights below, renormalised if a session
++              the Accuracy (DPO) blended by the weights below, renormalised if a session
+               has only one of them. Neither works alone: detection is quantised by error
+               count, and review starts high because most lines on any chart are correct.
+               Judged on the session, never per chart.">
+diff --git a/frontend/src/pages/auditor/AuditReview.tsx b/frontend/src/pages/auditor/AuditReview.tsx
+index fe7fdb1..7cfc4f4 100644
+--- a/frontend/src/pages/auditor/AuditReview.tsx
++++ b/frontend/src/pages/auditor/AuditReview.tsx
+@@ -1,8 +1,8 @@
+ import { useCallback, useEffect, useState } from 'react'
+ import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
+ import toast from 'react-hot-toast'
+-import { AlertTriangle, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, Circle, XCircle } from 'lucide-react'
+-import { getAuditReview } from '../../api/auditorApi'
++import { AlertTriangle, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, Circle, Download, FileText, Flag, XCircle } from 'lucide-react'
++import { downloadAuditSessionReportPdf, downloadAuditSessionReview, getAuditReview } from '../../api/auditorApi'
+ import { ISSUE_COLORS } from '../practicelab/shared'
+ import s from './styles'
+ import { REVIEW_STATUS } from '../../theme'
+@@ -85,7 +85,17 @@ export function AuditReview({ sessionId, onBack }: {
+       <button style={s.backBtn} onClick={onBack}>
+         <ChevronLeft size={14} /> Back to batch
+       </button>
+-      <div style={s.h1}>{data.auditor_name}</div>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
++        <div style={{ ...s.h1, flex: 1 }}>{data.auditor_name}</div>
++        <button style={s.outlineBtn} onClick={() => downloadAuditSessionReview(sessionId, data.auditor_name)
++          .catch((e: any) => toast.error(e?.message || 'Export failed'))}>
++          <Download size={14} /> Export to Excel
++        </button>
++        <button style={s.outlineBtn} onClick={() => downloadAuditSessionReportPdf(sessionId, data.auditor_name)
++          .catch((e: any) => toast.error(e?.message || 'Report failed'))}>
++          <FileText size={14} /> PDF report
++        </button>
++      </div>
+       <div style={s.sub}>
+         {data.emp_id ? `${data.emp_id} · ` : ''}{data.specialty} · {data.status}
+         {data.submitted_at
+@@ -95,7 +105,13 @@ export function AuditReview({ sessionId, onBack }: {
+       <div style={s.panel}>
+         <div style={s.panelHead}><span style={{ fontWeight: 700, fontSize: 13 }}>Session</span></div>
+         <div style={{ padding: '16px', display: 'flex', gap: 26, flexWrap: 'wrap' }}>
+-          <Stat label="Audit accuracy" value={pct(sum.audit_accuracy)} big />
++          {/* The same headline the auditor sees (Audit Score), then Accuracy
++              (DPO); detection is the "Error detection" figure beside them. */}
++          <Stat label="Audit Score" value={pct(sum.audit_score ?? sum.audit_accuracy)} big
++            sub={`pass mark ${data.pass_threshold ?? 90}%`} />
++          <Stat label="Accuracy (DPO)" value={pct(sum.review_score)}
++            sub={sum.review_total ? `${sum.review_correct}/${sum.review_total} pooled` : 'none'} />
++          <Stat label="Error detection" value={pct(sum.audit_accuracy)} sub="found and corrected" />
+           <Stat label="Clean charts" value={pct(sum.clean_accuracy)}
+             sub={`${sum.clean_charts ?? 0} — restraint`} />
+           <Stat label="Opportunity charts" value={pct(sum.opportunity_accuracy)}
+@@ -113,13 +129,19 @@ export function AuditReview({ sessionId, onBack }: {
+         <div key={c.chart_id} style={s.panel}>
+           <div style={s.panelHead}>
+             <span style={{ fontWeight: 700, fontSize: 13 }}>{c.chart_number}</span>
++            {c.flagged && <span title="The auditor flagged this chart to come back to (not scored)"><Flag size={13} color="#d97706" /></span>}
+             <span style={{ ...s.tag, background: c.chart_type === 'clean' ? '#eff6ff' : '#f5f3ff',
+                            color: c.chart_type === 'clean' ? '#2563eb' : '#7c3aed' }}>
+               {c.chart_type === 'clean' ? 'Clean — nothing to find' : c.source}
+             </span>
+             <span style={{ marginLeft: 'auto', fontWeight: 700, fontSize: 14,
+-                           color: tone(c.audit_accuracy) }}>
+-              {c.audit_accuracy}%
++                           color: tone(c.audit_score ?? c.audit_accuracy, data.pass_threshold) }}>
++              {pct(c.audit_score ?? c.audit_accuracy)}
++              {c.review_score != null && (
++                <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 500, marginLeft: 8 }}>
++                  DPO {c.review_score}% ({c.review_correct}/{c.review_total})
++                </span>
++              )}
+             </span>
+           </div>
+           <div style={{ padding: '12px 16px' }}>
+@@ -175,9 +197,9 @@ export function AuditReview({ sessionId, onBack }: {
+                           {f.section}
+                           {f.field && f.field !== 'code' ? ` ${f.field}` : ''}
+                           {typeof f.line === 'number' ? ` line ${f.line + 1}` : ''}
+-                          {' — flagged '}
+-                          <code>{f.claim_value || '—'}</code>
+-                          {f.correct_value ? <> as <code>{f.correct_value}</code></> : null}
++                          {' — changed '}
++                          {f.claim_value ? <><code>{f.claim_value}</code> </> : 'it '}
++                          {f.correct_value ? <>to <code>{f.correct_value}</code></> : null}
+                           <span style={{ color: '#9ca3af' }}> · nothing was wrong here</span>
+                           {meaning(f)}
+                         </div>
+@@ -273,7 +295,9 @@ function pct(v: number | null | undefined) {
+   return v === null || v === undefined ? 'NA' : `${v}%`
+ }
+ 
+-function tone(v: number | null | undefined) {
++// Green at or above the CONFIGURED auditor pass line (served with the review;
++// 90 only if an older backend does not send it), amber within 20 points.
++function tone(v: number | null | undefined, passLine = 90) {
+   if (v === null || v === undefined) return '#9ca3af'
+-  return v >= 90 ? REVIEW_STATUS.correct.color : v >= 70 ? REVIEW_STATUS.different.color : REVIEW_STATUS.missed.color
++  return v >= passLine ? REVIEW_STATUS.correct.color : v >= passLine - 20 ? REVIEW_STATUS.different.color : REVIEW_STATUS.missed.color
+ }
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index e6c9d6d..5aa84c3 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -1,6 +1,6 @@
+ import { useState, useEffect, useCallback } from 'react'
+ import { GradingFeedback } from '../../components/GradingFeedback'
+-import { SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
++import { DpoStrip, SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
+ import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import RandomisationStatsCard from '../../components/RandomisationStatsCard'
+@@ -754,7 +754,7 @@ export function BatchDetailView({ batchId, onDRGReview, onResults }: any) {
+             </button>
+             {!isED && (
+               <button style={styles.outlineBtn} title="Download per-coder scores, pass/fail, and feedback detail as Excel (.xlsx)"
+-                onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export Results (.xlsx)</button>
++                onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export to Excel</button>
+             )}
+           </>
+         )}
+@@ -1093,7 +1093,7 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+                     title="Download this coder's report for this session only"
+                     style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', color: '#4f46e5', padding: '3px 8px', fontSize: 12 }}
+                   >
+-                    <Download size={12} /> Report
++                    <Download size={12} /> PDF report
+                   </button>
+                 </>
+               )}
+@@ -1352,6 +1352,7 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+                     {/* Every line, right and wrong, classified by section —
+                         for E/M that is level, diagnoses, CPT, then COPA / Data
+                         Review / Risk element by element. */}
++                    <DpoStrip dpo={c.dpo} />
+                     <SubmissionReview review={c.review} />
+                     {/* The grader's own lines only when the review could not
+                         be built for this result — otherwise every fact they
+diff --git a/frontend/src/pages/practicelab/HomeView.tsx b/frontend/src/pages/practicelab/HomeView.tsx
+index 183c484..5b84bb6 100644
+--- a/frontend/src/pages/practicelab/HomeView.tsx
++++ b/frontend/src/pages/practicelab/HomeView.tsx
+@@ -186,7 +186,7 @@ export function HomeView({ batches, directAssignments, overview, loading, onOpen
+             })}
+             style={{ ...styles.outlineBtn, fontSize: 12, padding: '6px 12px' }}
+           >
+-            <Download size={13} /> Export List
++            <Download size={13} /> Export to Excel
+           </button>
+         </div>
+       )}
+diff --git a/frontend/src/pages/practicelab/InsightsPanel.tsx b/frontend/src/pages/practicelab/InsightsPanel.tsx
+index 4208682..50ff0c0 100644
+--- a/frontend/src/pages/practicelab/InsightsPanel.tsx
++++ b/frontend/src/pages/practicelab/InsightsPanel.tsx
+@@ -125,7 +125,7 @@ export function InsightsPanel({ insights, batchId, onClose }: { insights: any; b
+               try { await downloadBatchReportPdf(batchId) }
+               catch { toast.error('No report could be generated for this batch') }
+             }}>
+-            Download PDF Report
++            PDF report
+           </button>
+           <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }} onClick={onClose}>✕ Close</button>
+         </div>
+diff --git a/frontend/src/pages/practicelab/PLAnalyticsView.tsx b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+index cdee91d..906078b 100644
+--- a/frontend/src/pages/practicelab/PLAnalyticsView.tsx
++++ b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+@@ -10,7 +10,7 @@ import {
+ import {
+   getPLAnalyticsOverview, getPLAnalyticsBySpecialty, getPLAnalyticsByChart,
+   getPLAnalyticsByBatch, getCoderTrend, getCoderSummary, downloadCoderReportPdf,
+-  downloadCoderPerformanceXlsx, downloadBatchReportPdf, downloadBatchAnalyticsXlsx,
++  downloadCoderPerformanceXlsx, downloadPLAnalyticsWorkbook, downloadBatchReportPdf, downloadBatchAnalyticsXlsx,
+   downloadCoderMatrixXlsx, downloadTopicHeatmapXlsx, downloadChartSignalsXlsx,
+   getPLErrorAnalysis, getPLErrorDetail, downloadErrorAnalysisXlsx, getPLErrorCoders,
+   getPLSpecificity, getPLEmLevels,
+@@ -710,12 +710,12 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+             same filters as the charts above. */}
+         <button
+           style={{ ...styles.outlineBtn, marginLeft: 'auto' }}
+-          title="Excel: one row per graded chart, all coders, current filters applied"
++          title="Excel: every analytics tab, one sheet each, current filters and scope applied"
+           onClick={async () => {
+-            try { await downloadCoderPerformanceXlsx(filters) }
++            try { await downloadPLAnalyticsWorkbook(filters, scope) }
+             catch { toast.error('No results match the current filter') }
+           }}>
+-          Export All Results (.xlsx)
++          Export all to Excel
+         </button>
+       </div>
+ 
+@@ -1413,7 +1413,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                     includeScattered: showScattered,
+                   })}
+                   style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
+-                  Export
++                  Export to Excel
+                 </button>
+               </span>
+             </div>
+@@ -1897,7 +1897,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                     title="Export this table to Excel — same rows, filters and scope"
+                     onClick={() => downloadBatchAnalyticsXlsx(filters, scope)}
+                     style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px', marginLeft: byBatch.length > TREND_WINDOWS[0] ? 8 : 'auto' }}>
+-                    Export Table
++                    Export to Excel
+                   </button>
+                   {byBatch.length > TREND_WINDOWS[0] && (
+                     <div style={{ display: 'flex', gap: 4, marginLeft: 'auto', alignItems: 'center' }}>
+@@ -2023,7 +2023,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                   toast.error('No report could be generated for this coder in the selected range')
+                 }
+               }}>
+-                Download PDF Report
++                PDF report
+               </button>
+             )}
+             {(coderSummary || coderTrend.length > 0) && (
+@@ -2033,7 +2033,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                 try { await downloadCoderPerformanceXlsx(filters, loadedCoder, loadedEmpId) }
+                 catch { toast.error('Could not export this coder') }
+               }}>
+-                Export Results (.xlsx)
++                Export to Excel
+               </button>
+             )}
+             {activeFilterCount > 0 && (coderSummary || coderTrend.length > 0) && (
+@@ -2509,7 +2509,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                           title="Excel: every coder against every topic, not just the columns shown"
+                           onClick={() => downloadTopicHeatmapXlsx(filters, scope)}
+                           style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
+-                          Export Grid
++                          Export to Excel
+                         </button>
+                       </div>
+                     </div>
+@@ -2668,7 +2668,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                         title="Excel: every chart with its signal — the curriculum-planning sheet"
+                         onClick={() => downloadChartSignalsXlsx(filters, scope)}
+                         style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
+-                        Export
++                        Export to Excel
+                       </button>
+                     </span>
+                   </div>
+@@ -2825,7 +2825,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                     onClick={() => downloadCoderMatrixXlsx(filters, scope, matrixGroupBy,
+                                                            { search: matrixCoderSearch, belowOnly: matrixBelowOnly })}
+                     style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
+-                    Export Grid
++                    Export to Excel
+                   </button>
+                 </span>
+               </div>
+diff --git a/frontend/src/pages/practicelab/ResultsView.tsx b/frontend/src/pages/practicelab/ResultsView.tsx
+index 22c6a41..4da2478 100644
+--- a/frontend/src/pages/practicelab/ResultsView.tsx
++++ b/frontend/src/pages/practicelab/ResultsView.tsx
+@@ -114,7 +114,7 @@ export function ResultsView({ batchId }: any) {
+             {copied ? <><Check size={15} /> Copied!</> : <><Copy size={15} /> Copy Summary</>}
+           </button>
+           <button style={styles.outlineBtn} title="Download per-coder scores, pass/fail, and feedback detail as Excel (.xlsx)"
+-            onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export Results (.xlsx)</button>
++            onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export to Excel</button>
+         </div>
+       </div>
+ 
+diff --git a/frontend/src/theme.ts b/frontend/src/theme.ts
+index 285ba31..2d37ac1 100644
+--- a/frontend/src/theme.ts
++++ b/frontend/src/theme.ts
+@@ -54,10 +54,15 @@ export const REVIEW_STATUS = {
+   info:      { label: '',               color: '#6b7280', bg: 'transparent' },
+ } as const
+ 
+-/** Score colour on review screens: the 80% pass line, the same everywhere. */
+-export function reviewScoreColor(score: number | null | undefined) {
++/**
++ * Score colour on review screens, against the CONFIGURED pass line. Each module
++ * configures its own (PracticeLab 80 by default, Auditor 90), so a screen
++ * passes the line it was given rather than hard-coding one; where a result
++ * already carries PASS/FAIL, colour from that instead (passFailStyle).
++ */
++export function reviewScoreColor(score: number | null | undefined, passLine = 80) {
+   if (score === null || score === undefined) return '#9ca3af'
+-  return score >= 80 ? REVIEW_STATUS.correct.color : REVIEW_STATUS.missed.color
++  return score >= passLine ? REVIEW_STATUS.correct.color : REVIEW_STATUS.missed.color
+ }
+ 
+ export function passFailStyle(pf: string | null | undefined) {

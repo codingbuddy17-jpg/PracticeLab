@@ -36,6 +36,8 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [011-Nov](CR-011-Nov/CR-011-Nov.md) | Nov 2026 | One review standard for every specialty | C | No | None | `d88e158` | After CR-010-Nov; backend first, then frontend patch |
 | [012-Nov](CR-012-Nov/CR-012-Nov.md) | Nov 2026 | Code lists stored per specialty; PDx POA and exempt rule in the review | C | No | None | `38d8a64` | After CR-011-Nov; backend first, then frontend patch |
 | [001-Dec](CR-001-Dec/CR-001-Dec.md) | Dec 2026 | Stop every deploy switching DPO off on IP-DRG and ED batches | B | No | None | `f80ad5c` | First, on its own |
+| [002-Dec](CR-002-Dec/CR-002-Dec.md) | Dec 2026 | Accuracy (DPO) counts every code's POA, the same in both modules | B | Yes | None | `6a1954f` | After CR-001-Dec |
+| [003-Dec](CR-003-Dec/CR-003-Dec.md) | Dec 2026 | Coder and auditor parity; exports, reports and analytics standardised | C+D | No | audit_chart_drafts.flagged, audit_batches.use_dpo BOOLEAN | `64dc6f8` | After CR-002-Dec; backend first, then frontend patch |
 
 Built 01 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 

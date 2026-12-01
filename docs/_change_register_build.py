@@ -181,6 +181,26 @@ CRS.append({
                 "deploy switched DPO off on IP-DRG, ED Facility and ED Single Path batches. Both spellings now."),
 })
 
+CRS.append({
+    "id": "CR-002-Dec", "title": "Accuracy (DPO) counts every code's POA, the same in both modules",
+    "kind": "B", "module": "Coder and auditor Accuracy (DPO)", "score_impact": "Yes",
+    "schema": "None", "commits": "6a1954f", "date": "2026-12-01", "order": "After CR-001-Dec",
+    "spec": "change_requests/CR-002-Dec/CR-002-Dec.md",
+    "summary": ("Exempt POA codes count as correct opportunities (coder); auditor DPO overall = code lines + POA, "
+                "a POA error is a POA defect. New and re-graded work only."),
+})
+
+CRS.append({
+    "id": "CR-003-Dec", "title": "Coder and auditor parity; exports, reports and analytics standardised",
+    "kind": "C+D", "module": "Sessions, results, trainer review, all exports and PDFs, auditor analytics",
+    "score_impact": "No", "schema": "audit_chart_drafts.flagged, audit_batches.use_dpo BOOLEAN",
+    "commits": "64dc6f8", "date": "2026-12-01", "order": "After CR-002-Dec; backend first, then frontend patch",
+    "spec": "change_requests/CR-003-Dec/CR-003-Dec.md",
+    "summary": ("Shared session screens, auditor flag/autosave; results and DPO gated per batch; auditor review in the "
+                "coder's format with descriptions and notes; one Excel layout; new auditor exports; PDF depth and "
+                "closing summaries; auditor Topics/Matrix."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -198,6 +218,8 @@ SAME_BACKEND = {
     "CR-011-Nov": "git am code.patch; deploy. Display only.",
     "CR-012-Nov": "git am code.patch; deploy. Past results repaired on read; no re-grade needed.",
     "CR-001-Dec": "git am code.patch; deploy; re-enable DPO on IP/ED batches that should have it.",
+    "CR-002-Dec": "git am code.patch; deploy. Re-grade a session to see it under the new rule.",
+    "CR-003-Dec": "git am code.patch; deploy (2 columns added at startup); check logs for 'Migration DDL failed'.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -460,6 +482,32 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-003-Dec ──
+    ("CR-003-Dec", "Database", "backend/database.py · models/auditor.py", "audit_chart_drafts.flagged · audit_batches.use_dpo", "Added",
+     "Two BOOLEAN NOT NULL DEFAULT FALSE columns via _add_col.", "—", "Added at startup.", "Run DDL", "No", "CR-003-Dec"),
+    ("CR-003-Dec", "Backend", "backend/routers/auditor_pkg/sessions.py", "submit · by-token · review · exports · report.pdf", "Modified",
+     "Results/summary only when released; DPO only when batch use_dpo; coder-shaped review; notes; flag; new exports.",
+     "Summary sent unreleased; error-only list; no exports.", "Gated, coder-shaped, exportable.", "Implement in .NET", "No", "CR-003-Dec §2"),
+    ("CR-003-Dec", "Backend", "backend/services/audit_review.py · audit_insights.py · performance_summary.py", "new", "Added",
+     "Auditor review builder; missed codes/areas; closing summary writer.", "—", "—", "Implement in .NET", "No", "CR-003-Dec §2, §4"),
+    ("CR-003-Dec", "Backend", "backend/services/excel_style.py · excel_service.py · audit_export.py · practice_review.py", "all workbooks", "Modified",
+     "House layout; rebuilt PL batch results; notes; auditor review/batch list; combined analytics workbook.",
+     "Three styles, row-1 headers, raw grader lines, 0 for NA.", "One layout, basis, NA.", "Implement in .NET", "No", "CR-003-Dec §3"),
+    ("CR-003-Dec", "Backend", "backend/services/pdf_report_service.py", "coder and auditor reports", "Modified",
+     "Coder verdict scales and pass marks; DPO breakdowns; auditor depth; closing Summary.", "Thin auditor reports.", "Matching depth.",
+     "Implement in .NET", "No", "CR-003-Dec §4"),
+    ("CR-003-Dec", "Backend", "backend/routers/auditor_pkg/analytics.py · batches.py", "topics · matrix · batches/export.xlsx · batches/{id}/dpo", "Added",
+     "Topics and Matrix; batch list export; DPO switch.", "—", "—", "Implement in .NET", "No", "CR-003-Dec §2, §5"),
+    ("CR-003-Dec", "Frontend", "frontend/src (SessionShell, SubmissionReview, AuditSession, PracticeSession, auditor pages, PLAnalyticsView)", "screens", "Modified",
+     "Shared session pieces; review parity; notes; DPO strip; switches; export labels.", "Two drifted copies.", "One standard.",
+     "Apply patch", "No", "CR-003-Dec"),
+    # ── CR-002-Dec ──
+    ("CR-002-Dec", "Backend", "backend/services/grading_engine.py", "compute_dpo_ip — POA", "Modified",
+     "Exempt codes count as POA opportunities that cannot be wrong.", "Exempt codes skipped.", "Counted as correct.",
+     "Implement in .NET", "Yes", "CR-002-Dec rule 1"),
+    ("CR-002-Dec", "Backend", "backend/services/audit_scoring.py", "score_review · _attribute_scores", "Modified",
+     "Overall = lines + POA; POA error not a line defect; exempt counted.", "POA reported, not in overall.", "In overall.",
+     "Implement in .NET", "Yes", "CR-002-Dec rules 2-3"),
     # ── CR-001-Dec ──
     ("CR-001-Dec", "Backend", "backend/database.py", "_run_migrations — use_dpo clean-up", "Modified",
      "Non-DPO list carries enum names and values.", "Every boot cleared DPO on IP-DRG, ED Facility, ED Single Path.",

@@ -1,0 +1,24 @@
+NEW ROUTES
+  GET   /practicelab/analytics/workbook.xlsx          every analytics tab, one sheet each (from_date, to_date, specialty, scope)
+  GET   /auditor/batches/export.xlsx                  audit batch list (status, search)
+  PATCH /auditor/batches/{batch_id}/dpo               body {use_dpo: bool}
+  GET   /auditor/sessions/{session_id}/review/export  trainer review workbook
+  GET   /auditor/sessions/by-token/{token}/review/export  auditor's own workbook (403 until released)
+  GET   /auditor/sessions/{session_id}/report.pdf     one audit session as a PDF
+  GET   /auditor/analytics/topics                     audit performance by chart topic
+  GET   /auditor/analytics/matrix                     auditors x specialty|batch (group_by)
+
+NEW REQUEST FIELDS
+  POST /auditor/batches                body: use_dpo (bool, default false)
+  POST /auditor/sessions/{id}/save-draft, /submit   charts[].flagged (bool, default false)
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  /practicelab/practice-sessions/{id}/review, by-token, submit: charts[].dpo (when batch use_dpo), charts[].review rows carry weight (CC/MCC)
+  /auditor/sessions/{id}/submit and by-token (submitted): summary and results are null/[] until released;
+      DPO keys (review_score, review_total, review_correct, review_basis, sections, attributes) absent unless batch use_dpo;
+      results[]: audit_score, review (coder-shaped), lines, flagged, query_flag, query_text, auditor_notes, pass_threshold
+  /auditor/sessions/{id}/review: pass_threshold; charts[]: audit_score, review_score/correct/total, flagged
+  /auditor/batches/{id}: use_dpo
+SCHEMA (added automatically at startup)
+  audit_chart_drafts.flagged  BOOLEAN NOT NULL DEFAULT FALSE
+  audit_batches.use_dpo       BOOLEAN NOT NULL DEFAULT FALSE
