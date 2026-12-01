@@ -88,7 +88,9 @@ export function ReviewHeader({ chartNumber, score, passFail, flagged, children }
     <div style={s.head}>
       <span style={{ fontWeight: 700, fontSize: 14 }}>{chartNumber}</span>
       {score !== null && score !== undefined && (
-        <span style={{ fontWeight: 800, fontSize: 15, color: reviewScoreColor(score) }}>{Number(score).toFixed(1)}%</span>
+        // The grader's own PASS/FAIL decides the colour where there is one,
+        // so the screen can never disagree with a configured pass line.
+        <span style={{ fontWeight: 800, fontSize: 15, color: passFail ? pf.color : reviewScoreColor(score) }}>{Number(score).toFixed(1)}%</span>
       )}
       {passFail && <span style={{ ...s.badge, color: pf.color, background: pf.bg }}>{passFail}</span>}
       {flagged && <span title="Flagged by the coder"><Flag size={13} color="#d97706" /></span>}
@@ -107,7 +109,12 @@ function fmtPts(sec: ReviewSection) {
     : `${sec.points.toFixed(1)} pts`
 }
 
-export function SubmissionReview({ review }: { review?: ChartReview | null }) {
+/** Column names: the coder's by default; an auditor's review passes its own,
+ *  since the auditor corrected a claim rather than coded from blank. */
+export interface ReviewColumns { key: string; coded: string }
+const CODER_COLUMNS: ReviewColumns = { key: 'Answer key', coded: 'Coded' }
+
+export function SubmissionReview({ review, columns = CODER_COLUMNS }: { review?: ChartReview | null; columns?: ReviewColumns }) {
   if (!review || !review.sections?.length) return null
   const groups: Array<'Coding' | 'Reasoning'> = ['Coding', 'Reasoning']
   const { summary } = review
@@ -129,7 +136,7 @@ export function SubmissionReview({ review }: { review?: ChartReview | null }) {
             {review.sections.some(x => x.group === 'Reasoning') && (
               <div style={{ ...s.groupHead, color: GROUP_ACCENT[g] }}>{g === 'Coding' ? 'Coding' : 'Reasoning (MDM / Time)'}</div>
             )}
-            {secs.map(sec => <Section key={sec.key} sec={sec} accent={GROUP_ACCENT[g]} />)}
+            {secs.map(sec => <Section key={sec.key} sec={sec} accent={GROUP_ACCENT[g]} columns={columns} />)}
           </div>
         )
       })}
@@ -137,7 +144,7 @@ export function SubmissionReview({ review }: { review?: ChartReview | null }) {
   )
 }
 
-function Section({ sec, accent }: { sec: ReviewSection; accent: string }) {
+function Section({ sec, accent, columns }: { sec: ReviewSection; accent: string; columns: ReviewColumns }) {
   const pts = fmtPts(sec)
   const [showCorrect, setShowCorrect] = useState(false)
   const nCorrect = sec.rows.filter(r => r.status === 'correct').length
@@ -159,8 +166,8 @@ function Section({ sec, accent }: { sec: ReviewSection; accent: string }) {
           <thead>
             <tr>
               <th style={{ ...s.th, width: '24%' }}>Item</th>
-              <th style={{ ...s.th, width: '27%' }}>Answer key</th>
-              <th style={{ ...s.th, width: '27%' }}>Coded</th>
+              <th style={{ ...s.th, width: '27%' }}>{columns.key}</th>
+              <th style={{ ...s.th, width: '27%' }}>{columns.coded}</th>
               <th style={{ ...s.th, width: '22%' }}>Result</th>
             </tr>
           </thead>
@@ -264,5 +271,50 @@ export function ReviewExportButton({ sessionId, token, coderName }: {
     >
       <Download size={14} /> {busy ? 'Preparing…' : 'Export to Excel'}
     </button>
+  )
+}
+
+export interface ChartDpo {
+  overall: number
+  parts: { label: string; accuracy: number | null; correct: number; total: number }[]
+}
+
+/**
+ * Accuracy (DPO) for one chart, shown only when the batch is scored on it.
+ * Same name and the same pooled basis as the trainer reports and the auditor
+ * module (2026-12): every part prints correct / opportunities.
+ */
+export function DpoStrip({ dpo }: { dpo?: ChartDpo | null }) {
+  if (!dpo) return null
+  return (
+    <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', fontSize: 12, marginTop: 6,
+                  padding: '6px 10px', background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8 }}>
+      <span style={{ fontWeight: 700, color: '#374151' }}>Accuracy (DPO)</span>
+      <span style={{ fontWeight: 800, color: '#111827' }}>{dpo.overall}%</span>
+      {dpo.parts.map(p => (
+        <span key={p.label} style={{ color: '#6b7280' }}>
+          {p.label} <strong style={{ color: '#374151' }}>{p.accuracy == null ? 'NA' : `${p.accuracy}%`}</strong>
+          <span style={{ color: '#9ca3af' }}> ({p.correct}/{p.total})</span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * What the person typed while working the chart — their query to the
+ * physician, or their notes — shown with their result, as the trainer sees it
+ * (2026-12). Nothing is drawn when nothing was typed.
+ */
+export function TypedNotes({ query, notes }: { query?: string | null; notes?: string | null }) {
+  const q = (query || '').trim(), n = (notes || '').trim()
+  if (!q && !n) return null
+  const box = { fontSize: 12.5, lineHeight: 1.5, color: '#374151', background: '#f8fafc', border: '1px solid #e5e7eb',
+                borderRadius: 8, padding: '7px 10px', marginTop: 6, whiteSpace: 'pre-wrap' as const }
+  return (
+    <div>
+      {q && <div style={box}><strong>Your query to the physician:</strong> {q}</div>}
+      {n && <div style={box}><strong>Your notes:</strong> {n}</div>}
+    </div>
   )
 }

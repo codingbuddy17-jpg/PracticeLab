@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { GradingFeedback } from '../../components/GradingFeedback'
-import { SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
+import { DpoStrip, SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
 import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye } from 'lucide-react'
 import toast from 'react-hot-toast'
 import RandomisationStatsCard from '../../components/RandomisationStatsCard'
@@ -754,7 +754,7 @@ export function BatchDetailView({ batchId, onDRGReview, onResults }: any) {
             </button>
             {!isED && (
               <button style={styles.outlineBtn} title="Download per-coder scores, pass/fail, and feedback detail as Excel (.xlsx)"
-                onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export Results (.xlsx)</button>
+                onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export to Excel</button>
             )}
           </>
         )}
@@ -1093,7 +1093,7 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
                     title="Download this coder's report for this session only"
                     style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', color: '#4f46e5', padding: '3px 8px', fontSize: 12 }}
                   >
-                    <Download size={12} /> Report
+                    <Download size={12} /> PDF report
                   </button>
                 </>
               )}
@@ -1352,6 +1352,7 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
                     {/* Every line, right and wrong, classified by section —
                         for E/M that is level, diagnoses, CPT, then COPA / Data
                         Review / Risk element by element. */}
+                    <DpoStrip dpo={c.dpo} />
                     <SubmissionReview review={c.review} />
                     {/* The grader's own lines only when the review could not
                         be built for this result — otherwise every fact they

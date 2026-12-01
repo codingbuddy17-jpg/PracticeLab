@@ -443,8 +443,9 @@ class TestFilters:
         r = client.get("/auditor/analytics/export", params={"auditor": "Asha R"})
         assert r.status_code == 200, r.text
         import io
-        wb = load_workbook(filename=io.BytesIO(r.content), read_only=True)
-        rows = list(wb["By_Auditor"].iter_rows(values_only=True))
+        from xlsx_layout import load_content
+        wb = load_content(r.content)
+        rows = list(wb["By Auditor"].iter_rows(values_only=True))
         names = [row[0] for row in rows if row and row[0] == "Asha R"]
         assert names == ["Asha R"]
 
@@ -454,20 +455,21 @@ class TestFilters:
         r = client.get("/auditor/analytics/export")
         assert r.status_code == 200, r.text
         import io
-        wb = load_workbook(filename=io.BytesIO(r.content), read_only=True)
+        from xlsx_layout import load_content
+        wb = load_content(r.content)
 
         overview_terms = {row[0] for row in wb["Overview"].iter_rows(values_only=True)
                           if row and row[0]}
         specialty_headers = next(
             [c for c in row if c]
-            for row in wb["By_Specialty"].iter_rows(values_only=True)
+            for row in wb["By Specialty"].iter_rows(values_only=True)
             if row and row[0] == "Specialty")
 
         assert "Audit Score" in overview_terms
-        assert "Review Score" in overview_terms
+        assert "Accuracy (DPO)" in overview_terms
         assert "Error Detection Rate" in overview_terms
         assert "Audit Score" in specialty_headers
-        assert "Review Score" in specialty_headers
+        assert "Accuracy (DPO)" in specialty_headers
         assert "Error Detection Rate" in specialty_headers
         assert "Audit %" not in specialty_headers
 
@@ -529,8 +531,9 @@ class TestFilters:
         r = client.get("/auditor/analytics/export", params=params)
         assert r.status_code == 200, r.text
         import io
-        wb = load_workbook(filename=io.BytesIO(r.content), read_only=True)
-        rows = list(wb["By_Batch"].iter_rows(values_only=True))
+        from xlsx_layout import load_content
+        wb = load_content(r.content)
+        rows = list(wb["By Batch"].iter_rows(values_only=True))
         names = {row[0] for row in rows if row and row[0] in {"Old audit wave", "August audit wave"}}
         assert names == {"August audit wave"}
 
@@ -570,7 +573,7 @@ class TestPdfReports:
         assert _audit_headline(summary) == 94.0, "must read the blend"
 
         headline, detail, *_ = _audit_verdict(summary, pass_threshold=90)
-        assert headline == "GOOD"
+        assert headline == "ON TRACK"  # coder-module scale since 2026-12
         assert "94.0" in detail and "61.0" not in detail
         assert "audit accuracy" not in detail.lower()
         assert "Audit Score" in detail
@@ -582,7 +585,7 @@ class TestPdfReports:
                    "verdict_withheld_reason": "legacy sample-size reason"}
         headline, detail, *_ = _audit_verdict(summary, pass_threshold=90)
 
-        assert headline == "GOOD"
+        assert headline == "ON TRACK"  # coder-module scale since 2026-12
         assert "9/50" not in detail
         assert "review lines" not in detail
         assert "INDICATIVE" not in headline
@@ -679,7 +682,7 @@ class TestTotalsAndSearch:
         assert "opportunities" in body
         assert body["pass_threshold"] == 90
         assert body["review_total"] > 0
-        assert body["review_basis"] == "pooled code lines judged correctly"
+        assert body["review_basis"] == "pooled code lines and POA judged correctly"
 
     def test_the_trend_is_bucketed_by_date_not_batch_order(
             self, client, db, library):
@@ -756,7 +759,7 @@ class TestSectionScores:
         batch_id = make_batch(client, charts_per=6)
         _run(client, batch_id)
         body = client.get("/auditor/analytics/overview").json()
-        assert body["review_basis"] == "pooled code lines judged correctly"
+        assert body["review_basis"] == "pooled code lines and POA judged correctly"
         assert body["review_score"] == round(
             body["review_correct"] / body["review_total"] * 100, 2)
 

@@ -13,7 +13,7 @@ import {
   reopenAuditBatch, runAuditAllocation,
 } from '../../api/auditorApi'
 import {
-  downloadCoderListTemplate, getPoolPreview, parseCoderList, searchCharts,
+  downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
 } from '../../api'
 import { CoderPicker } from '../../components/CoderPicker'
 import { DIFFICULTIES } from '../practicelab/shared'
@@ -197,6 +197,13 @@ export function AuditBatches({ trainer }: { trainer: string }) {
             </button>
           )}
         </div>
+        <button style={s.ghostBtn} title="Export this list to Excel — current filters, all matching rows"
+          onClick={() => downloadAuditBatchList({
+            search: search.trim() || undefined,
+            status: statusFilter === 'all' ? undefined : statusFilter === 'open' ? 'Open' : 'Closed',
+          }).catch((e: any) => toast.error(e?.message || 'Export failed'))}>
+          <Download size={13} /> Export to Excel
+        </button>
       </div>
 
       {filtered.length === 0 ? (
@@ -331,6 +338,7 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
   const [tier, setTier] = useState('')
   const [busy, setBusy] = useState(false)
   const [showResults, setShowResults] = useState(false)
+  const [useDpo, setUseDpo] = useState(false)
 
   // Roster entry mirrors the coder batch screen exactly — same picker, same
   // Quick Add / Upload List toggle, same Excel template. Auditors and coders
@@ -422,6 +430,7 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
         quota_auto: mode === 'guided' ? quotaAuto : null,
         difficulty_tier: tier || null,
         show_results_to_auditor: showResults,
+        use_dpo: useDpo,
       })
       if (res.warning) toast(res.warning, { icon: '⚠️', duration: 6000 })
       toast.success('Audit batch created')
@@ -606,9 +615,20 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
           Show auditors their own results after submitting
         </label>
         <div style={s.note}>
-          On by default — seeing what you missed is most of the learning. Turn it off
-          if you plan to reuse these charts soon: the missed-error list describes what
-          was in the chart, though a chart met again carries a different version.
+          Off by default, as for coders. Seeing what you missed is most of the learning;
+          leave it off if you plan to reuse these charts soon, since the missed-error list
+          describes what was in the chart.
+        </div>
+      </div>
+
+      <div style={{ marginBottom: 16 }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+          <input type="checkbox" checked={useDpo} onChange={e => setUseDpo(e.target.checked)} />
+          Show auditors their Accuracy (DPO)
+        </label>
+        <div style={s.note}>
+          The same switch a PracticeLab batch has. Accuracy (DPO) is always calculated — it is
+          part of the Audit Score — this only decides whether auditors see it in their results.
         </div>
       </div>
 
@@ -907,6 +927,16 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
             {batch.specialty} · {batch.auditors.length} auditor(s) · {batch.allocation_mode} ·{' '}
             {batch.status}
           </div>
+          {/* PracticeLab's batch DPO switch, for auditors. Always calculated
+              (it is half the Audit Score); this decides whether auditors see it. */}
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+            <input type="checkbox" checked={!!batch.use_dpo}
+              onChange={async e => {
+                try { await setAuditBatchDpo(batchId, e.target.checked); await load() }
+                catch { toast.error('Could not change the DPO setting') }
+              }} />
+            Show auditors their Accuracy (DPO)
+          </label>
         </div>
         {batch.status === 'Open' && (
           <div style={s.actionRow}>
@@ -921,12 +951,12 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
                     try { await downloadAuditBatchReportPdf(batchId) }
                     catch { toast.error('No PDF report could be generated for this audit batch') }
                   }}>
-                  <FileSearch size={15} /> Report
+                  <FileSearch size={15} /> PDF report
                 </button>
                 <button style={s.outlineBtn}
                   title="Per-chart scores and every finding, as Excel (.xlsx)"
                   onClick={() => downloadAuditBatchResults(batchId)}>
-                  <Download size={15} /> Export Results (.xlsx)
+                  <Download size={15} /> Export to Excel
                 </button>
               </>
             )}
@@ -1006,7 +1036,7 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
             <button style={s.outlineBtn}
               title="Per-chart scores and every finding, as Excel (.xlsx)"
               onClick={() => downloadAuditBatchResults(batchId)}>
-              <Download size={15} /> Export Results (.xlsx)
+              <Download size={15} /> Export to Excel
             </button>
             <input style={{ ...s.input, width: 170 }} type="password" placeholder="Passphrase"
               value={reopenPass} onChange={e => setReopenPass(e.target.value)} />

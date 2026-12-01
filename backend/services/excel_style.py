@@ -102,3 +102,117 @@ def finish(ws, *, header: int = 1, **kw) -> None:
     """Both, in the order they need to happen. The usual call."""
     fit_columns(ws)
     header_row(ws, header, **kw)
+
+
+# ── The standard sheet ────────────────────────────────────────────────────────
+#
+# One layout for every sheet that holds rows (2026-12 standardisation, after a
+# side-by-side of all 18 exports): a title on row 1, one line on how to read it
+# on row 2, the column headings on row 3 — frozen and filtered — and data from
+# row 4. The auditor exports already worked this way and were the clearer for
+# it: the note is where "NA means nothing of that kind existed" and "points out
+# of the configured weight" get said, inside the file that needs saying it.
+# Sheet names use spaces, never underscores; column names are plain words.
+
+TITLE_FONT = Font(bold=True, size=12, color=NAVY)
+NOTE_FONT = Font(italic=True, size=9, color=GREY)
+
+
+def na(value):
+    """None means the thing never existed: say NA, never imply a zero."""
+    return "NA" if value is None else value
+
+
+def standard_sheet(wb, name: str, title: str, note: str, headers: list, rows: list):
+    """Build one sheet in the house layout and return it."""
+    ws = wb.create_sheet(name[:31])
+    ws.cell(row=1, column=1, value=title).font = TITLE_FONT
+    if note:
+        ws.cell(row=2, column=1, value=note).font = NOTE_FONT
+    for c, h in enumerate(headers, start=1):
+        ws.cell(row=3, column=c, value=h)
+    for r, row in enumerate(rows, start=4):
+        for c, v in enumerate(row, start=1):
+            ws.cell(row=r, column=c, value=v).border = CELL_BORDER
+    fit_columns(ws)
+    # The title and note are long single cells; they must not widen column A.
+    longest_a = max([len(str(h)) for h in headers[:1]] +
+                    [len(str(row[0])) for row in rows if row] + [10])
+    ws.column_dimensions["A"].width = min(52, longest_a + 2)
+    header_row(ws, 3)
+    return ws
+
+
+def retitle(wb, titles: dict) -> None:
+    """
+    Bring an already-built workbook into the standard layout: insert a title
+    and a note above each sheet's row-1 headings, then move the frozen pane and
+    the filter down with them, and add a filter where a row sheet had none.
+
+    For the exports built cell by cell (grids with their own colouring), where
+    rebuilding each through standard_sheet would risk the colouring. `titles`
+    maps sheet name -> (title, note); sheets not named are left as they are.
+    """
+    from openpyxl.utils.cell import coordinate_from_string, range_boundaries
+    for ws in wb.worksheets:
+        if ws.title not in titles:
+            continue
+        title, note = titles[ws.title]
+        freeze = ws.freeze_panes
+        filt = ws.auto_filter.ref
+        ws.insert_rows(1, 2)
+        ws.cell(row=1, column=1, value=title).font = TITLE_FONT
+        if note:
+            ws.cell(row=2, column=1, value=note).font = NOTE_FONT
+        if freeze:
+            col, row = coordinate_from_string(freeze)
+            ws.freeze_panes = f"{col}{row + 2}"
+        else:
+            ws.freeze_panes = "A4"
+        last = get_column_letter(ws.max_column)
+        if filt:
+            c1, r1, c2, r2 = range_boundaries(filt)
+            ws.auto_filter.ref = f"{get_column_letter(c1)}{r1 + 2}:{get_column_letter(c2)}{max(r2 + 2, ws.max_row)}"
+        elif ws.max_row > 3:
+            ws.auto_filter.ref = f"A3:{last}{ws.max_row}"
+
+
+def append_workbook(target, data: bytes, rename=None) -> list:
+    """
+    Copy every sheet of an .xlsx (as bytes) into `target`, cell by cell with
+    its styling, widths, frozen pane, filter and merged ranges.
+
+    Lets one "Export all" workbook be assembled from the exports each tab
+    already produces, so the sheet in the combined file and the file a tab
+    exports on its own cannot drift. Returns the sheet names added.
+    """
+    import io
+    from copy import copy
+    from openpyxl import load_workbook
+    src = load_workbook(io.BytesIO(data))
+    added = []
+    for ws in src.worksheets:
+        name = (rename(ws.title) if rename else ws.title)[:31]
+        base, n = name, 2
+        while name in target.sheetnames:
+            name = f"{base[:28]} {n}"
+            n += 1
+        out = target.create_sheet(name)
+        for row in ws.iter_rows():
+            for c in row:
+                if c.value is None and not c.has_style:
+                    continue
+                d = out.cell(row=c.row, column=c.column, value=c.value)
+                if c.has_style:
+                    d.font, d.fill, d.border = copy(c.font), copy(c.fill), copy(c.border)
+                    d.alignment, d.number_format = copy(c.alignment), c.number_format
+        for key, dim in ws.column_dimensions.items():
+            out.column_dimensions[key].width = dim.width
+        for key, dim in ws.row_dimensions.items():
+            out.row_dimensions[key].height = dim.height
+        for rng in ws.merged_cells.ranges:
+            out.merge_cells(str(rng))
+        out.freeze_panes = ws.freeze_panes
+        out.auto_filter.ref = ws.auto_filter.ref
+        added.append(name)
+    return added

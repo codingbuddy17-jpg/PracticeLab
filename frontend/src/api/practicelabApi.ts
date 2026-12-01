@@ -734,3 +734,19 @@ export async function getPLEmLevels(f: PLFilters = {}, scope = 'formal') {
     graded_charts: number; code_pairs_examined: number
   }
 }
+
+/**
+ * Every analytics tab in one workbook, a sheet per tab, current filters and
+ * scope applied — the same pattern as the Auditor module's export (2026-12).
+ */
+export async function downloadPLAnalyticsWorkbook(f: PLFilters = {}, scope = 'formal') {
+  const { data } = await api.get('/practicelab/analytics/workbook.xlsx', {
+    params: { ...fp(f), scope }, responseType: 'blob',
+  })
+  const url = URL.createObjectURL(data as Blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'PracticeLab_Analytics.xlsx'
+  document.body.appendChild(a); a.click(); a.remove()
+  URL.revokeObjectURL(url)
+}

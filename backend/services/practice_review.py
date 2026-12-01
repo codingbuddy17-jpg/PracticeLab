@@ -647,13 +647,18 @@ def review_workbook(header: dict, charts: List[dict]) -> bytes:
     ws = wb.active
     ws.title = "Summary"
     ws.append(["Coder", "Specialty", "Submitted", "Chart", "Score %", "Result",
-               "Correct", "Wrong code", "Missed", "Extra", "Differs"])
+               "Correct", "Wrong code", "Missed", "Extra", "Differs",
+               "Flagged", "Query raised", "Coder notes / query text"])
     for c in charts:
         s = (c.get("review") or {}).get("summary") or {}
+        # The text the coder typed while coding travels with their result —
+        # the query to the physician on an inpatient chart, notes otherwise.
         ws.append([header.get("coder_name"), c.get("specialty") or header.get("specialty"),
                    header.get("submitted_at"), c.get("chart_number"), c.get("total_score"),
                    c.get("pass_fail"), s.get("correct", 0), s.get("wrong", 0),
-                   s.get("missed", 0), s.get("extra", 0), s.get("different", 0)])
+                   s.get("missed", 0), s.get("extra", 0), s.get("different", 0),
+                   "Yes" if c.get("flagged") else "", "Yes" if c.get("query_flag") else "",
+                   (c.get("coder_notes") or "").strip()])
         pf = ws.cell(row=ws.max_row, column=6)
         if pf.value in ("PASS", "FAIL"):
             pf.fill, pf.font = (PASS_FILL, PASS_FONT) if pf.value == "PASS" else (FAIL_FILL, FAIL_FONT)
@@ -698,5 +703,12 @@ def review_workbook(header: dict, charts: List[dict]) -> bytes:
     rv.column_dimensions["K"].width = 60
 
     buf = io.BytesIO()
+    from services.excel_style import retitle
+    retitle(wb, {
+        "Summary": (f"Practice review: {header.get('coder_name') or ''}".strip(),
+                    "One row per chart. Correct / Wrong code / Missed / Extra / Differs count review lines."),
+        "Review": ("Line-by-line review",
+                   "Every line the key and the coder produced, right and wrong. Filter Result to see only errors."),
+    })
     wb.save(buf)
     return buf.getvalue()

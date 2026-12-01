@@ -266,7 +266,10 @@ def score_chart(ground_truth: list[dict], findings: list[dict],
                 # "found 2 of 4" both come out at 50% and are entirely
                 # different coaching conversations.
                 detected_not_corrected += 1
-                matched.append({"planting": planting, "outcome": "detected_not_corrected"})
+                # The finding rides along so the auditor's results can show
+                # what they changed it to beside what it should have been.
+                matched.append({"planting": planting, "outcome": "detected_not_corrected",
+                                "finding": f})
 
     over = [f for i, f in enumerate(findings) if i not in used_findings]
 

@@ -1046,6 +1046,32 @@ def _build_coder_results(session_id: int, db) -> list:
             res["pcs_answer_key"] = pick(res["pcs_answer_key"], k.pcs)
             res["cpt_answer_key"] = pick(res["cpt_answer_key"], k.cpt)
             res["pdx_poa_answer_key"] = k.pdx_poa or ""
+    # Accuracy (DPO) per chart, when — and only when — the batch is scored on
+    # it (2026-12: the coder sees their DPO on their own results, as the
+    # auditor sees theirs). Read from the mirrored grading row, where it was
+    # computed; never recomputed here.
+    from models import Batch, GradingResult
+    sess_row = db.execute(text(
+        "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
+    batch = db.query(Batch).filter(Batch.id == sess_row[0]).first() if sess_row and sess_row[0] else None
+    if batch is not None and getattr(batch, "use_dpo", False):
+        graded = {g.chart_id: g for g in db.query(GradingResult).filter(
+            GradingResult.batch_id == batch.id, GradingResult.coder_name == sess_row[1])}
+        for res in results:
+            g = graded.get(res["chart_id"])
+            if g is None or g.dpo_overall_accuracy is None:
+                continue
+            res["dpo"] = {
+                "overall": g.dpo_overall_accuracy,
+                "parts": [
+                    {"label": label, "accuracy": acc, "correct": c, "total": t}
+                    for label, acc, c, t in (
+                        ("Diagnosis", g.dpo_dx_accuracy, g.dpo_dx_correct, g.dpo_dx_total),
+                        ("POA", g.dpo_poa_accuracy, g.dpo_poa_correct, g.dpo_poa_total),
+                        ("Procedure", g.dpo_proc_accuracy, g.dpo_proc_correct, g.dpo_proc_total))
+                    if t],
+            }
+
     em_cfg = None
     for res, r in zip(results, rows):
         ak = em = None

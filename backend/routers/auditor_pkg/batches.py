@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import (
-    AnswerKey, AuditAllocationCycle, AuditAssignment, AuditBatch, AuditKeySet,
+    AnswerKey, AuditAllocationCycle, AuditAssignment, AuditBatch, AuditChartDraft, AuditKeySet,
     AuditBatchAuditor, AuditResult, AuditSession, AuditSource, BatchStatus,
     Chart,
 )
@@ -59,6 +59,7 @@ class BatchCreate(BaseModel):
     clean_share: int = 30
     difficulty_tier: Optional[str] = None
     show_results_to_auditor: bool = False
+    use_dpo: bool = False
 
 
 class AllocationRun(BaseModel):
@@ -131,6 +132,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
         quota_auto=payload.quota_auto, clean_share=payload.clean_share,
         difficulty_tier=payload.difficulty_tier,
         show_results_to_auditor=payload.show_results_to_auditor,
+        use_dpo=payload.use_dpo,
         created_by=payload.created_by, status=BatchStatus.OPEN,
         notes=[], tags=[],
     )
@@ -214,6 +216,32 @@ def list_batches(status: Optional[str] = None,
         }}
 
 
+@router.get("/batches/export.xlsx")
+def export_batch_list(status: Optional[str] = None, search: Optional[str] = None,
+                      db: Session = Depends(get_db)):
+    """
+    The batch list as filtered on screen, every matching row — PracticeLab has
+    had this; the Auditor module had not. Declared before /batches/{batch_id}
+    so the literal path is not read as an id. Pages through list_batches so the
+    counting stays in SQL.
+    """
+    import io
+    from fastapi.responses import StreamingResponse
+    from services.audit_export import export_batch_list as build
+    from services.download_headers import content_disposition
+    rows, offset = [], 0
+    while True:
+        page = list_batches(status=status, search=search, limit=200, offset=offset, db=db)
+        rows += page["batches"]
+        offset += 200
+        if offset >= page["total"]:
+            break
+    return StreamingResponse(
+        io.BytesIO(build(rows)),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=content_disposition("Audit_Batches.xlsx", "Audit_Batches.xlsx"))
+
+
 @router.get("/batches/{batch_id}")
 def get_batch(batch_id: int, db: Session = Depends(get_db)):
     batch = get_batch_or_404(db, batch_id)
@@ -272,6 +300,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
         "quota_auto": batch.quota_auto,
         "difficulty_tier": batch.difficulty_tier,
         "show_results_to_auditor": bool(batch.show_results_to_auditor),
+        "use_dpo": bool(getattr(batch, "use_dpo", False)),
         "categories": batch.categories or [], "difficulties": batch.difficulties or [],
         "auditors": [{"name": a.auditor_name, "emp_id": a.emp_id} for a in auditors],
         "assignments": by_auditor,
@@ -631,6 +660,9 @@ def export_batch(batch_id: int, db: Session = Depends(get_db)):
             .join(Chart, Chart.id == AuditResult.chart_id)
             .filter(AuditResult.batch_id == batch_id)
             .order_by(AuditResult.auditor_name, Chart.chart_number).all())
+    sids = {r.session_id for r, _c in rows if r.session_id}
+    drafts = {(d.session_id, d.chart_id): d for d in db.query(AuditChartDraft)
+              .filter(AuditChartDraft.session_id.in_(sids)).all()} if sids else {}
 
     charts = [{
         "auditor_name": r.auditor_name, "emp_id": r.emp_id,
@@ -650,6 +682,11 @@ def export_batch(batch_id: int, db: Session = Depends(get_db)):
         "query_correct": r.query_correct,
         "detected_not_corrected": r.detected_not_corrected,
         "outcomes": r.feedback or [],
+        # What the auditor typed on the chart travels with the result.
+        "query_text": (drafts[(r.session_id, r.chart_id)].query_text or "")
+        if (r.session_id, r.chart_id) in drafts else "",
+        "auditor_notes": (drafts[(r.session_id, r.chart_id)].auditor_notes or "")
+        if (r.session_id, r.chart_id) in drafts else "",
     } for r, c in rows]
 
     summary = _session_summary(score_session(
@@ -694,6 +731,24 @@ def batch_report_pdf(batch_id: int, db: Session = Depends(get_db)):
         media_type="application/pdf",
         headers=content_disposition(f"{batch.name}_Audit_Batch_Report.pdf",
                                     "Audit_Batch_Report.pdf"))
+
+
+class BatchDpo(BaseModel):
+    use_dpo: bool
+
+
+@router.patch("/batches/{batch_id}/dpo")
+def set_batch_dpo(batch_id: int, payload: BatchDpo, db: Session = Depends(get_db)):
+    """
+    Show or hide the auditor's Accuracy (DPO) — the counterpart of PracticeLab's
+    batch scoring switch, and ungated as that one is. Nothing is rescored: the
+    figure is always computed (it is half the Audit Score); this decides only
+    whether the auditor sees it.
+    """
+    batch = get_batch_or_404(db, batch_id)
+    batch.use_dpo = bool(payload.use_dpo)
+    db.commit()
+    return {"batch_id": batch.id, "use_dpo": batch.use_dpo}
 
 
 class BatchClose(BaseModel):

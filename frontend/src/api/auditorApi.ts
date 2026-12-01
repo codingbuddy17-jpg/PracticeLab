@@ -64,6 +64,7 @@ export type AuditChart = {
     query_flag: boolean
     query_text: string | null
     auditor_notes: string | null
+    flagged?: boolean
   } | null
 }
 
@@ -79,6 +80,18 @@ export type AuditSessionData = {
   form?: FormSpec
   charts: AuditChart[]
   results?: AuditResultRow[]
+  /** The configured pass line; sent with results. */
+  pass_threshold?: number
+  summary?: AuditSummary | null
+}
+
+/** One line of an auditor's own results: an error they missed, a correction
+ *  that was wrong, or a change that needed none — with the right answer. */
+export type AuditResultLine = {
+  outcome: 'missed' | 'detected_not_corrected' | 'over_call'
+  action?: string; section?: string; field?: string | null; line?: number | null
+  claim_value?: string | null; correct_value?: string | null; pcs_character?: string | null
+  auditor_value?: string | null
 }
 
 /**
@@ -89,6 +102,11 @@ export type AuditSessionData = {
 export type AuditResultRow = {
   chart_id: number
   chart_number: string
+  /** The chart's Audit Score (detection and review blended). */
+  audit_score?: number | null
+  review_score?: number | null
+  review_correct?: number | null
+  review_total?: number | null
   audit_accuracy: number
   add_accuracy: number | null
   revise_accuracy: number | null
@@ -97,10 +115,15 @@ export type AuditResultRow = {
   detected_not_corrected: Record<string, unknown>[]
   over_calls: number
   query_correct: boolean | null
+  lines?: AuditResultLine[]
+  /** The coder-shaped review: every line, classified (services/audit_review.py). */
+  review?: { sections: any[]; summary: Record<string, number> }
 }
 
 export type AuditSummary = {
   charts: number
+  audit_score?: number | null
+  review_score?: number | null
   audit_accuracy: number
   audit_accuracy_basis: string
   clean_charts: number
@@ -137,6 +160,7 @@ export type ChartWork = {
   query_flag: boolean
   query_text?: string | null
   auditor_notes?: string | null
+  flagged?: boolean
 }
 
 // ── auditor-facing ───────────────────────────────────────────────────────────
@@ -156,6 +180,7 @@ export async function submitAuditSession(sessionId: number, charts: ChartWork[])
   return data as {
     submitted: boolean
     show_results: boolean
+    pass_threshold?: number
     summary: AuditSummary
     results: AuditResultRow[]
   }
@@ -405,4 +430,48 @@ export async function setAuditCcBoundary(chartId: number, value: string,
   const { data } = await api.post(`/auditor/keys/chart/${chartId}/cc-boundary`,
     { cc_boundary: value, passphrase })
   return data as { chart_id: number; cc_boundary: string | null }
+}
+
+// ── 2026-12: exports the Auditor module lacked beside PracticeLab ────────────
+
+/** The trainer's line-by-line workbook for one audit session. */
+export function downloadAuditSessionReview(sessionId: number, auditorName: string) {
+  return downloadFile(`/auditor/sessions/${sessionId}/review/export`,
+    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+}
+
+/** The auditor's own workbook, by access code — refused until results are released. */
+export function downloadAuditSessionReviewByToken(token: string, auditorName: string) {
+  return downloadFile(`/auditor/sessions/by-token/${token}/review/export`,
+    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+}
+
+/** One audit session as a PDF report. */
+export function downloadAuditSessionReportPdf(sessionId: number, auditorName: string) {
+  return downloadFile(`/auditor/sessions/${sessionId}/report.pdf`,
+    `AuditSession_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.pdf`)
+}
+
+/** The audit batch list as filtered on screen. */
+export function downloadAuditBatchList(filters: { status?: string; search?: string }) {
+  return downloadFile('/auditor/batches/export.xlsx', 'Audit_Batches.xlsx',
+    { status: filters.status || undefined, search: filters.search || undefined })
+}
+
+/** Audit performance by chart topic (PracticeLab's Topic Mastery, for auditors). */
+export async function getAuditTopics(params: Record<string, unknown> = {}) {
+  const { data } = await api.get('/auditor/analytics/topics', { params })
+  return data as { topics: Record<string, any>[]; pass_threshold: number }
+}
+
+/** Auditors against specialties or batches (PracticeLab's Coder Matrix). */
+export async function getAuditMatrix(params: Record<string, unknown> = {}) {
+  const { data } = await api.get('/auditor/analytics/matrix', { params })
+  return data as { group_by: string; columns: string[]; rows: Record<string, any>[]; pass_threshold: number }
+}
+
+/** Show or hide auditors' Accuracy (DPO) for one batch (PracticeLab's batch switch). */
+export async function setAuditBatchDpo(batchId: number, useDpo: boolean) {
+  const { data } = await api.patch(`/auditor/batches/${batchId}/dpo`, { use_dpo: useDpo })
+  return data as { batch_id: number; use_dpo: boolean }
 }

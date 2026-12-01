@@ -137,12 +137,16 @@ class AuditBatch(Base):
     # passes; at 30% they score 85.5% and fail, which is the whole point.
     clean_share = Column(Integer, nullable=False, default=30)
     difficulty_tier = Column(String(20), nullable=True)
-    # Whether auditors see their own results after submitting. On by default —
-    # seeing what you missed is most of the learning — but a trainer recycling
-    # a chart may want it off, since the missed-findings list describes what
-    # was in that chart. Versions blunt this: a chart met again carries
-    # different errors.
+    # Whether auditors see their own results after submitting. Off by default,
+    # as for coders; a trainer turns it on per batch. Seeing what you missed is
+    # most of the learning, but a trainer recycling a chart may keep it off,
+    # since the missed-findings list describes what was in that chart.
     show_results_to_auditor = Column(Boolean, nullable=False, default=False)
+    # Whether the auditor is shown their Accuracy (DPO) — the same switch a
+    # PracticeLab batch has (2026-12). It is always COMPUTED, because it is
+    # half of the Audit Score the verdict is decided on; this only decides
+    # whether the auditor sees it as its own figure.
+    use_dpo = Column(Boolean, nullable=False, default=False)
 
     created_by = Column(String(100), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -290,6 +294,9 @@ class AuditChartDraft(Base):
     query_flag = Column(Boolean, nullable=False, default=False)
     query_text = Column(Text, nullable=True)
     auditor_notes = Column(Text, nullable=True)
+    # The auditor's own "come back to this" marker, as coders have. Optional
+    # and never scored: it says nothing about the chart's content.
+    flagged = Column(Boolean, nullable=False, default=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 

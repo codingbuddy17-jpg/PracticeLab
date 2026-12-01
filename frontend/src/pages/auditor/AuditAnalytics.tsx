@@ -10,12 +10,13 @@ import {
   downloadAuditAnalytics, downloadAuditAuditorReportPdf, downloadAuditBatchReportPdf,
   downloadAuditBatchResults,
   getAuditByAuditor, getAuditByBatch, getAuditBySpecialty, getAuditChartSignals,
-  getAuditDetection, getAuditOverview, getAuditPattern,
+  getAuditDetection, getAuditMatrix, getAuditOverview, getAuditPattern, getAuditTopics,
 } from '../../api/auditorApi'
+import { reviewScoreColor } from '../../theme'
 import s from './styles'
 import { AUDITABLE } from './constants'
 
-const TABS = ['Overview', 'Review Metrics', 'Auditors', 'Batches', 'Specialties', 'Error Patterns', 'Chart Signals'] as const
+const TABS = ['Overview', 'Accuracy (DPO)', 'Auditors', 'Batches', 'Specialties', 'Topics', 'Matrix', 'Error Patterns', 'Chart Signals'] as const
 type Tab = typeof TABS[number]
 type Filters = { from_date?: string; to_date?: string; specialty?: string }
 type ScoreKind = 'audit' | 'review' | 'detection'
@@ -28,9 +29,9 @@ const SCORE_FIELD: Record<ScoreKind, { label: string; field: string; title: stri
     title: 'Weighted score used for the auditor training verdict.',
   },
   review: {
-    label: 'Review Score',
+    label: 'Accuracy (DPO)',
     field: 'review_score',
-    title: 'Code-line review score: how often audited lines were judged correctly.',
+    title: 'Accuracy (DPO): code lines and POA judged correctly, pooled over every opportunity — the same measure as the coder module.',
   },
   detection: {
     label: 'Error Detection Rate',
@@ -93,6 +94,9 @@ export function AuditAnalytics() {
   }, { replace: false })
   const [overview, setOverview] = useState<any>(null)
   const [specialties, setSpecialties] = useState<any[]>([])
+  const [topics, setTopics] = useState<any[]>([])
+  const [matrix, setMatrix] = useState<any>(null)
+  const [matrixBy, setMatrixBy] = useState<'specialty' | 'batch'>('specialty')
   const [batches, setBatches] = useState<any[]>([])
   const [auditors, setAuditors] = useState<any[]>([])
   const [chartSignals, setChartSignals] = useState<any>(null)
@@ -134,7 +138,7 @@ export function AuditAnalytics() {
     async function fetchFor(t: Tab) {
       if (loaded[t]) return
       try {
-        if (t === 'Specialties' || t === 'Review Metrics') {
+        if (t === 'Specialties' || t === 'Accuracy (DPO)') {
           const sp = await getAuditBySpecialty(filters)
           if (cancelled) return
           setSpecialties(sp.specialties)
@@ -142,6 +146,10 @@ export function AuditAnalytics() {
           const d = await getAuditDetection(filters)
           if (cancelled) return
           setDetection(d)
+        } else if (t === 'Topics') {
+          const tp = await getAuditTopics(filters)
+          if (cancelled) return
+          setTopics(tp.topics)
         } else if (t === 'Chart Signals') {
           const ch = await getAuditChartSignals(filters)
           if (cancelled) return
@@ -153,6 +161,16 @@ export function AuditAnalytics() {
     fetchFor(tab)
     return () => { cancelled = true }
   }, [tab, filters, loaded])
+
+  // The matrix reloads when its grouping changes, not only on a filter change.
+  useEffect(() => {
+    if (tab !== 'Matrix') return
+    let cancelled = false
+    getAuditMatrix({ ...filters, group_by: matrixBy })
+      .then(m => { if (!cancelled) setMatrix(m) })
+      .catch(() => { if (!cancelled) toast.error('Could not load Matrix') })
+    return () => { cancelled = true }
+  }, [tab, filters, matrixBy])
 
   // Auditors search the server rather than a loaded page, so someone past the
   // cap is still findable. Debounced, because it fires per keystroke.
@@ -249,7 +267,7 @@ export function AuditAnalytics() {
           {refreshing && <div style={s.sub}>Updating...</div>}
         </div>
         <button style={s.outlineBtn} onClick={() => downloadAuditAnalytics(filters)}>
-          <Download size={15} /> Export Workbook
+          <Download size={15} /> Export to Excel
         </button>
       </div>
 
@@ -278,7 +296,7 @@ export function AuditAnalytics() {
             <OverviewTab overview={overview} trend={trend}
               cleanOpportunity={cleanOpportunity} threshold={threshold} />
           )}
-          {tab === 'Review Metrics' && (
+          {tab === 'Accuracy (DPO)' && (
             <ReviewMetricsTab overview={overview} specialties={specialties} threshold={threshold} />
           )}
           {tab === 'Auditors' && (
@@ -292,6 +310,8 @@ export function AuditAnalytics() {
             query={batchSearch} setQuery={setBatchSearch}
             sort={batchSort} setSort={setBatchSort} threshold={threshold} />}
           {tab === 'Specialties' && <SpecialtiesTab rows={specialties} threshold={threshold} />}
+          {tab === 'Topics' && <TopicsTab rows={topics} threshold={threshold} />}
+          {tab === 'Matrix' && <MatrixTab data={matrix} by={matrixBy} setBy={setMatrixBy} threshold={threshold} />}
           {tab === 'Error Patterns' && <ErrorPatternsTab data={detection} threshold={threshold} filters={filters} />}
           {tab === 'Chart Signals' && <ChartSignalsTab data={chartSignals} query={chartSearch} setQuery={setChartSearch} threshold={threshold} />}
         </>
@@ -750,7 +770,7 @@ function AuditorsTab({ rows, matched, query, setQuery, selected, setSelected, pr
         <Panel title="Auditor Profile"
           right={<button style={s.outlineBtn}
             onClick={() => downloadAuditAuditorReportPdf(selected.auditor_key || selected.auditor_name, filters)}>
-            <FileText size={14} /> PDF
+            <FileText size={14} /> PDF report
           </button>}>
           {!profile ? <div style={s.empty}>Loading profile...</div> : (
             <div style={stackStyle}>
@@ -832,7 +852,7 @@ function SpecialtiesTab({ rows, threshold }: { rows: any[]; threshold: number })
             <Tooltip formatter={(v: any, name: any) => [`${v}%`, name]} contentStyle={tooltipStyle} />
             <Legend wrapperStyle={{ fontSize: 11 }} />
             <Bar dataKey="audit_score" name="Audit Score" fill="#7c3aed" radius={[0, 5, 5, 0]} />
-            <Bar dataKey="review_score" name="Review Score" fill="#2563eb" radius={[0, 5, 5, 0]} />
+            <Bar dataKey="review_score" name="Accuracy (DPO)" fill="#2563eb" radius={[0, 5, 5, 0]} />
             <Bar dataKey="audit_accuracy" name="Error Detection Rate" fill="#059669" radius={[0, 5, 5, 0]} />
           </BarChart>
         </ResponsiveContainer>
@@ -1101,7 +1121,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
   const { shown: visible, control } = useShowMore(rows)
   const headerDefs: Record<string, string> = {
     'Audit Score': SCORE_FIELD.audit.title,
-    'Review Score': SCORE_FIELD.review.title,
+    'Accuracy (DPO)': SCORE_FIELD.review.title,
     'Error Detection Rate': SCORE_FIELD.detection.title,
     'Clean Chart Score': 'Performance on charts with no introduced errors.',
     'Opportunity Chart Score': 'Performance on charts with introduced errors.',
@@ -1113,7 +1133,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
       <div style={{ overflowX: 'auto' }}>
         <table style={tableStyle}>
           <thead>
-            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Review Score', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'PCS/CPT Score', 'Overcalls'].map(h => (
+            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'PCS/CPT Score', 'Overcalls'].map(h => (
               <th key={h} style={th} title={headerDefs[h]}>{h}</th>
             ))}</tr>
           </thead>
@@ -1149,7 +1169,7 @@ function CompactBatchTable({ rows, showActions = false, threshold = 90 }: {
     <div style={{ overflowX: 'auto', marginTop: 12 }}>
       <table style={tableStyle}>
         <thead>
-          <tr>{['Batch', 'Specialty', 'Auditors', 'Charts', 'Audit Score', 'Review Score', 'Error Detection Rate', 'Clean', 'Opportunity', 'Procedure', 'Last Scored', showActions ? '' : null].filter(Boolean).map(h => <th key={String(h)} style={th}>{h}</th>)}</tr>
+          <tr>{['Batch', 'Specialty', 'Auditors', 'Charts', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean', 'Opportunity', 'Procedure', 'Last Scored', showActions ? '' : null].filter(Boolean).map(h => <th key={String(h)} style={th}>{h}</th>)}</tr>
         </thead>
         <tbody>
           {rows.map(r => (
@@ -1168,8 +1188,8 @@ function CompactBatchTable({ rows, showActions = false, threshold = 90 }: {
               {showActions && (
                 <td style={{ ...td, textAlign: 'right' }}>
                   <span style={{ display: 'inline-flex', gap: 6 }}>
-                    <button style={miniBtn} onClick={() => downloadAuditBatchReportPdf(r.batch_id)}>PDF</button>
-                    <button style={miniBtn} onClick={() => downloadAuditBatchResults(r.batch_id)}>Workbook</button>
+                    <button style={miniBtn} onClick={() => downloadAuditBatchReportPdf(r.batch_id)}>PDF report</button>
+                    <button style={miniBtn} onClick={() => downloadAuditBatchResults(r.batch_id)}>Export to Excel</button>
                   </span>
                 </td>
               )}
@@ -1650,3 +1670,88 @@ const th: React.CSSProperties = { textAlign: 'left', fontSize: 11, fontWeight: 8
 const td: React.CSSProperties = { padding: '10px 12px', borderBottom: '1px solid #f9fafb', whiteSpace: 'nowrap' }
 const miniBtn: React.CSSProperties = { fontSize: 11, fontWeight: 800, color: '#7c3aed', background: '#fff', border: '1px solid #ddd6fe', borderRadius: 6, padding: '4px 9px', cursor: 'pointer' }
 const signalChipStyle: React.CSSProperties = { fontSize: 10.5, fontWeight: 800, padding: '2px 7px', borderRadius: 6, whiteSpace: 'nowrap' }
+
+
+/** Audit performance by chart topic — PracticeLab's Topics tab, for auditors. */
+function TopicsTab({ rows, threshold }: { rows: any[]; threshold: number }) {
+  const { shown, control } = useShowMore(rows)
+  if (!rows.length) return <div style={s.empty}>No topic data yet.</div>
+  return (
+    <div style={stackStyle}>
+      <Panel title="Topics, weakest first">
+        <div style={{ overflowX: 'auto' }}>
+          <table style={tableStyle}>
+            <thead><tr>{['Topic', 'Charts', 'Auditors', 'Audit Score', 'Error Detection Rate', 'Over-calls'].map(h =>
+              <th key={h} style={th}>{h}</th>)}</tr></thead>
+            <tbody>
+              {shown.map((r, i) => (
+                <tr key={i}>
+                  <td style={td}><strong>{r.topic}</strong></td>
+                  <td style={td}>{r.charts}</td>
+                  <td style={td}>{r.auditors}</td>
+                  <td style={{ ...td, fontWeight: 700, color: reviewScoreColor(r.audit_score, threshold) }}>
+                    {r.audit_score == null ? 'NA' : `${r.audit_score}%`}</td>
+                  <td style={td} title="Pooled: errors found and corrected / errors introduced">
+                    {r.detection_rate == null ? 'NA' : `${r.detection_rate}%`}
+                    <span style={{ color: '#9ca3af', marginLeft: 6 }}>{r.found}/{r.introduced}</span></td>
+                  <td style={td}>{r.over_calls}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {control}
+      </Panel>
+    </div>
+  )
+}
+
+/** Auditors against specialties or batches — PracticeLab's Matrix tab. */
+function MatrixTab({ data, by, setBy, threshold }: {
+  data: any; by: 'specialty' | 'batch'; setBy: (v: 'specialty' | 'batch') => void; threshold: number
+}) {
+  const toggle = (
+    <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+      {(['specialty', 'batch'] as const).map(v => (
+        <button key={v} onClick={() => setBy(v)} style={{ ...miniBtn, fontWeight: by === v ? 800 : 500 }}>
+          By {v}
+        </button>
+      ))}
+    </div>
+  )
+  if (!data || !data.rows?.length) return <div style={stackStyle}>{toggle}<div style={s.empty}>No matrix data yet.</div></div>
+  return (
+    <div style={stackStyle}>
+      <Panel title={`Auditors by ${by} — Audit Score`}>
+        {toggle}
+        <div style={{ overflowX: 'auto' }}>
+          <table style={tableStyle}>
+            <thead><tr>
+              <th style={th}>Auditor</th>
+              {data.columns.map((c: string) => <th key={c} style={th}>{c}</th>)}
+              <th style={th}>Overall</th>
+            </tr></thead>
+            <tbody>
+              {data.rows.map((r: any, i: number) => (
+                <tr key={i}>
+                  <td style={td}><strong>{r.auditor}</strong></td>
+                  {data.columns.map((c: string) => {
+                    const cell = r.cells[c]
+                    return (
+                      <td key={c} style={{ ...td, color: cell ? reviewScoreColor(cell.score, threshold) : '#d1d5db', fontWeight: 700 }}
+                        title={cell ? `${cell.charts} chart(s)` : 'No charts here'}>
+                        {cell && cell.score != null ? `${cell.score}%` : 'NA'}
+                      </td>
+                    )
+                  })}
+                  <td style={{ ...td, fontWeight: 800, color: reviewScoreColor(r.overall, threshold) }}>
+                    {r.overall == null ? 'NA' : `${r.overall}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+    </div>
+  )
+}

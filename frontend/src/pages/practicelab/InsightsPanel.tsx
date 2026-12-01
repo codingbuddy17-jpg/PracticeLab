@@ -125,7 +125,7 @@ export function InsightsPanel({ insights, batchId, onClose }: { insights: any; b
               try { await downloadBatchReportPdf(batchId) }
               catch { toast.error('No report could be generated for this batch') }
             }}>
-            Download PDF Report
+            PDF report
           </button>
           <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }} onClick={onClose}>✕ Close</button>
         </div>

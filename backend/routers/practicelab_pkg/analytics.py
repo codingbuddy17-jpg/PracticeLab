@@ -840,6 +840,12 @@ def build_coder_summary(results, coder_name: str, db: Session):
         "proc_accuracy": _acc(proc_correct, proc_total),
         "drg_accuracy": _acc(drg_correct, drg_total),
         "overall_accuracy": _acc(dx_correct + poa_correct + proc_correct, dx_total + poa_total + proc_total),
+        # The counts behind each rate, so a report can print its basis
+        # ("rates must ship their denominator"). DPO POOLS opportunities.
+        "dx_correct": dx_correct, "dx_total": dx_total,
+        "poa_correct": poa_correct, "poa_total": poa_total,
+        "proc_correct": proc_correct, "proc_total": proc_total,
+        "drg_correct": drg_correct, "drg_total": drg_total,
     } if has_dpo else None
 
     # ── Error pattern across all of this coder's work ───────────────────────
@@ -870,6 +876,9 @@ def build_coder_summary(results, coder_name: str, db: Session):
         # synthesise; "circulatory diagnoses, MCC secondaries" is the
         # conversation to have.
         "knowledge_gaps": _knowledge_gaps(db, all_feedback),
+        # Errors per section (PDx / SDx / PCS / CPT …), so the closing summary
+        # can name WHERE the work went wrong, not just how often (2026-12).
+        "by_section": dict(Counter(f.section.value for f in all_feedback)),
     }
 
     # ── Per-category breakdown ───────────────────────────────────────────────
@@ -2920,6 +2929,66 @@ def list_coders(
 
     out.sort(key=lambda c: (-c["result_count"], (c["coder_name"] or "").lower()))
     return {"coders": out[:max(1, min(limit, 500))], "total": len(out)}
+
+
+@router.get("/analytics/workbook.xlsx")
+def analytics_workbook(
+    from_date: Optional[str] = None, to_date: Optional[str] = None,
+    specialty: Optional[str] = None, scope: str = "formal",
+    db: Session = Depends(get_db),
+):
+    """
+    Every analytics tab in one workbook, current filters applied — the pattern
+    the Auditor module's "Export to Excel" has always followed (2026-12).
+
+    Assembled FROM the per-tab exports rather than rebuilt beside them, so a
+    sheet here and the file that tab exports on its own are the same bytes.
+    The per-tab buttons stay: they carry each tab's own settings (matrix
+    grouping, an error filter), which a whole-analytics file cannot.
+    """
+    import asyncio
+    from openpyxl import Workbook
+    from services.excel_style import append_workbook
+
+    def _bytes(resp) -> bytes:
+        async def _read():
+            return b"".join([c if isinstance(c, bytes) else c.encode()
+                             async for c in resp.body_iterator])
+        return asyncio.run(_read())
+
+    f = dict(from_date=from_date, to_date=to_date, specialty=specialty)
+    parts = [
+        ("", lambda: coder_performance_export(**f, coder_name=None, emp_id=None, db=db)),
+        ("", lambda: analytics_by_batch_export(**f, scope=scope, db=db)),
+        ("", lambda: topic_heatmap_export(**f, scope=scope, db=db)),
+        ("", lambda: coder_matrix_export(**f, scope=scope, group_by="specialty", search=None,
+                                         below_target_only=False, sort="recent", db=db)),
+        ("", lambda: chart_signals_export(**f, scope=scope, db=db)),
+        ("Errors ", lambda: error_analysis_export(**f, scope=scope, section=None, issue_type=None,
+                                                  code_search=None, pattern=None,
+                                                  include_scattered=False, db=db)),
+    ]
+    wb = Workbook()
+    wb.remove(wb.active)
+    for prefix, make in parts:
+        # A tab with nothing in scope answers 404; the rest of the file still
+        # stands, as the auditor workbook's empty sheets do.
+        try:
+            resp = make()
+        except HTTPException:
+            continue
+        if getattr(resp, "status_code", 200) != 200:
+            continue
+        append_workbook(wb, _bytes(resp),
+                        rename=(lambda t, p=prefix: t if not p or t.startswith(p.strip()) else p + t))
+    if not wb.sheetnames:
+        raise HTTPException(status_code=404, detail="No graded results match the current filters")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return StreamingResponse(
+        io.BytesIO(buf.getvalue()),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=content_disposition("PracticeLab_Analytics.xlsx", "PracticeLab_Analytics.xlsx"))
 
 
 @router.get("/analytics/coder-performance.xlsx")

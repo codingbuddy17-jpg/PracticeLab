@@ -38,25 +38,14 @@ def _audit_headline(row: dict):
 
 def _sheet(wb: Workbook, title: str, headers: list[str], rows: list[list],
            note: Optional[str] = None):
-    ws = wb.create_sheet(title[:31])
-    r = 1
-    if note:
-        ws.cell(row=1, column=1, value=note).font = NOTE_FONT
-        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max(len(headers), 1))
-        r = 3
-    for c, h in enumerate(headers, start=1):
-        cell = ws.cell(row=r, column=c, value=h)
-        cell.fill, cell.font = HEADER_FILL, HEADER_FONT
-        cell.alignment = Alignment(horizontal="center", wrap_text=True)
-    for i, row in enumerate(rows, start=r + 1):
-        for c, v in enumerate(row, start=1):
-            ws.cell(row=i, column=c, value=v)
-    for c, h in enumerate(headers, start=1):
-        width = max(len(str(h)) + 2,
-                    *(len(str(row[c - 1])) + 2 for row in rows)) if rows else len(str(h)) + 2
-        ws.column_dimensions[get_column_letter(c)].width = min(max(width, 10), 42)
-    ws.freeze_panes = ws.cell(row=r + 1, column=1)
-    return ws
+    """
+    The house sheet layout (services.excel_style.standard_sheet): title, a
+    note on how to read it, frozen and filtered headings on row 3. Sheet names
+    take spaces, never underscores, as every other export in the app now does.
+    """
+    from services.excel_style import standard_sheet
+    name = title.replace("_", " ")
+    return standard_sheet(wb, name, name, note or "", headers, rows)
 
 
 def _finish(wb: Workbook) -> bytes:
@@ -121,7 +110,7 @@ def export_batch_results(batch_name: str, charts: list[dict],
             "DRG found", "DRG total",
             "Over-calls", "Over-call tier", "Deduction %",
             "Query expected", "Query raised", "Query correct",
-            "Detected not corrected"],
+            "Found but corrected wrongly", "Query text", "Auditor notes"],
            [[
                c.get("auditor_name"), c.get("emp_id"), c.get("chart_number"),
                "Clean" if c.get("is_clean") else "Opportunity",
@@ -135,6 +124,7 @@ def export_batch_results(batch_name: str, charts: list[dict],
                _bool(c.get("query_expected")), _bool(c.get("query_flagged")),
                _bool(c.get("query_correct")),
                c.get("detected_not_corrected"),
+               c.get("query_text") or "", c.get("auditor_notes") or "",
            ] for c in charts],
            note="Detection-rate columns show found and total beside the percentage. "
                 "NA means nothing of that kind was in the chart.")
@@ -174,7 +164,9 @@ def _bool(v) -> str:
 
 def export_analytics(overview: dict, batches: list[dict], auditors: list[dict],
                      detection: dict, specialties: Optional[list[dict]] = None,
-                     chart_signals: Optional[list[dict]] = None) -> bytes:
+                     chart_signals: Optional[list[dict]] = None,
+                     topics: Optional[list[dict]] = None,
+                     matrix: Optional[dict] = None) -> bytes:
     """The analytics tabs, one sheet each."""
     wb = Workbook()
 
@@ -185,7 +177,7 @@ def export_analytics(overview: dict, batches: list[dict], auditors: list[dict],
                ["Batches", overview.get("batches", 0), ""],
                ["Audit Score", _na(overview.get("audit_score")),
                 "weighted score used for verdict"],
-               ["Review Score", _na(overview.get("review_score")),
+               ["Accuracy (DPO)", _na(overview.get("review_score")),
                 overview.get("review_basis", "")],
                ["Error Detection Rate", _na(overview.get("audit_accuracy")),
                 overview.get("audit_accuracy_basis", "")],
@@ -209,7 +201,7 @@ def export_analytics(overview: dict, batches: list[dict], auditors: list[dict],
                ["Opportunities", overview.get("opportunities", 0), ""],
            ])
 
-    cols = ["Charts", "Audit Score", "Review Score", "Error Detection Rate",
+    cols = ["Charts", "Audit Score", "Accuracy (DPO)", "Error Detection Rate",
             "Clean Chart Score", "Opportunity Chart Score",
             "Add found", "Add total", "Add %",
             "Revise found", "Revise total", "Revise %",
@@ -293,6 +285,19 @@ def export_analytics(overview: dict, batches: list[dict], auditors: list[dict],
                  c.get("detected_not_corrected"), c.get("signal")]
                 for c in chart_signals])
 
+    if topics is not None:
+        _sheet(wb, "Topics",
+               ["Topic", "Charts", "Auditors", "Audit Score %", "Found", "Introduced",
+                "Error Detection Rate %", "Over-calls"],
+               [[t["topic"], t["charts"], t["auditors"], _na(t["audit_score"]), t["found"],
+                 t["introduced"], _na(t["detection_rate"]), t["over_calls"]] for t in topics],
+               note="Audit performance by chart topic. Error Detection Rate pools found / introduced.")
+    if matrix is not None:
+        cols = matrix.get("columns") or []
+        _sheet(wb, "Matrix", ["Auditor"] + cols + ["Overall"],
+               [[r["auditor"]] + [_na((r["cells"].get(c) or {}).get("score")) for c in cols]
+                + [_na(r["overall"])] for r in matrix.get("rows") or []],
+               note="Audit Score % per auditor and specialty. NA means the auditor had no charts there.")
     return _finish(wb)
 
 
@@ -331,4 +336,104 @@ def export_key_sets(sets: list[dict]) -> bytes:
            rows,
            note="What the auditor must find. A set with no error rows is a correct "
                 "claim that still needs a query.")
+    return _finish(wb)
+
+
+# ── 2026-12: the exports the Auditor module lacked beside PracticeLab ────────
+
+_OUTCOME_LABEL = {
+    "correct": "Found and corrected", "missed": "Missed",
+    "detected_not_corrected": "Found but corrected wrongly", "over_call": "Not needed (over-call)",
+}
+
+
+def _where(p: dict) -> str:
+    line = p.get("line")
+    field = p.get("field")
+    return "%s%s%s" % (p.get("section") or "",
+                       f" {field}" if field and field != "code" else "",
+                       f" line {line + 1}" if isinstance(line, int) and p.get("action") != "Add" else "")
+
+
+def export_session_review(header: dict, charts: list[dict], trainer: bool,
+                          show_dpo: bool = True) -> bytes:
+    """
+    One audit session, line by line — the auditor counterpart of PracticeLab's
+    per-session review workbook.
+
+    Two audiences, one builder. The TRAINER file lists every introduced error
+    with its outcome, the chart type and over-calls. The AUDITOR file lists
+    only what cost them (missed, corrected wrongly, not needed), exactly as
+    their results screen does: a list of correct finds would print how many
+    errors a chart carried, and chart type is never auditor vocabulary.
+    """
+    wb = Workbook()
+    who = header.get("auditor_name") or ""
+    summary_rows = []
+    for c in charts:
+        row = [c["chart_number"], _na(c.get("audit_score")), _na(c.get("audit_accuracy"))]
+        if show_dpo:
+            row.append(_na(c.get("review_score")))
+        row += ["Yes" if c.get("flagged") else "", "Yes" if c.get("query_flag") else "",
+                c.get("query_text") or "", c.get("auditor_notes") or ""]
+        if trainer:
+            row.insert(1, "Clean" if c.get("is_clean") else "Opportunity")
+        summary_rows.append(row)
+    heads = ["Chart", "Audit Score %", "Error Detection Rate %"] + (["Accuracy (DPO) %"] if show_dpo else [])
+    heads += ["Flagged", "Query raised", "Query text", "Auditor notes"]
+    if trainer:
+        heads.insert(1, "Chart type")
+    _sheet(wb, "Summary", heads, summary_rows,
+           note=f"Audit session: {who}. Audit Score is what the pass mark "
+                f"({header.get('pass_threshold')}%) is judged on; NA means nothing of that kind existed.")
+
+    detail = []
+    for c in charts:
+        for m in c.get("outcomes") or []:
+            kind = m.get("outcome")
+            if not trainer and kind == "correct":
+                continue
+            p = (m.get("finding") if kind == "over_call" else m.get("planting")) or {}
+            row = [c["chart_number"], _OUTCOME_LABEL.get(kind, kind), p.get("action") or "",
+                   _where(p), p.get("claim_value") or "", p.get("correct_value") or "",
+                   ((m.get("finding") or {}).get("correct_value") or "")
+                   if kind == "detected_not_corrected" else ""]
+            if trainer:
+                row += ["Yes" if p.get("drg_impacting") else "", p.get("origin") or ""]
+            detail.append(row)
+    dheads = ["Chart", "Outcome", "Action", "Where", "On the claim", "Should be", "Auditor entered"]
+    if trainer:
+        dheads += ["DRG impact", "Source"]
+    _sheet(wb, "Lines", dheads, detail,
+           note=("Every introduced error and what the auditor did, plus over-calls." if trainer else
+                 "What cost you, with the right answer. Lines you got right are not listed."))
+    # The coder's review sheet, column for column: every line, right and
+    # wrong, with what each code means (services/audit_review.py).
+    from services.practice_review import STATUS_LABELS
+    review = []
+    for c in charts:
+        for sec in (c.get("review") or {}).get("sections", []):
+            for row in sec.get("rows", []):
+                review.append([c["chart_number"], sec["title"], row.get("item", ""),
+                               row.get("key", ""), row.get("key_desc") or "",
+                               row.get("coded", ""), row.get("coded_desc") or "",
+                               STATUS_LABELS.get(row["status"], row["status"]), row.get("note", "")])
+    _sheet(wb, "Review", ["Chart", "Section", "Item", "Should read", "Description",
+                          "You left it as", "Description", "Result", "Note"], review,
+           note="Every line of every chart, as the coder's review shows it. Filter Result to see only errors.")
+    return _finish(wb)
+
+
+def export_batch_list(rows: list[dict]) -> bytes:
+    """The audit batch list as filtered on screen — PracticeLab has had one."""
+    wb = Workbook()
+    _sheet(wb, "Batches",
+           ["Name", "Specialty", "Status", "Allocation", "Auditors", "Charts / Auditor",
+            "Charts assigned", "Charts scored", "Days open", "Created by", "Created", "Closed"],
+           [[r.get("name"), r.get("specialty"), r.get("status"), r.get("allocation_mode"),
+             r.get("auditors"), r.get("charts_per_auditor"), r.get("assigned"), r.get("scored"),
+             _na(r.get("days_open")), r.get("created_by"),
+             (r.get("created_at") or "")[:10], (r.get("closed_at") or "")[:10] or "NA"]
+            for r in rows],
+           note="The audit batch list as filtered on screen. Days open is NA for a closed batch.")
     return _finish(wb)

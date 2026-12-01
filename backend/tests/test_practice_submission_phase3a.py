@@ -323,6 +323,8 @@ def _audit_work(opened: dict, truth: dict[int, list[dict]], perfect=True) -> dic
 def test_auditor_opportunity_submit_writes_scores_and_review(client, db):
     chart = _audit_chart(db, 1)
     opened = _audit_batch(client, [chart.id], clean_share=0)
+    # The auditor sees Accuracy (DPO) only where the batch shows it (2026-12).
+    client.patch(f"/auditor/batches/{opened['batch_id']}/dpo", json={"use_dpo": True})
 
     submitted = client.post(
         f"/auditor/sessions/{opened['session_id']}/submit",

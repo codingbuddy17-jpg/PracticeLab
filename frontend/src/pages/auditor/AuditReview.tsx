@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
 import toast from 'react-hot-toast'
-import { AlertTriangle, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, Circle, XCircle } from 'lucide-react'
-import { getAuditReview } from '../../api/auditorApi'
+import { AlertTriangle, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, Circle, Download, FileText, Flag, XCircle } from 'lucide-react'
+import { downloadAuditSessionReportPdf, downloadAuditSessionReview, getAuditReview } from '../../api/auditorApi'
 import { ISSUE_COLORS } from '../practicelab/shared'
 import s from './styles'
 import { REVIEW_STATUS } from '../../theme'
@@ -85,7 +85,17 @@ export function AuditReview({ sessionId, onBack }: {
       <button style={s.backBtn} onClick={onBack}>
         <ChevronLeft size={14} /> Back to batch
       </button>
-      <div style={s.h1}>{data.auditor_name}</div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ ...s.h1, flex: 1 }}>{data.auditor_name}</div>
+        <button style={s.outlineBtn} onClick={() => downloadAuditSessionReview(sessionId, data.auditor_name)
+          .catch((e: any) => toast.error(e?.message || 'Export failed'))}>
+          <Download size={14} /> Export to Excel
+        </button>
+        <button style={s.outlineBtn} onClick={() => downloadAuditSessionReportPdf(sessionId, data.auditor_name)
+          .catch((e: any) => toast.error(e?.message || 'Report failed'))}>
+          <FileText size={14} /> PDF report
+        </button>
+      </div>
       <div style={s.sub}>
         {data.emp_id ? `${data.emp_id} · ` : ''}{data.specialty} · {data.status}
         {data.submitted_at
@@ -95,7 +105,13 @@ export function AuditReview({ sessionId, onBack }: {
       <div style={s.panel}>
         <div style={s.panelHead}><span style={{ fontWeight: 700, fontSize: 13 }}>Session</span></div>
         <div style={{ padding: '16px', display: 'flex', gap: 26, flexWrap: 'wrap' }}>
-          <Stat label="Audit accuracy" value={pct(sum.audit_accuracy)} big />
+          {/* The same headline the auditor sees (Audit Score), then Accuracy
+              (DPO); detection is the "Error detection" figure beside them. */}
+          <Stat label="Audit Score" value={pct(sum.audit_score ?? sum.audit_accuracy)} big
+            sub={`pass mark ${data.pass_threshold ?? 90}%`} />
+          <Stat label="Accuracy (DPO)" value={pct(sum.review_score)}
+            sub={sum.review_total ? `${sum.review_correct}/${sum.review_total} pooled` : 'none'} />
+          <Stat label="Error detection" value={pct(sum.audit_accuracy)} sub="found and corrected" />
           <Stat label="Clean charts" value={pct(sum.clean_accuracy)}
             sub={`${sum.clean_charts ?? 0} — restraint`} />
           <Stat label="Opportunity charts" value={pct(sum.opportunity_accuracy)}
@@ -113,13 +129,19 @@ export function AuditReview({ sessionId, onBack }: {
         <div key={c.chart_id} style={s.panel}>
           <div style={s.panelHead}>
             <span style={{ fontWeight: 700, fontSize: 13 }}>{c.chart_number}</span>
+            {c.flagged && <span title="The auditor flagged this chart to come back to (not scored)"><Flag size={13} color="#d97706" /></span>}
             <span style={{ ...s.tag, background: c.chart_type === 'clean' ? '#eff6ff' : '#f5f3ff',
                            color: c.chart_type === 'clean' ? '#2563eb' : '#7c3aed' }}>
               {c.chart_type === 'clean' ? 'Clean — nothing to find' : c.source}
             </span>
             <span style={{ marginLeft: 'auto', fontWeight: 700, fontSize: 14,
-                           color: tone(c.audit_accuracy) }}>
-              {c.audit_accuracy}%
+                           color: tone(c.audit_score ?? c.audit_accuracy, data.pass_threshold) }}>
+              {pct(c.audit_score ?? c.audit_accuracy)}
+              {c.review_score != null && (
+                <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 500, marginLeft: 8 }}>
+                  DPO {c.review_score}% ({c.review_correct}/{c.review_total})
+                </span>
+              )}
             </span>
           </div>
           <div style={{ padding: '12px 16px' }}>
@@ -175,9 +197,9 @@ export function AuditReview({ sessionId, onBack }: {
                           {f.section}
                           {f.field && f.field !== 'code' ? ` ${f.field}` : ''}
                           {typeof f.line === 'number' ? ` line ${f.line + 1}` : ''}
-                          {' — flagged '}
-                          <code>{f.claim_value || '—'}</code>
-                          {f.correct_value ? <> as <code>{f.correct_value}</code></> : null}
+                          {' — changed '}
+                          {f.claim_value ? <><code>{f.claim_value}</code> </> : 'it '}
+                          {f.correct_value ? <>to <code>{f.correct_value}</code></> : null}
                           <span style={{ color: '#9ca3af' }}> · nothing was wrong here</span>
                           {meaning(f)}
                         </div>
@@ -273,7 +295,9 @@ function pct(v: number | null | undefined) {
   return v === null || v === undefined ? 'NA' : `${v}%`
 }
 
-function tone(v: number | null | undefined) {
+// Green at or above the CONFIGURED auditor pass line (served with the review;
+// 90 only if an older backend does not send it), amber within 20 points.
+function tone(v: number | null | undefined, passLine = 90) {
   if (v === null || v === undefined) return '#9ca3af'
-  return v >= 90 ? REVIEW_STATUS.correct.color : v >= 70 ? REVIEW_STATUS.different.color : REVIEW_STATUS.missed.color
+  return v >= passLine ? REVIEW_STATUS.correct.color : v >= passLine - 20 ? REVIEW_STATUS.different.color : REVIEW_STATUS.missed.color
 }

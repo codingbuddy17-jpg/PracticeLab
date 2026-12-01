@@ -24,7 +24,8 @@ def _is_workbook(resp):
     """A real .xlsx, not a JSON error page or a base64 envelope."""
     assert resp.status_code == 200, f"{resp.status_code}: {resp.text[:200]}"
     assert XLSX_MIME in resp.headers.get("content-type", ""), resp.headers.get("content-type")
-    return load_workbook(io.BytesIO(resp.content))     # raises on anything else
+    from xlsx_layout import load_content
+    return load_content(resp.content)     # raises on anything else
 
 
 def _chart(db, number, specialty=Specialty.IP_DRG):
@@ -139,7 +140,8 @@ class TestRoundTrip:
         _chart(db, "SDS600", Specialty.SDS)
         data = client.get("/practicelab/answer-key/template",
                           params={"specialty": "SDS"}).content
-        wb = load_workbook(io.BytesIO(data))
+        from xlsx_layout import load_content
+        wb = load_content(data)
         ws = wb.worksheets[0]
         ws.cell(2, 1, "SDS600"); ws.cell(2, 2, "R51")
         buf = io.BytesIO(); wb.save(buf)

@@ -110,7 +110,7 @@ def truth_map(client, batch_id):
 class TestEndToEnd:
 
     def test_a_perfect_audit_scores_100(self, client, db, library):
-        batch_id = make_batch(client)
+        batch_id = make_batch(client, show_results_to_auditor=True)
         alloc = allocate(client, batch_id)
         token = alloc["access_codes"][0]["token"]
 
@@ -127,7 +127,7 @@ class TestEndToEnd:
 
     def test_an_auditor_who_records_nothing_fails_the_opportunity_charts(
             self, client, db, library):
-        batch_id = make_batch(client)
+        batch_id = make_batch(client, show_results_to_auditor=True)
         alloc = allocate(client, batch_id)
         token = alloc["access_codes"][0]["token"]
         payload = client.get(f"/auditor/sessions/by-token/{token}").json()
@@ -670,7 +670,7 @@ class TestObservedPlantings:
         """
         self._record_coder_work(
             db, library[0], [f"E11.{j}" for j in range(8) if j != 5])
-        batch_id = make_batch(client, charts_per=4)
+        batch_id = make_batch(client, charts_per=4, show_results_to_auditor=True)
         token = allocate(client, batch_id)["access_codes"][0]["token"]
         payload = client.get(f"/auditor/sessions/by-token/{token}").json()
         r = client.post(f"/auditor/sessions/{payload['session_id']}/submit",
@@ -764,8 +764,8 @@ class TestExports:
 
     def _sheets(self, content):
         import io
-        from openpyxl import load_workbook
-        return load_workbook(io.BytesIO(content))
+        from xlsx_layout import load_content
+        return load_content(content)
 
     def test_batch_results_export_has_the_three_sheets(self, client, db, library):
         batch_id = self._scored_batch(client, db, library)
@@ -774,27 +774,27 @@ class TestExports:
         assert "spreadsheetml" in r.headers["content-type"]
         assert "attachment" in r.headers["content-disposition"]
         wb = self._sheets(r.content)
-        assert set(wb.sheetnames) == {"Summary", "Chart_Results", "Findings_Detail"}
+        assert set(wb.sheetnames) == {"Summary", "Chart Results", "Findings Detail"}
 
     def test_the_export_names_chart_types_because_it_is_for_the_trainer(
             self, client, db, library):
         batch_id = self._scored_batch(client, db, library)
         wb = self._sheets(client.get(f"/auditor/batches/{batch_id}/export").content)
-        col = [c.value for c in wb["Chart_Results"]["D"]]
+        col = [c.value for c in wb["Chart Results"]["D"]]
         assert "Clean" in col or "Opportunity" in col
 
     def test_an_absent_component_exports_as_NA_not_zero(self, client, db, library):
         """Zero would say the auditor missed something that was never there."""
         batch_id = self._scored_batch(client, db, library)
         wb = self._sheets(client.get(f"/auditor/batches/{batch_id}/export").content)
-        values = [c.value for row in wb["Chart_Results"].iter_rows() for c in row]
+        values = [c.value for row in wb["Chart Results"].iter_rows() for c in row]
         assert "NA" in values
 
     def test_findings_detail_records_what_happened_to_each_error(
             self, client, db, library):
         batch_id = self._scored_batch(client, db, library)
         wb = self._sheets(client.get(f"/auditor/batches/{batch_id}/export").content)
-        ws = wb["Findings_Detail"]
+        ws = wb["Findings Detail"]
         assert ws.max_row > 3
         outcomes = {c.value for c in ws["I"]}
         assert "correct" in outcomes
@@ -804,15 +804,16 @@ class TestExports:
         r = client.get("/auditor/analytics/export")
         assert r.status_code == 200, r.text
         wb = self._sheets(r.content)
-        core = {"Overview", "By_Specialty", "By_Batch", "By_Auditor",
-                "Detection_Patterns", "Real_vs_Generated", "Chart_Signals"}
+        core = {"Overview", "By Specialty", "By Batch", "By Auditor",
+                "Detection Patterns", "Real vs Generated", "Chart Signals",
+                "Topics", "Matrix"}
         assert core <= set(wb.sheetnames), "a tab lost its sheet"
         # The clinical-axis sheets appear only when there is something to put
         # in them — no chapter sheet when nothing was described, no PCS sheet
         # on an outpatient batch — so they are matched by shape rather than
         # pinned by name. Anything OUTSIDE both sets is an accident.
         extra = set(wb.sheetnames) - core
-        assert all(name == "By_Chapter" or name.startswith("PCS_")
+        assert all(name == "By Chapter" or name.startswith("PCS ")
                    for name in extra), f"unexpected sheets: {sorted(extra)}"
 
     def test_the_key_library_exports_one_row_per_error(self, client, db, library):
@@ -825,8 +826,8 @@ class TestExports:
             "the key export IS the answers — it must be passphrase-gated"
         r = client.get("/auditor/keys/export", params={"passphrase": PASS})
         assert r.status_code == 200, r.text
-        ws = self._sheets(r.content)["Audit_Keys"]
-        assert ws.max_row >= 5           # note + blank + header + two errors
+        ws = self._sheets(r.content)["Audit Keys"]
+        assert ws.max_row >= 3           # header + two errors (title rows stripped by the loader)
         assert "Add" in {c.value for c in ws["D"]}
 
     def test_the_key_library_export_omits_stale_authored_versions(self, client, db, library):
@@ -840,7 +841,7 @@ class TestExports:
         db.commit()
         before = client.get("/auditor/keys/export",
                             params={"passphrase": PASS})
-        before_ws = self._sheets(before.content)["Audit_Keys"]
+        before_ws = self._sheets(before.content)["Audit Keys"]
         assert "Old secondary" in {c.value for c in before_ws["B"]}
 
         key = db.query(AnswerKey).filter(AnswerKey.chart_id == chart.id).one()
@@ -849,7 +850,7 @@ class TestExports:
 
         after = client.get("/auditor/keys/export",
                            params={"passphrase": PASS})
-        after_ws = self._sheets(after.content)["Audit_Keys"]
+        after_ws = self._sheets(after.content)["Audit Keys"]
         assert "Old secondary" not in {c.value for c in after_ws["B"]}
 
     def test_exports_work_on_an_empty_installation(self, client, db):
@@ -1816,7 +1817,7 @@ class TestScoresSurviveTheRebuild:
     """
 
     def _submit(self, client, charts=8, perfect=True):
-        batch_id = make_batch(client, charts_per=charts)
+        batch_id = make_batch(client, charts_per=charts, show_results_to_auditor=True, use_dpo=True)
         token = allocate(client, batch_id)["access_codes"][0]["token"]
         payload = client.get(f"/auditor/sessions/by-token/{token}").json()
         work = perfect_work(payload, truth_map(client, batch_id),
@@ -1830,7 +1831,7 @@ class TestScoresSurviveTheRebuild:
         assert summary["audit_score"] is not None
         assert summary["review_score"] is not None
         assert summary["review_total"] > 0
-        assert summary["review_basis"] == "pooled code lines judged correctly"
+        assert summary["review_basis"] == "pooled code lines and POA judged correctly"
         assert summary["sections"]
 
     def test_the_rebuilt_summary_matches_the_one_from_submit(

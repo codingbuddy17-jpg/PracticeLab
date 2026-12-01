@@ -54,10 +54,15 @@ export const REVIEW_STATUS = {
   info:      { label: '',               color: '#6b7280', bg: 'transparent' },
 } as const
 
-/** Score colour on review screens: the 80% pass line, the same everywhere. */
-export function reviewScoreColor(score: number | null | undefined) {
+/**
+ * Score colour on review screens, against the CONFIGURED pass line. Each module
+ * configures its own (PracticeLab 80 by default, Auditor 90), so a screen
+ * passes the line it was given rather than hard-coding one; where a result
+ * already carries PASS/FAIL, colour from that instead (passFailStyle).
+ */
+export function reviewScoreColor(score: number | null | undefined, passLine = 80) {
   if (score === null || score === undefined) return '#9ca3af'
-  return score >= 80 ? REVIEW_STATUS.correct.color : REVIEW_STATUS.missed.color
+  return score >= passLine ? REVIEW_STATUS.correct.color : REVIEW_STATUS.missed.color
 }
 
 export function passFailStyle(pf: string | null | undefined) {

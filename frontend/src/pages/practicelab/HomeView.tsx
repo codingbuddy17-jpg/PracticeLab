@@ -186,7 +186,7 @@ export function HomeView({ batches, directAssignments, overview, loading, onOpen
             })}
             style={{ ...styles.outlineBtn, fontSize: 12, padding: '6px 12px' }}
           >
-            <Download size={13} /> Export List
+            <Download size={13} /> Export to Excel
           </button>
         </div>
       )}

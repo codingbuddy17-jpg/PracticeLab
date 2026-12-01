@@ -146,7 +146,7 @@ export function AuditConfig({ trainer }: { trainer: string }) {
 
       <Block title="Passing"
         note="The verdict is decided on the Audit Score — the Error Detection Rate and
-              the Review Score blended by the weights below, renormalised if a session
+              the Accuracy (DPO) blended by the weights below, renormalised if a session
               has only one of them. Neither works alone: detection is quantised by error
               count, and review starts high because most lines on any chart are correct.
               Judged on the session, never per chart.">

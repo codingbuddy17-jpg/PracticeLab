@@ -114,7 +114,7 @@ export function ResultsView({ batchId }: any) {
             {copied ? <><Check size={15} /> Copied!</> : <><Copy size={15} /> Copy Summary</>}
           </button>
           <button style={styles.outlineBtn} title="Download per-coder scores, pass/fail, and feedback detail as Excel (.xlsx)"
-            onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export Results (.xlsx)</button>
+            onClick={() => downloadBatchResultsExcel(batchId)}><Download size={15} /> Export to Excel</button>
         </div>
       </div>
 

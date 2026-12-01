@@ -358,7 +358,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
             "cpt_score": r.cpt_score,
             "drg_score": r.drg_score,
             "total_score": r.total_score,
-            "pass_fail": r.pass_fail,
+            "pass_fail": getattr(r.pass_fail, "value", r.pass_fail),
             "feedback": [
                 {"section": f.section.value, "issue_type": f.issue_type.value,
                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
@@ -366,7 +366,37 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
             ],
         })
 
-    excel_bytes = export_batch_results(batch.name, rows)
+    # Each component is labelled with the weight it is out of, from the same
+    # configuration the grader used; and the review sheet is the classified
+    # side-by-side the review screens show, built once per submitted session.
+    from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG
+    from .shared import _is_ip
+    kind = "IP" if _is_ip(batch.specialty) else "OP"
+    cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
+    cfg = cfg_from_db(cfg_row) if cfg_row else (DEFAULT_IP_CFG if kind == "IP" else DEFAULT_OP_CFG)
+    weights = {k: getattr(cfg, f"{k}_weight", None) for k in ("pdx", "sdx", "pcs", "cpt", "drg")}
+
+    from sqlalchemy import text as _text
+    from .practice_sessions import _build_coder_results
+    review, notes = [], {}
+    for sid, coder in db.execute(_text(
+            "SELECT id, coder_name FROM practice_sessions "
+            "WHERE batch_id=:b AND status='submitted' ORDER BY coder_name, id"),
+            {"b": batch_id}).fetchall():
+        try:
+            for ch in _build_coder_results(sid, db):
+                notes[(coder, ch["chart_number"])] = (
+                    ("Query: " if ch.get("query_flag") else "") + (ch.get("coder_notes") or "").strip())
+                if ch.get("review"):
+                    review.append({"coder_name": coder, "chart_number": ch["chart_number"],
+                                   "total_score": ch.get("total_score"), "review": ch["review"]})
+        except Exception:  # noqa: BLE001 — the review sheet is additive
+            continue
+
+    for row in rows:
+        row["coder_notes"] = notes.get((row["coder_name"], row["chart_number"]), "")
+    excel_bytes = export_batch_results(batch.name, rows, weights=weights, review=review,
+                                       pass_mark=getattr(cfg, "pass_threshold", None))
     return StreamingResponse(
         io.BytesIO(excel_bytes),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -56,6 +56,7 @@ class ChartWork(BaseModel):
     query_flag: bool = False
     query_text: Optional[str] = None
     auditor_notes: Optional[str] = None
+    flagged: bool = False
 
 
 class SaveDraft(BaseModel):
@@ -112,8 +113,15 @@ def open_session(token: str, device: str = Query(default=""),
         db.commit()
 
     if sess.status == "submitted":
+        # The summary too, when results are released: an auditor reopening
+        # their link must see the same score tiles they saw on submitting.
+        rows = db.query(AuditResult).filter(AuditResult.session_id == sess.id).all()
+        summary = (_session_summary(score_session([_score_from_row(r) for r in rows],
+                                                  scoring_config(db))) if rows else None)
+        summary, results = _for_auditor(db, sess, summary, _auditor_results(db, sess))
         return {**_session_header(sess),
-                "charts": [], "results": _auditor_results(db, sess)}
+                "pass_threshold": scoring_config(db).pass_threshold,
+                "summary": summary, "charts": [], "results": results}
 
     drafts = {d.chart_id: d for d in db.query(AuditChartDraft)
               .filter(AuditChartDraft.session_id == sess.id).all()}
@@ -142,6 +150,7 @@ def open_session(token: str, device: str = Query(default=""),
                 "query_flag": bool(drafts[a.chart_id].query_flag),
                 "query_text": drafts[a.chart_id].query_text,
                 "auditor_notes": drafts[a.chart_id].auditor_notes,
+                "flagged": bool(drafts[a.chart_id].flagged),
             },
         } for a, chart in assignments],
     }
@@ -207,6 +216,7 @@ def _upsert_draft(db: Session, session_id: int, work: ChartWork) -> AuditChartDr
     row.query_flag = bool(work.query_flag)
     row.query_text = work.query_text
     row.auditor_notes = work.auditor_notes
+    row.flagged = bool(work.flagged)
     return row
 
 
@@ -355,8 +365,10 @@ def submit_session(session_id: int, payload: SubmitSession, db: Session = Depend
     return {
         "submitted": True,
         "show_results": bool(sess.show_results_to_auditor),
-        "summary": _session_summary(session_score),
-        "results": _auditor_results(db, sess) if sess.show_results_to_auditor else [],
+        # The configured pass line, so the screen never hard-codes one.
+        "pass_threshold": cfg.pass_threshold,
+        **dict(zip(("summary", "results"), _for_auditor(
+            db, sess, _session_summary(session_score), _auditor_results(db, sess)))),
     }
 
 
@@ -480,12 +492,47 @@ def _session_summary(s) -> dict:
         "review_score": s.review_score,
         "review_total": s.review_total,
         "review_correct": s.review_correct,
-        "review_basis": "pooled code lines judged correctly",
+        "review_basis": "pooled code lines and POA judged correctly",
         "sections": s.review_sections,
         "attributes": s.review_attributes,
         "pass_fail": s.pass_fail,
         "verdict_withheld_reason": s.verdict_withheld_reason,
     }
+
+
+# ── what the auditor may see of their own results ─────────────────────────────
+
+_DPO_KEYS = ("review_score", "review_total", "review_correct", "review_basis",
+             "sections", "attributes")
+
+
+def _dpo_shown(db: Session, sess: AuditSession) -> bool:
+    """The batch's DPO switch — PracticeLab's use_dpo, for auditors (2026-12)."""
+    b = db.query(AuditBatch).filter(AuditBatch.id == sess.batch_id).first()
+    return bool(getattr(b, "use_dpo", False))
+
+
+def _for_auditor(db: Session, sess: AuditSession, summary: Optional[dict], results: list):
+    """
+    Nothing until the trainer releases results — the summary included, which
+    the submit response used to send regardless — and no Accuracy (DPO) unless
+    the batch shows it. The trainer's own views are unaffected.
+    """
+    if not sess.show_results_to_auditor:
+        return None, []
+    if not _dpo_shown(db, sess):
+        if summary:
+            summary = {k: v for k, v in summary.items() if k not in _DPO_KEYS}
+        results = [{k: v for k, v in r.items() if k not in _DPO_KEYS} for r in results]
+    return summary, results
+
+
+def _typed(draft) -> dict:
+    """The text an auditor typed on a chart: their query and their notes."""
+    if draft is None:
+        return {"flagged": False, "query_flag": False, "query_text": "", "auditor_notes": ""}
+    return {"flagged": bool(getattr(draft, "flagged", False)), "query_flag": bool(draft.query_flag),
+            "query_text": (draft.query_text or "").strip(), "auditor_notes": (draft.auditor_notes or "").strip()}
 
 
 def _auditor_results(db: Session, sess: AuditSession) -> list[dict]:
@@ -496,23 +543,80 @@ def _auditor_results(db: Session, sess: AuditSession) -> list[dict]:
     "clean", no "opportunity", no source, no planting count on a chart they got
     right. That vocabulary is trainer-side only.
     """
+    from services.audit_scoring import blended_score
+    cfg = scoring_config(db)
     rows = (db.query(AuditResult, Chart)
             .join(Chart, Chart.id == AuditResult.chart_id)
             .filter(AuditResult.session_id == sess.id)
             .order_by(Chart.chart_number).all())
-    return [{
+    from services.audit_review import build_audit_review
+    from services.practice_review import describe_review
+    claims = {x.chart_id: (x.claim or {}) for x in db.query(AuditAssignment).filter(
+        AuditAssignment.batch_id == sess.batch_id, AuditAssignment.cycle_id == sess.cycle_id,
+        _assignment_owner_filter(sess)).all()}
+    drafts = {d.chart_id: d for d in db.query(AuditChartDraft)
+              .filter(AuditChartDraft.session_id == sess.id).all()}
+    out = [{
         "chart_id": r.chart_id, "chart_number": c.chart_number,
+        # The chart's Audit Score — the figure the verdict is decided on.
+        # audit_accuracy beside it is only the detection half.
+        "audit_score": blended_score(r.audit_accuracy, r.review_score, cfg),
         "audit_accuracy": r.audit_accuracy,
+        # Accuracy (DPO) for the chart — the auditor's counterpart of the
+        # coder's, pooled code lines + POA (2026-12).
+        "review_score": r.review_score,
+        "review_correct": r.review_correct, "review_total": r.review_total,
         "add_accuracy": r.add_accuracy,
         "revise_accuracy": r.revise_accuracy,
         "delete_accuracy": r.delete_accuracy,
-        "missed": [m["planting"] for m in (r.feedback or [])
-                   if m.get("outcome") == "missed"],
-        "detected_not_corrected": [m["planting"] for m in (r.feedback or [])
+        # Trimmed to the auditor-safe fields: a raw planting also carries its
+        # origin and the coder count behind an observed error (trainer-only).
+        "missed": [{k: m["planting"].get(k) for k in _AUDITOR_LINE_FIELDS}
+                   for m in (r.feedback or []) if m.get("outcome") == "missed"],
+        "detected_not_corrected": [{k: m["planting"].get(k) for k in _AUDITOR_LINE_FIELDS}
+                                   for m in (r.feedback or [])
                                    if m.get("outcome") == "detected_not_corrected"],
         "over_calls": r.over_calls,
         "query_correct": r.query_correct,
+        "lines": _auditor_lines(r.feedback or []),
+        # Every line of the chart, classified as the coder's review is, so the
+        # auditor's results screen and export are the coder's (2026-12).
+        "review": build_audit_review(claims.get(r.chart_id) or {}, r.feedback or []),
+        # What the auditor typed while auditing travels with their result.
+        **_typed(drafts.get(r.chart_id)),
     } for r, c in rows]
+    describe_review(db, out)
+    return out
+
+
+# What the auditor may see per line once the work is in: what they MISSED,
+# what they corrected WRONGLY, and what they changed that needed no change —
+# each with the right answer, because a score without the line behind it
+# teaches nothing (backlog B-001). Lines they got right are not listed: a list
+# of correct finds would print how many errors the chart carried, which on a
+# chart they handled perfectly is the planting count the auditor never sees.
+_AUDITOR_LINE_FIELDS = ("action", "section", "field", "line", "claim_value",
+                        "correct_value", "pcs_character")
+
+
+def _auditor_lines(feedback: list) -> list:
+    out = []
+    for m in feedback:
+        kind = m.get("outcome")
+        if kind in ("missed", "detected_not_corrected"):
+            src = m.get("planting") or {}
+        elif kind == "over_call":
+            src = m.get("finding") or {}
+        else:
+            continue
+        # Copied field by field: a planting also carries its origin and the
+        # coder count behind an observed error, which are trainer vocabulary.
+        row = {k: src.get(k) for k in _AUDITOR_LINE_FIELDS if k in src}
+        row["outcome"] = kind
+        if kind == "detected_not_corrected":
+            row["auditor_value"] = (m.get("finding") or {}).get("correct_value")
+        out.append(row)
+    return out
 
 
 # ── trainer-facing ───────────────────────────────────────────────────────────
@@ -539,6 +643,8 @@ def review_session(session_id: int, db: Session = Depends(get_db)):
     drafts = {d.chart_id: d for d in db.query(AuditChartDraft)
               .filter(AuditChartDraft.session_id == session_id).all()}
 
+    from services.audit_scoring import blended_score
+    cfg = scoring_config(db)
     charts = []
     for r, c in results:
         a = assignments.get(r.chart_id)
@@ -546,6 +652,11 @@ def review_session(session_id: int, db: Session = Depends(get_db)):
         charts.append({
             "chart_id": r.chart_id, "chart_number": c.chart_number,
             "chart_type": "clean" if r.is_clean else "opportunity",
+            # The figure the auditor themselves is shown for this chart, so a
+            # trainer and an auditor never read two numbers for one chart.
+            "audit_score": blended_score(r.audit_accuracy, r.review_score, cfg),
+            "review_score": r.review_score,
+            "review_correct": r.review_correct, "review_total": r.review_total,
             "source": a.source.value if a else None,
             "audit_accuracy": r.audit_accuracy,
             "add_planted": r.add_planted, "add_found": r.add_found,
@@ -563,6 +674,7 @@ def review_session(session_id: int, db: Session = Depends(get_db)):
             "query_correct": r.query_correct,
             "query_text": d.query_text if d else None,
             "auditor_notes": d.auditor_notes if d else None,
+            "flagged": bool(d.flagged) if d else False,
             "section_verdicts": (d.section_verdicts if d else {}) or {},
             "ground_truth": (a.ground_truth if a else []) or [],
             "findings": r.findings or [],
@@ -577,6 +689,7 @@ def review_session(session_id: int, db: Session = Depends(get_db)):
         "status": sess.status,
         "submitted_at": sess.submitted_at.isoformat() if sess.submitted_at else None,
         "summary": _session_summary(score_session(scores, scoring_config(db))),
+        "pass_threshold": scoring_config(db).pass_threshold,
         "charts": charts,
     }
 
@@ -607,3 +720,116 @@ def _score_from_row(r: AuditResult):
     s.review_sections = r.review_sections or {}
     s.review_attributes = r.review_attributes or {}
     return s
+
+
+# ── exports for one session (2026-12) ─────────────────────────────────────────
+
+def _session_charts(db: Session, sess: AuditSession) -> list[dict]:
+    from services.audit_review import build_audit_review
+    from services.audit_scoring import blended_score
+    cfg = scoring_config(db)
+    claims = {x.chart_id: (x.claim or {}) for x in db.query(AuditAssignment).filter(
+        AuditAssignment.batch_id == sess.batch_id, AuditAssignment.cycle_id == sess.cycle_id,
+        _assignment_owner_filter(sess)).all()}
+    rows = (db.query(AuditResult, Chart)
+            .join(Chart, Chart.id == AuditResult.chart_id)
+            .filter(AuditResult.session_id == sess.id)
+            .order_by(Chart.chart_number).all())
+    drafts = {d.chart_id: d for d in db.query(AuditChartDraft)
+              .filter(AuditChartDraft.session_id == sess.id).all()}
+    return [{
+        **_typed(drafts.get(r.chart_id)),
+        "chart_number": c.chart_number, "is_clean": bool(r.is_clean),
+        "audit_score": blended_score(r.audit_accuracy, r.review_score, cfg),
+        "audit_accuracy": r.audit_accuracy, "review_score": r.review_score,
+        "outcomes": (r.feedback or []),
+        "review": build_audit_review(claims.get(r.chart_id) or {}, r.feedback or []),
+    } for r, c in rows]
+
+
+def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
+    import io
+    from fastapi.responses import StreamingResponse
+    from services.audit_export import export_session_review
+    from services.download_headers import content_disposition
+    if sess.status != "submitted":
+        raise HTTPException(400, "This session has not been submitted yet")
+    header = {"auditor_name": sess.auditor_name,
+              "pass_threshold": scoring_config(db).pass_threshold}
+    from services.practice_review import describe_review
+    charts = _session_charts(db, sess)
+    describe_review(db, charts)
+    data = export_session_review(header, charts, trainer=trainer,
+                                 show_dpo=trainer or _dpo_shown(db, sess))
+    safe = "".join(ch if ch.isalnum() else "_" for ch in (sess.auditor_name or "auditor"))
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=content_disposition(f"AuditReview_{safe}.xlsx", "AuditReview.xlsx"))
+
+
+@router.get("/sessions/{session_id}/review/export")
+def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
+    """The trainer's line-by-line workbook for one audit session."""
+    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
+    if not sess:
+        raise HTTPException(404, "Session not found")
+    return _review_xlsx(db, sess, trainer=True)
+
+
+@router.get("/sessions/by-token/{token}/review/export")
+def export_review_auditor(token: str, db: Session = Depends(get_db)):
+    """
+    The auditor's own workbook — refused until results are released, as their
+    results screen is, and carrying only what that screen shows.
+    """
+    sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
+    if not sess:
+        raise HTTPException(404, "Access code not recognised")
+    if not sess.show_results_to_auditor:
+        raise HTTPException(403, "Results for this session have not been released")
+    return _review_xlsx(db, sess, trainer=False)
+
+
+@router.get("/sessions/{session_id}/report.pdf")
+def session_report_pdf(session_id: int, db: Session = Depends(get_db)):
+    """
+    One audit session as a PDF — the counterpart of PracticeLab's per-session
+    coder report. Same layout and verdict scale as the auditor report.
+    """
+    import io
+    from fastapi.responses import StreamingResponse
+    from services.download_headers import content_disposition
+    from services.pdf_report_service import generate_audit_auditor_report_pdf
+    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
+    if not sess:
+        raise HTTPException(404, "Session not found")
+    rows = db.query(AuditResult).filter(AuditResult.session_id == session_id).all()
+    if not rows:
+        raise HTTPException(404, "No scored charts in this session")
+    cfg = scoring_config(db)
+    s = _session_summary(score_session([_score_from_row(r) for r in rows], cfg))
+    # The report reads the analytics overview's shape; a session summary is
+    # flat, so lift it into that shape rather than teach the report a second.
+    overview = {**s, "pass_threshold": cfg.pass_threshold,
+                "drg_found": s.get("drg_impacting_found"), "drg_planted": s.get("drg_impacting_planted")}
+    for k in ("add", "revise", "delete"):
+        overview[k] = {"accuracy": s.get(f"{k}_accuracy"), "found": s.get(f"{k}_found"),
+                       "planted": s.get(f"{k}_planted")}
+    from services.audit_insights import missed_codes
+    from routers.auditor_pkg.analytics import overview as batch_overview, topics as batch_topics
+    # The analytics auditor key: "emp_id||name" when there is an id.
+    key = f"{sess.emp_id}||{sess.auditor_name}" if sess.emp_id else sess.auditor_name
+    pdf = generate_audit_auditor_report_pdf({
+        "auditor": {"auditor_name": sess.auditor_name, "emp_id": sess.emp_id},
+        "overview": overview, "specialty": sess.specialty.value,
+        # The batch as the benchmark: the auditors who met the same charts.
+        "team": batch_overview(batch_id=sess.batch_id, specialty=None, auditor=None,
+                               from_date=None, to_date=None, db=db),
+        "topics": batch_topics(batch_id=sess.batch_id, specialty=None, auditor=key,
+                               from_date=None, to_date=None, limit=200, db=db)["topics"],
+        "missed_codes": missed_codes(db, rows),
+    })
+    safe = "".join(ch if ch.isalnum() else "_" for ch in (sess.auditor_name or "auditor"))
+    return StreamingResponse(io.BytesIO(pdf), media_type="application/pdf",
+                             headers=content_disposition(f"AuditSession_{safe}.pdf", "AuditSession.pdf"))

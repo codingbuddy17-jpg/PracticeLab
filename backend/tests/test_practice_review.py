@@ -10,6 +10,7 @@ import io
 import json
 
 from openpyxl import load_workbook
+from xlsx_layout import load_content
 from sqlalchemy import text
 
 from conftest import make_chart
@@ -286,7 +287,7 @@ def test_trainer_export_is_a_two_sheet_workbook_with_every_line(client, db):
     res = client.get(f"/practicelab/practice-sessions/{session['session_id']}/review/export")
     assert res.status_code == 200, res.text
     assert "spreadsheetml" in res.headers["content-type"]
-    wb = load_workbook(io.BytesIO(res.content))
+    wb = load_content(res.content)
     assert wb.sheetnames == ["Summary", "Review"]
     review = [[c.value for c in row] for row in wb["Review"].iter_rows(min_row=2)]
     sections = {r[2] for r in review}
@@ -314,7 +315,7 @@ def test_coder_export_works_once_released(client, db):
                 json={"entries": [_entry(chart.id, Specialty.SDS)]})
     res = client.get(f"/practicelab/practice-sessions/by-token/{session['token']}/review/export")
     assert res.status_code == 200
-    assert load_workbook(io.BytesIO(res.content)).sheetnames == ["Summary", "Review"]
+    assert load_content(res.content).sheetnames == ["Summary", "Review"]
 
 
 def test_trainer_export_refuses_an_unsubmitted_session(client, db):
@@ -376,7 +377,7 @@ def test_review_rows_carry_what_each_code_means(client, db):
     pcs = _sec(charts[0]["review"], "pcs")["rows"][0]
     assert pcs["key_desc"] == ""
 
-    wb = load_workbook(io.BytesIO(client.get(
+    wb = load_content((client.get(
         f"/practicelab/practice-sessions/{session['session_id']}/review/export").content))
     header = [c.value for c in wb["Review"][1]]
     assert header[6] == "Key description" and header[8] == "Coded description"

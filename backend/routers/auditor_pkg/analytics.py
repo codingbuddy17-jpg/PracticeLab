@@ -347,7 +347,7 @@ def _roll_sql(db: Session, base, cfg) -> dict:
         "review_score": review["review_score"],
         "review_total": review["review_total"],
         "review_correct": review["review_correct"],
-        "review_basis": "pooled code lines judged correctly",
+        "review_basis": "pooled code lines and POA judged correctly",
         # The blended figure the verdict is decided on, with the weights that
         # produced it so a reader can see how it was made.
         "audit_score": audit_score,
@@ -1130,6 +1130,99 @@ def detection_patterns(batch_id: Optional[int] = None,
     }
 
 
+# ── Topics and Matrix (2026-12): the PracticeLab views the auditor side lacked ─
+
+_FOUND = (func.coalesce(R.add_found, 0) + func.coalesce(R.revise_found, 0)
+          + func.coalesce(R.delete_found, 0))
+_PLANTED = (func.coalesce(R.add_planted, 0) + func.coalesce(R.revise_planted, 0)
+            + func.coalesce(R.delete_planted, 0))
+
+
+@router.get("/analytics/topics")
+def topics(batch_id: Optional[int] = None, specialty: Optional[str] = None,
+           auditor: Optional[str] = None, from_date: Optional[str] = None,
+           to_date: Optional[str] = None, limit: int = Query(200, le=500),
+           db: Session = Depends(get_db)):
+    """
+    Audit performance by chart topic — PracticeLab's Topic Mastery, for auditors.
+
+    A topic is the chart's category as typed, trimmed and case-folded, exactly
+    as PracticeLab keys it, so "Sepsis" means the same thing on both sides.
+    One grouped query; the Audit Score is the same SQL blend every other
+    auditor list sorts and shows, and detection POOLS found over introduced.
+    """
+    cfg = scoring_config(db)
+    key = func.lower(func.trim(func.coalesce(Chart.category, "")))
+    base = _base_query(db, batch_id, specialty, auditor, from_date, to_date) \
+        .join(Chart, Chart.id == AuditResult.chart_id)
+    rows = (base.with_entities(
+        key.label("k"), func.max(Chart.category).label("label"),
+        func.count(AuditResult.id).label("charts"),
+        func.count(func.distinct(_auditor_key_expr())).label("auditors"),
+        _blend_expr(cfg).label("score"),
+        func.sum(_FOUND).label("found"), func.sum(_PLANTED).label("planted"),
+        func.sum(func.coalesce(R.over_calls, 0)).label("over"))
+        .group_by(key).order_by(_blend_expr(cfg).asc()).limit(limit).all())
+    return {"topics": [{
+        "topic": (r.label or "").strip() or "(no topic)",
+        "charts": r.charts, "auditors": r.auditors,
+        "audit_score": round(r.score, 1) if r.score is not None else None,
+        "found": int(r.found or 0), "introduced": int(r.planted or 0),
+        "detection_rate": _rate(int(r.found or 0), int(r.planted or 0)),
+        "over_calls": int(r.over or 0),
+    } for r in rows], "pass_threshold": cfg.pass_threshold}
+
+
+@router.get("/analytics/matrix")
+def matrix(group_by: str = "specialty", batch_id: Optional[int] = None,
+           specialty: Optional[str] = None, auditor: Optional[str] = None,
+           from_date: Optional[str] = None, to_date: Optional[str] = None,
+           db: Session = Depends(get_db)):
+    """
+    Auditors against specialties or batches — PracticeLab's Coder Matrix.
+    Each cell is that auditor's Audit Score there, with its chart count; an
+    auditor with no charts in a column has no cell (NA), never a zero.
+    """
+    group_by = (group_by or "specialty").lower()
+    if group_by not in ("specialty", "batch"):
+        raise HTTPException(status_code=400, detail="group_by must be specialty or batch")
+    cfg = scoring_config(db)
+    col = AuditResult.specialty if group_by == "specialty" else AuditResult.batch_id
+    base = _base_query(db, batch_id, specialty, auditor, from_date, to_date)
+    rows = (base.with_entities(
+        _auditor_key_expr().label("who"), func.max(AuditResult.auditor_name).label("name"),
+        col.label("col"), func.count(AuditResult.id).label("charts"),
+        _blend_expr(cfg).label("score"))
+        .group_by(_auditor_key_expr(), col).all())
+    names = {}
+    if group_by == "batch":
+        ids = {r.col for r in rows}
+        names = {b.id: b.name for b in db.query(AuditBatch).filter(AuditBatch.id.in_(ids))} if ids else {}
+
+    def label(v):
+        if group_by == "batch":
+            return names.get(v, f"Batch {v}")
+        return getattr(v, "value", v)
+
+    columns = sorted({label(r.col) for r in rows})
+    people: dict = {}
+    for r in rows:
+        p = people.setdefault(r.who, {"auditor": r.name, "cells": {}, "charts": 0, "_w": 0.0})
+        sc = round(r.score, 1) if r.score is not None else None
+        p["cells"][label(r.col)] = {"score": sc, "charts": r.charts}
+        p["charts"] += r.charts
+        if sc is not None:
+            p["_w"] += sc * r.charts
+    out = []
+    for p in people.values():
+        scored = sum(c["charts"] for c in p["cells"].values() if c["score"] is not None)
+        out.append({"auditor": p["auditor"], "cells": p["cells"], "charts": p["charts"],
+                    "overall": round(p.pop("_w") / scored, 1) if scored else None})
+    out.sort(key=lambda p: (p["overall"] is None, p["overall"] if p["overall"] is not None else 0))
+    return {"group_by": group_by, "columns": columns, "rows": out,
+            "pass_threshold": cfg.pass_threshold}
+
+
 @router.get("/analytics/export")
 def export_analytics_workbook(batch_id: Optional[int] = None,
                               specialty: Optional[str] = None,
@@ -1157,6 +1250,10 @@ def export_analytics_workbook(batch_id: Optional[int] = None,
                      from_date=from_date, to_date=to_date, db=db)["specialties"],
         chart_signals(batch_id=batch_id, specialty=specialty, auditor=auditor,
                       from_date=from_date, to_date=to_date, limit=500, db=db)["charts"],
+        topics=topics(batch_id=batch_id, specialty=specialty, auditor=auditor,
+                      from_date=from_date, to_date=to_date, limit=500, db=db)["topics"],
+        matrix=matrix(group_by="specialty", batch_id=batch_id, specialty=specialty,
+                      auditor=auditor, from_date=from_date, to_date=to_date, db=db),
     )
     return StreamingResponse(
         io.BytesIO(data),
@@ -1192,6 +1289,15 @@ def auditor_report_pdf(auditor: str, batch_id: Optional[int] = None,
                                         to_date=to_date, scan_limit=20000, db=db),
         "specialty": specialty,
     }
+    # Depth to match the coder report (2026-12): a team benchmark, topic
+    # performance, and the codes behind what was missed, described.
+    from services.audit_insights import missed_codes
+    scoped = _base_query(db, batch_id, specialty, auditor, from_date, to_date).all()
+    data["team"] = overview(batch_id=batch_id, specialty=specialty, auditor=None,
+                            from_date=from_date, to_date=to_date, db=db)
+    data["topics"] = topics(batch_id=batch_id, specialty=specialty, auditor=auditor,
+                            from_date=from_date, to_date=to_date, limit=200, db=db)["topics"]
+    data["missed_codes"] = missed_codes(db, scoped)
     pdf_bytes = generate_audit_auditor_report_pdf(data)
     return StreamingResponse(
         io.BytesIO(pdf_bytes),

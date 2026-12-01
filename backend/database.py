@@ -740,6 +740,13 @@ def _run_migrations():
     _add_col("audit_scoring_configs", "em_mutation_mix",
              "JSONB", "TEXT")
     _add_col("answer_keys", "cc_boundary", "VARCHAR(20)", "TEXT")
+    # Audit batch: show the auditor their Accuracy (DPO), as a PracticeLab
+    # batch's use_dpo does for a coder.
+    _add_col("audit_batches", "use_dpo",
+             "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
+    # Auditor chart flag (optional "come back to this", never scored).
+    _add_col("audit_chart_drafts", "flagged",
+             "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
 
     # ── PCS axis titles: widen to TEXT ───────────────────────────────────────
     #

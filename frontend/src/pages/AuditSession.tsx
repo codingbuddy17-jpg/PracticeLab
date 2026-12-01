@@ -2,18 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { PoaSelect } from '../components/PoaSelect'
 import { useParams } from 'react-router-dom'
 import {
-  AlertTriangle, Check, CheckCircle, ChevronRight, Circle, Copy, Plus,
+  AlertTriangle, Check, CheckCircle, ChevronRight, Circle, Copy, Download, Flag, Plus,
   Save, Send, Trash2, X,
 } from 'lucide-react'
 import {
   AuditChart, AuditResultRow, AuditSessionData, AuditSummary, ChartWork,
-  Finding, SectionSpec, openAuditSession, saveAuditDraft, submitAuditSession,
+  Finding, SectionSpec, downloadAuditSessionReviewByToken, openAuditSession, saveAuditDraft, submitAuditSession,
 } from '../api/auditorApi'
 import { ISSUE_COLORS } from './practicelab/shared'
 import { checkField, isBlocking } from '../codeFormat'
 import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
 import { CodeInfo } from '../api/codesApi'
 import { CodeSuggest } from '../components/CodeSuggest'
+import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
+import { REVIEW_STATUS, reviewScoreColor } from '../theme'
+import { SubmissionReview, TypedNotes } from '../components/SubmissionReview'
 
 /**
  * The auditor's working screen.
@@ -35,10 +38,11 @@ type ChartState = {
   query_flag: boolean
   query_text: string
   notes: string
+  flagged: boolean
 }
 
 const EMPTY_STATE = (): ChartState => ({
-  verdicts: {}, findings: [], query_flag: false, query_text: '', notes: '',
+  verdicts: {}, findings: [], query_flag: false, query_text: '', notes: '', flagged: false,
 })
 
 function rowsFor(chart: AuditChart, section: string) {
@@ -104,7 +108,7 @@ export function AuditSession() {
   const [saving, setSaving] = useState(false)
   const [savedAt, setSavedAt] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [outcome, setOutcome] = useState<{ summary: AuditSummary; results: AuditResultRow[]; show: boolean } | null>(null)
+  const [outcome, setOutcome] = useState<{ summary: AuditSummary; results: AuditResultRow[]; show: boolean; passLine: number } | null>(null)
   const [toast, setToast] = useState('')
   const [dirty, setDirty] = useState(false)
   const [exiting, setExiting] = useState(false)
@@ -131,7 +135,7 @@ export function AuditSession() {
     openAuditSession(token).then(data => {
       setSession(data)
       if (data.status === 'submitted') {
-        setOutcome({ summary: {} as AuditSummary, results: data.results || [], show: data.show_results })
+        setOutcome({ summary: data.summary || ({} as AuditSummary), results: data.results || [], show: data.show_results, passLine: data.pass_threshold ?? 90 })
         setView('submitted')
       } else {
         const initial: Record<number, ChartState> = {}
@@ -143,6 +147,7 @@ export function AuditSession() {
               query_flag: !!c.draft.query_flag,
               query_text: c.draft.query_text || '',
               notes: c.draft.auditor_notes || '',
+              flagged: !!c.draft.flagged,
             }
             : EMPTY_STATE()
         }
@@ -206,6 +211,7 @@ export function AuditSession() {
         query_flag: st.query_flag,
         query_text: st.query_text,
         auditor_notes: st.notes,
+        flagged: st.flagged,
       }
     })
   }
@@ -221,6 +227,17 @@ export function AuditSession() {
     setSaving(false)
   }
 
+  // Autosave, as the coder session has: every three minutes while there is
+  // unsaved work. Before this an auditor saved only by the button or by moving
+  // chart, so twenty minutes on one chart and a lost tab lost all of it.
+  const saveRef = useRef(save)
+  saveRef.current = save
+  useEffect(() => {
+    if (!dirty || view !== 'working') return
+    const t = setInterval(() => { saveRef.current() }, 3 * 60 * 1000)
+    return () => clearInterval(t)
+  }, [dirty, view])
+
   async function submit() {
     if (!session) return
     const blocked = session.charts.filter(
@@ -235,7 +252,7 @@ export function AuditSession() {
     setSubmitting(true)
     try {
       const res = await submitAuditSession(session.session_id, toWork())
-      setOutcome({ summary: res.summary, results: res.results || [], show: res.show_results })
+      setOutcome({ summary: res.summary, results: res.results || [], show: res.show_results, passLine: res.pass_threshold ?? 90 })
       setDirty(false)
       setView('submitted')
     } catch (e) {
@@ -262,29 +279,9 @@ export function AuditSession() {
   )
   if (!session) return null
 
-  if (view === 'submitted') return <SubmittedView outcome={outcome} name={session.auditor_name} />
+  if (view === 'submitted') return <SubmittedView outcome={outcome} name={session.auditor_name} token={token || ''} />
 
-  if (exiting) return (
-    <div style={s.center}>
-      <div style={{ ...s.card, maxWidth: 480, textAlign: 'center', gap: 14 }}>
-        <CheckCircle size={34} color="#059669" />
-        <div style={{ fontWeight: 700, fontSize: 17 }}>Your work is saved</div>
-        <div style={{ fontSize: 13, color: '#6b7280', lineHeight: 1.6 }}>
-          Nothing has been submitted yet. Open the same link again to carry on from
-          where you stopped — every finding you recorded will still be there.
-        </div>
-        <div style={{ background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8, padding: '10px 14px' }}>
-          <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 3 }}>Your access code</div>
-          <div style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 700 }}>{token}</div>
-        </div>
-        <button onClick={() => setExiting(false)} style={{ padding: '9px 18px', borderRadius: 8,
-          border: '1px solid #e5e7eb', background: '#fff', color: '#9333ea',
-          fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
-          Back to my charts
-        </button>
-      </div>
-    </div>
-  )
+  if (exiting) return <SavedExitCard token={token || ''} what="finding you recorded" accent="#9333ea" onBack={() => setExiting(false)} />
 
   if (view === 'review') {
     const incomplete = session.charts.filter(
@@ -302,20 +299,12 @@ export function AuditSession() {
             const st = states[c.chart_id] || EMPTY_STATE()
             const done = chartComplete(st, sectionsFor(c), supportsQuery)
             return (
-              <div key={c.chart_id} style={{ ...s.reviewRow, borderColor: done ? '#e5e7eb' : '#fecaca', background: done ? '#fff' : '#fffafa' }}>
-                {done ? <CheckCircle size={16} color="#059669" /> : <AlertTriangle size={16} color="#dc2626" />}
-                <span style={{ fontWeight: 700, fontSize: 14 }}>{c.chart_number}</span>
-                <span style={{ fontSize: 13, color: '#6b7280', flex: 1 }}>
-                  {st.findings.length} finding{st.findings.length !== 1 ? 's' : ''}
-                  {st.query_flag ? ' · query raised' : ''}
-                </span>
-                {!done && (
-                  <span style={{ fontSize: 11.5, color: '#dc2626', fontWeight: 600, maxWidth: 260, textAlign: 'right' }}>
-                    {chartGaps(st, sectionsFor(c), supportsQuery)[0]}
-                  </span>
-                )}
-                <button onClick={() => { setActiveId(c.chart_id); setView('working') }} style={s.linkBtn}>Open</button>
-              </div>
+              <PreSubmitRow key={c.chart_id} state={done ? 'complete' : chartTouched(st) ? 'partial' : 'empty'}
+                number={c.chart_number} accent="#9333ea"
+                detail={`${st.findings.length} finding${st.findings.length !== 1 ? 's' : ''}${st.query_flag ? ' · query raised' : ''}`}
+                badges={st.flagged ? <Flag size={13} color="#d97706" /> : null}
+                problem={done ? null : chartGaps(st, sectionsFor(c), supportsQuery)[0]}
+                onOpen={() => { setActiveId(c.chart_id); setView('working') }} />
             )
           })}
         </div>
@@ -352,43 +341,23 @@ export function AuditSession() {
         <div style={s.who}>
           {session.auditor_name}{session.emp_id ? ` (${session.emp_id})` : ''} · {session.specialty}
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 16 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 16, marginLeft: -14, marginRight: -14 }}>
           {session.charts.map(c => {
             const st = states[c.chart_id] || EMPTY_STATE()
             const done = chartComplete(st, sectionsFor(c), supportsQuery)
-            const started = chartTouched(st)
-            const on = c.chart_id === activeId
             return (
-              <button
-                key={c.chart_id}
-                onClick={() => goToChart(c.chart_id)}
-                style={{ ...s.chartTab, background: on ? '#fff' : 'transparent', boxShadow: on ? '0 1px 4px rgba(0,0,0,0.08)' : 'none' }}
-              >
-                {done ? <CheckCircle size={14} color="#059669" />
-                  : started ? <Circle size={14} color="#d97706" />
-                    : <Circle size={14} color="#d1d5db" />}
-                <span style={{ fontWeight: on ? 700 : 600, fontSize: 13 }}>{c.chart_number}</span>
-                <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>
-                  {st.findings.length || ''}
-                </span>
-              </button>
+              <ChartListItem key={c.chart_id} number={c.chart_number} sub={c.category}
+                state={done ? 'complete' : chartTouched(st) ? 'partial' : 'empty'}
+                count={st.findings.length} flagged={st.flagged}
+                active={c.chart_id === activeId} accent="#9333ea" onClick={() => goToChart(c.chart_id)} />
             )
           })}
         </div>
         <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {/* Progress against the whole sitting, so an auditor can see how far
               in they are without counting icons. */}
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
-              <span>{doneCount} of {session.charts.length} reviewed</span>
-              <span>{findingCount} finding{findingCount !== 1 ? 's' : ''}</span>
-            </div>
-            <div style={{ height: 5, background: '#e5e7eb', borderRadius: 3, overflow: 'hidden' }}>
-              <div style={{ height: '100%', borderRadius: 3, background: '#9333ea',
-                            width: `${Math.round(doneCount / Math.max(1, session.charts.length) * 100)}%`,
-                            transition: 'width 0.3s' }} />
-            </div>
-          </div>
+          <SessionProgress noun="reviewed" accent="#9333ea" done={doneCount} total={session.charts.length}
+            extra={`${findingCount} finding${findingCount !== 1 ? 's' : ''}`} />
           <button onClick={save} disabled={saving} style={s.saveBtn}>
             <Save size={14} /> {saving ? 'Saving…' : dirty ? 'Save progress •' : 'Save progress'}
           </button>
@@ -454,12 +423,16 @@ function ChartPanel({ chart, state, sections, supportsQuery, onChange }: {
           <div style={s.chartNum}>{chart.chart_number}</div>
           <div style={s.chartMeta}>{chart.category}</div>
         </div>
-        <button
-          onClick={() => { navigator.clipboard.writeText(chart.chart_number); setCopied(true); setTimeout(() => setCopied(false), 1500) }}
-          style={s.copyBtn}
-        >
-          {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy number'}
-        </button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button
+            onClick={() => { navigator.clipboard.writeText(chart.chart_number); setCopied(true); setTimeout(() => setCopied(false), 1500) }}
+            style={s.copyBtn}
+          >
+            {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy number'}
+          </button>
+          {/* Optional, never scored (the user, 2026-11-19). */}
+          <FlagButton flagged={state.flagged} onToggle={() => onChange({ flagged: !state.flagged })} />
+        </div>
       </div>
 
       <div style={s.intro}>
@@ -1151,54 +1124,110 @@ function Segmented<T extends string | boolean>({ value, onChange, options }: {
 
 // ── after submission ─────────────────────────────────────────────────────────
 
-function SubmittedView({ outcome, name }: {
-  outcome: { summary: AuditSummary; results: AuditResultRow[]; show: boolean } | null
-  name: string
+function SubmittedView({ outcome, name, token }: {
+  outcome: { summary: AuditSummary; results: AuditResultRow[]; show: boolean; passLine: number } | null
+  name: string; token: string
 }) {
   const summary = outcome?.summary
+  const show = !!outcome?.show && (outcome.results.length > 0 || !!summary?.charts)
+  const passLine = outcome?.passLine ?? 90
   return (
-    <div style={s.center}>
-      <div style={{ ...s.card, maxWidth: 720, gap: 18 }}>
-        <CheckCircle size={38} color="#059669" />
-        <div style={{ fontWeight: 800, fontSize: 20 }}>Audit submitted</div>
-        <div style={{ fontSize: 13, color: '#6b7280' }}>Thank you, {name}.</div>
+    <SubmittedCard title="Audit submitted" name={name} withheld={!show} maxWidth={760}>
+      {summary?.charts ? (
+        <div style={s.scoreRow}>
+          {/* Analytics says "Score", never "Accuracy" (CLAUDE.md). The headline is
+              the Audit Score the verdict is decided on; the three beside it are
+              detection rates, each with its found/introduced basis. */}
+          <Stat label="Audit Score" value={pct(summary.audit_score ?? summary.audit_accuracy)} big
+            color={reviewScoreColor(summary.audit_score ?? summary.audit_accuracy, passLine)}
+            sub={`pass mark ${passLine}%`} />
+          {/* Only when the batch shows DPO to auditors; absent, not "NA". */}
+          {'review_score' in summary && (
+            <Stat label="Accuracy (DPO)" value={pct(summary.review_score)} sub="codes and POA judged correctly" />
+          )}
+          <Stat label="Add detection" value={pct(summary.add_accuracy)} sub={`${summary.add_found}/${summary.add_planted}`} />
+          <Stat label="Revise detection" value={pct(summary.revise_accuracy)} sub={`${summary.revise_found}/${summary.revise_planted}`} />
+          <Stat label="Delete detection" value={pct(summary.delete_accuracy)} sub={`${summary.delete_found}/${summary.delete_planted}`} />
+        </div>
+      ) : null}
+      {summary?.verdict_withheld_reason && <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>}
+      {(outcome?.results.length || 0) > 0 && token && (
+        <button onClick={() => downloadAuditSessionReviewByToken(token, name).catch(() => {})}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff',
+                   color: '#9333ea', border: '1.5px solid #c084fc', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+          <Download size={14} /> Export to Excel
+        </button>
+      )}
+      {(outcome?.results.length || 0) > 0 && (
+        <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {outcome!.results.map(r => <AuditResultCard key={r.chart_id} r={r} passLine={passLine} />)}
+        </div>
+      )}
+    </SubmittedCard>
+  )
+}
 
-        {outcome?.show && summary?.charts ? (
-          <>
-            <div style={s.scoreRow}>
-              <Stat label="Audit accuracy" value={`${summary.audit_accuracy}%`} big />
-              <Stat label="Add" value={pct(summary.add_accuracy)} sub={`${summary.add_found}/${summary.add_planted}`} />
-              <Stat label="Revise" value={pct(summary.revise_accuracy)} sub={`${summary.revise_found}/${summary.revise_planted}`} />
-              <Stat label="Delete" value={pct(summary.delete_accuracy)} sub={`${summary.delete_found}/${summary.delete_planted}`} />
-            </div>
-            {summary.verdict_withheld_reason && (
-              <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>
-            )}
-            {outcome.results.length > 0 && (
-              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {outcome.results.map(r => (
-                  <div key={r.chart_id} style={s.resultRow}>
-                    <span style={{ fontWeight: 700, fontSize: 13 }}>{r.chart_number}</span>
-                    <span style={{ fontWeight: 700, fontSize: 13, color: r.audit_accuracy >= 90 ? '#059669' : '#dc2626' }}>
-                      {r.audit_accuracy}%
-                    </span>
-                    <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 'auto' }}>
-                      {r.missed.length > 0 ? `${r.missed.length} missed` : 'nothing missed'}
-                      {r.detected_not_corrected.length > 0 ? ` · ${r.detected_not_corrected.length} corrected wrongly` : ''}
-                      {r.over_calls > 0 ? ` · ${r.over_calls} extra call(s)` : ''}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        ) : (
-          <div style={{ fontSize: 13, color: '#6b7280', textAlign: 'center', lineHeight: 1.6 }}>
-            Your trainer will review your findings and share your results.
-          </div>
+/**
+ * One chart of the auditor's own results: the score, then each line that cost
+ * them, with the right answer. Lines they got right are not listed — counting
+ * them would print how many errors the chart carried (see _auditor_lines).
+ */
+function AuditResultCard({ r, passLine }: { r: AuditResultRow; passLine: number }) {
+  const lines = r.lines || []
+  const LABEL = {
+    missed: { ...REVIEW_STATUS.missed, label: '✗ Missed' },
+    detected_not_corrected: { ...REVIEW_STATUS.different, label: '≠ Corrected wrongly' },
+    over_call: { ...REVIEW_STATUS.extra, label: '+ Not needed' },
+  } as const
+  return (
+    <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 14px', background: '#f9fafb' }}>
+        <span style={{ fontWeight: 700, fontSize: 14 }}>{r.chart_number}</span>
+        <span style={{ fontWeight: 800, fontSize: 14, color: reviewScoreColor(r.audit_score ?? r.audit_accuracy, passLine) }}>{pct(r.audit_score ?? r.audit_accuracy)}</span>
+        <span style={{ fontSize: 11, color: '#6b7280' }}>Audit Score</span>
+        {r.review_score != null && (
+          <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 8 }}>
+            Accuracy (DPO) <strong style={{ color: '#374151' }}>{r.review_score}%</strong>
+            <span style={{ color: '#9ca3af' }}> ({r.review_correct}/{r.review_total})</span>
+          </span>
         )}
-        <div style={{ fontSize: 12, color: '#9ca3af' }}>You may now close this window.</div>
+        {r.query_correct === false && (
+          <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, color: REVIEW_STATUS.missed.color, background: REVIEW_STATUS.missed.bg }}>Query decision wrong</span>
+        )}
+        {!r.review && !lines.length && r.query_correct !== false && (
+          <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 'auto' }}>Nothing to correct</span>
+        )}
       </div>
+      {/* The coder's review, line for line (2026-12): every claim line,
+          errors open, correct lines folded, code descriptions — built
+          server-side by services/audit_review.py. The older error-only list
+          stays as a fallback for a result with no review. */}
+      {r.review ? (
+        <div style={{ padding: '4px 14px 12px' }}>
+          <TypedNotes query={(r as any).query_flag ? (r as any).query_text : ''} notes={(r as any).auditor_notes} />
+          <SubmissionReview review={r.review as any} columns={{ key: 'Should read', coded: 'You left it as' }} />
+        </div>
+      ) : lines.map((l, i) => {
+        const st = LABEL[l.outcome]
+        const where = `${l.section || ''}${l.field && l.field !== 'code' ? ` ${l.field}` : ''}${typeof l.line === 'number' && l.action !== 'Add' ? ` line ${l.line + 1}` : ''}`
+        const what = l.outcome === 'over_call'
+          ? (l.claim_value
+              ? <>you changed <code>{l.claim_value}</code>{l.correct_value ? <> to <code>{l.correct_value}</code></> : null}; it was right as coded</>
+              : <>you changed it{l.correct_value ? <> to <code>{l.correct_value}</code></> : null}; it was right as coded</>)
+          : l.action === 'Add' ? <>should have added <code>{l.correct_value}</code></>
+          : l.action === 'Delete' ? <>should have deleted <code>{l.claim_value}</code></>
+          : <><code>{l.claim_value}</code> should be <code>{l.correct_value}</code>{l.pcs_character ? ` (${l.pcs_character})` : ''}</>
+        return (
+          <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '7px 14px', borderTop: '1px solid #f3f4f6', fontSize: 12.5 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, borderRadius: 6, padding: '2px 8px', color: st.color, background: st.bg, whiteSpace: 'nowrap' }}>{st.label}</span>
+            <span style={{ fontWeight: 600, color: '#374151', whiteSpace: 'nowrap' }}>{where}</span>
+            <span style={{ color: '#374151' }}>
+              {what}
+              {l.outcome === 'detected_not_corrected' && l.auditor_value ? <> — you entered <code>{l.auditor_value}</code></> : null}
+            </span>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -1207,10 +1236,10 @@ function pct(v: number | null | undefined) {
   return v === null || v === undefined ? 'NA' : `${v}%`
 }
 
-function Stat({ label, value, sub, big }: { label: string; value: string; sub?: string; big?: boolean }) {
+function Stat({ label, value, sub, big, color }: { label: string; value: string; sub?: string; big?: boolean; color?: string }) {
   return (
     <div style={{ textAlign: 'center', minWidth: 92 }}>
-      <div style={{ fontSize: big ? 30 : 20, fontWeight: 800, color: value === 'NA' ? '#9ca3af' : '#111' }}>{value}</div>
+      <div style={{ fontSize: big ? 30 : 20, fontWeight: 800, color: value === 'NA' ? '#9ca3af' : (color || '#111') }}>{value}</div>
       <div style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>{label}</div>
       {sub && <div style={{ fontSize: 10, color: '#9ca3af' }}>{sub}</div>}
     </div>
@@ -1271,7 +1300,9 @@ const POA_VALUES = ['Y', 'N', 'U', 'W', 'E']
 
 const s: Record<string, React.CSSProperties> = {
   shell: { fontFamily: 'system-ui, sans-serif', display: 'flex', minHeight: '100vh', background: '#f9fafb' },
-  sidebar: { width: 236, flexShrink: 0, borderRight: '1px solid #e5e7eb', background: '#f3f4f6', padding: '20px 14px', display: 'flex', flexDirection: 'column' },
+  // Pinned to the window, as the coder's chart list is: on a long chart the
+  // progress and the Save / Review buttons otherwise scroll far out of sight.
+  sidebar: { width: 236, flexShrink: 0, borderRight: '1px solid #e5e7eb', background: '#f3f4f6', padding: '20px 14px', display: 'flex', flexDirection: 'column', position: 'sticky', top: 0, height: '100vh', overflowY: 'auto', boxSizing: 'border-box' },
   brand: { fontSize: 13, fontWeight: 800, color: '#9333ea' },
   who: { fontSize: 11, color: '#6b7280', marginTop: 2 },
   chartTab: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 11px', border: 'none', borderRadius: 8, cursor: 'pointer', textAlign: 'left', width: '100%' },

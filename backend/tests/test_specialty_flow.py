@@ -109,3 +109,33 @@ def test_a_poa_exempt_code_says_so_and_is_never_marked_wrong():
     for row in (secs["pdx"][0], secs["sdx"][0]):
         assert row["status"] == "correct"
         assert "POA exempt" in row["note"]
+
+
+def test_a_dpo_batch_shows_the_coder_their_accuracy_dpo(client, db):
+    _, sess = _submit(client, db, Specialty.IP_DRG, "D")       # IP batches are created with DPO on
+    c = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
+    assert c["dpo"]["overall"] is not None
+    labels = {p["label"] for p in c["dpo"]["parts"]}
+    assert {"Diagnosis", "POA", "Procedure"} <= labels
+    assert all(p["total"] > 0 for p in c["dpo"]["parts"])
+
+
+def test_without_dpo_enabled_nothing_is_shown(client, db):
+    from models import Batch
+    _, sess = _submit(client, db, Specialty.IP_DRG, "N")
+    b = db.query(Batch).get(sess["batch_id"])
+    b.use_dpo = False
+    db.commit()
+    c = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
+    assert "dpo" not in c
+
+
+def test_the_coders_notes_reach_their_results_and_both_exports(client, db):
+    from xlsx_layout import load_content
+    _, sess = _submit(client, db, Specialty.SDS, "T", coder_notes="Unsure about K64.8 sequencing")
+    c = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
+    assert c["coder_notes"] == "Unsure about K64.8 sequencing"
+    wb = load_content(client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review/export").content)
+    assert "Unsure about K64.8 sequencing" in [v for row in wb["Summary"].iter_rows(values_only=True) for v in row]
+    wb = load_content(client.get(f"/practicelab/batches/{sess['batch_id']}/results/export").content)
+    assert "Unsure about K64.8 sequencing" in [v for row in wb["Results by Chart"].iter_rows(values_only=True) for v in row]

@@ -10,7 +10,7 @@ import {
 import {
   getPLAnalyticsOverview, getPLAnalyticsBySpecialty, getPLAnalyticsByChart,
   getPLAnalyticsByBatch, getCoderTrend, getCoderSummary, downloadCoderReportPdf,
-  downloadCoderPerformanceXlsx, downloadBatchReportPdf, downloadBatchAnalyticsXlsx,
+  downloadCoderPerformanceXlsx, downloadPLAnalyticsWorkbook, downloadBatchReportPdf, downloadBatchAnalyticsXlsx,
   downloadCoderMatrixXlsx, downloadTopicHeatmapXlsx, downloadChartSignalsXlsx,
   getPLErrorAnalysis, getPLErrorDetail, downloadErrorAnalysisXlsx, getPLErrorCoders,
   getPLSpecificity, getPLEmLevels,
@@ -710,12 +710,12 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
             same filters as the charts above. */}
         <button
           style={{ ...styles.outlineBtn, marginLeft: 'auto' }}
-          title="Excel: one row per graded chart, all coders, current filters applied"
+          title="Excel: every analytics tab, one sheet each, current filters and scope applied"
           onClick={async () => {
-            try { await downloadCoderPerformanceXlsx(filters) }
+            try { await downloadPLAnalyticsWorkbook(filters, scope) }
             catch { toast.error('No results match the current filter') }
           }}>
-          Export All Results (.xlsx)
+          Export all to Excel
         </button>
       </div>
 
@@ -1413,7 +1413,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                     includeScattered: showScattered,
                   })}
                   style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
-                  Export
+                  Export to Excel
                 </button>
               </span>
             </div>
@@ -1897,7 +1897,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                     title="Export this table to Excel — same rows, filters and scope"
                     onClick={() => downloadBatchAnalyticsXlsx(filters, scope)}
                     style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px', marginLeft: byBatch.length > TREND_WINDOWS[0] ? 8 : 'auto' }}>
-                    Export Table
+                    Export to Excel
                   </button>
                   {byBatch.length > TREND_WINDOWS[0] && (
                     <div style={{ display: 'flex', gap: 4, marginLeft: 'auto', alignItems: 'center' }}>
@@ -2023,7 +2023,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                   toast.error('No report could be generated for this coder in the selected range')
                 }
               }}>
-                Download PDF Report
+                PDF report
               </button>
             )}
             {(coderSummary || coderTrend.length > 0) && (
@@ -2033,7 +2033,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                 try { await downloadCoderPerformanceXlsx(filters, loadedCoder, loadedEmpId) }
                 catch { toast.error('Could not export this coder') }
               }}>
-                Export Results (.xlsx)
+                Export to Excel
               </button>
             )}
             {activeFilterCount > 0 && (coderSummary || coderTrend.length > 0) && (
@@ -2509,7 +2509,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                           title="Excel: every coder against every topic, not just the columns shown"
                           onClick={() => downloadTopicHeatmapXlsx(filters, scope)}
                           style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
-                          Export Grid
+                          Export to Excel
                         </button>
                       </div>
                     </div>
@@ -2668,7 +2668,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                         title="Excel: every chart with its signal — the curriculum-planning sheet"
                         onClick={() => downloadChartSignalsXlsx(filters, scope)}
                         style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
-                        Export
+                        Export to Excel
                       </button>
                     </span>
                   </div>
@@ -2825,7 +2825,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                     onClick={() => downloadCoderMatrixXlsx(filters, scope, matrixGroupBy,
                                                            { search: matrixCoderSearch, belowOnly: matrixBelowOnly })}
                     style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px' }}>
-                    Export Grid
+                    Export to Excel
                   </button>
                 </span>
               </div>

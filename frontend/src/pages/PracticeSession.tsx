@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { deviceId } from '../hooks/useDeviceId'
 import { GradingFeedback } from '../components/GradingFeedback'
+import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
 import { PoaSelect } from '../components/PoaSelect'
-import { SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartReview } from '../components/SubmissionReview'
+import { DpoStrip, TypedNotes, SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
 import { checkCpt, checkDx, checkModifier, checkPcs } from '../codeFormat'
 import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
 import { CodeSuggest } from '../components/CodeSuggest'
@@ -495,49 +496,14 @@ export function PracticeSession() {
   // ── Saved & exited ──────────────────────────────────────────────────────────
   // The token IS the way back in, so an exit screen that does not show it
   // leaves the coder holding a saved session they cannot reopen.
-  if (exiting) return (
-    <div style={s.center}>
-      <div style={{ ...s.card, maxWidth: 480, textAlign: 'center', gap: 14 }}>
-        <CheckCircle size={34} color="#059669" />
-        <div style={{ fontWeight: 700, fontSize: 17 }}>Your work is saved</div>
-        <div style={{ fontSize: 13, color: '#6b7280', lineHeight: 1.6 }}>
-          Nothing has been submitted yet. Open the same link again to carry on from
-          where you stopped — every chart you had entered will still be there.
-        </div>
-        <div style={{ background: '#f8fafc', border: '1px solid #e5e7eb', borderRadius: 8, padding: '10px 14px' }}>
-          <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 3 }}>Your session token</div>
-          <div style={{ fontFamily: 'monospace', fontSize: 15, fontWeight: 700, color: '#111' }}>{token}</div>
-        </div>
-        <button
-          onClick={() => setExiting(false)}
-          style={{ padding: '9px 18px', borderRadius: 8, border: '1px solid #e5e7eb',
-                   background: '#fff', color: '#4f46e5', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}
-        >
-          Back to my charts
-        </button>
-      </div>
-    </div>
-  )
+  if (exiting) return <SavedExitCard token={token || ''} what="chart you had entered" accent="#7c3aed" onBack={() => setExiting(false)} />
 
   // ── Submitted view ──────────────────────────────────────────────────────────
   if (view === 'submitted') {
     if (submitResult?.show_results && submitResult.results) {
       return <ResultsView results={submitResult.results as ReturnType<typeof _shapeResult>[]} coderName={session.coder_name} token={token} />
     }
-    return (
-      <div style={s.center}>
-        <div style={{ ...s.card, maxWidth: 460, textAlign: 'center', gap: 16 }}>
-          <div style={{ width: 64, height: 64, borderRadius: '50%', background: '#d1fae5', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto' }}>
-            <CheckCircle size={32} color="#059669" />
-          </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: '#111' }}>Submission Complete</div>
-          <div style={{ fontSize: 14, color: '#6b7280', lineHeight: 1.6 }}>
-            Your responses have been submitted successfully. Your trainer will review your coding and share feedback.
-          </div>
-          <div style={{ fontSize: 12, color: '#9ca3af' }}>You may now close this window.</div>
-        </div>
-      </div>
-    )
+    return <SubmittedCard title="Submission complete" name={session.coder_name} withheld />
   }
 
   // ── Pre-submit review view ──────────────────────────────────────────────────
@@ -574,17 +540,15 @@ export function PracticeSession() {
             const qGap = queryTextMissing(entries[c.chart_id], ip)
             const qOn = ip && entries[c.chart_id]?.query_flag
             return (
-              <div key={c.chart_id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', background: qGap ? '#fffafa' : '#fff', border: `1px solid ${qGap ? '#fecaca' : '#e5e7eb'}`, borderRadius: 10 }}>
-                {st === 'complete' ? <CheckCircle size={16} color="#059669" /> : st === 'partial' ? <AlertTriangle size={16} color="#f59e0b" /> : <Circle size={16} color="#d1d5db" />}
-                <span style={{ fontWeight: 600, fontSize: 14 }}>{c.chart_number}</span>
-                <span style={{ fontSize: 13, color: '#6b7280', flex: 1 }}>{c.category}</span>
-                {fl && <Flag size={13} color="#f59e0b" />}
-                {qOn && !qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>Query raised</span>}
-                {qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fee2e2', color: '#dc2626' }}>Query not written</span>}
-                {st === 'empty' && <span style={{ fontSize: 12, color: '#9ca3af' }}>Not started</span>}
-                {st === 'partial' && <span style={{ fontSize: 12, color: '#f59e0b' }}>{ed ? 'Incomplete' : 'Missing POA'}</span>}
-                <button onClick={() => { setActiveChartId(c.chart_id); setView('coding') }} style={{ fontSize: 12, color: '#7c3aed', background: 'none', border: 'none', cursor: 'pointer' }}>Edit</button>
-              </div>
+              <PreSubmitRow key={c.chart_id} state={st} number={c.chart_number} detail={c.category}
+                accent="#7c3aed"
+                problem={qGap ? 'Query not written' : st === 'partial' ? (ed ? 'Incomplete' : 'Missing POA') : null}
+                badges={<>
+                  {fl && <Flag size={13} color="#d97706" />}
+                  {qOn && !qGap && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>Query raised</span>}
+                  {st === 'empty' && <span style={{ fontSize: 12, color: '#9ca3af' }}>Not started</span>}
+                </>}
+                onOpen={() => { setActiveChartId(c.chart_id); setView('coding') }} />
             )
           })}
         </div>
@@ -669,22 +633,10 @@ export function PracticeSession() {
             <span style={{ fontWeight: 800, fontSize: 13, color: '#111', flex: 1 }}>{session.coder_name}</span>
           </div>
           <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2, marginLeft: 24 }}>{session.specialty}</div>
-          {(() => {
-            const done = charts.filter(c => chartStatus(entries[c.chart_id], c.specialty, ip, ed, em) === 'complete').length
-            const total = charts.length
-            const pct = total ? Math.round((done / total) * 100) : 0
-            return (
-              <div style={{ marginTop: 10, marginLeft: 0 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#6b7280', marginBottom: 4 }}>
-                  <span>{done}/{total} charts coded</span>
-                  <span style={{ fontWeight: 700, color: pct === 100 ? '#059669' : '#374151' }}>{pct}%</span>
-                </div>
-                <div style={{ height: 4, background: '#e5e7eb', borderRadius: 4, overflow: 'hidden' }}>
-                  <div style={{ width: `${pct}%`, height: '100%', background: pct === 100 ? '#059669' : '#7c3aed', borderRadius: 4, transition: 'width 0.3s' }} />
-                </div>
-              </div>
-            )
-          })()}
+          <div style={{ marginTop: 10 }}>
+            <SessionProgress noun="charts coded" accent="#7c3aed" total={charts.length}
+              done={charts.filter(c => chartStatus(entries[c.chart_id], c.specialty, ip, ed, em) === 'complete').length} />
+          </div>
         </div>
 
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px 0' }}>
@@ -693,22 +645,8 @@ export function PracticeSession() {
             const fl = entries[c.chart_id]?.flagged
             const active = c.chart_id === activeChartId
             return (
-              <button
-                key={c.chart_id}
-                onClick={() => navigateTo(c.chart_id)}
-                style={{
-                  ...s.chartBtn,
-                  background: active ? '#ede9fe' : '#fff',
-                  borderLeft: active ? '3px solid #7c3aed' : '3px solid transparent',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%' }}>
-                  {st === 'complete' ? <CheckCircle size={13} color="#059669" /> : st === 'partial' ? <AlertTriangle size={13} color="#f59e0b" /> : <Circle size={13} color="#d1d5db" />}
-                  <span style={{ fontWeight: 600, fontSize: 13, flex: 1, textAlign: 'left' }}>{c.chart_number}</span>
-                  {fl && <Flag size={12} color="#f59e0b" />}
-                </div>
-                <div style={{ fontSize: 11, color: '#6b7280', textAlign: 'left', marginTop: 2, paddingLeft: 19, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.category}</div>
-              </button>
+              <ChartListItem key={c.chart_id} state={st} number={c.chart_number} sub={c.category}
+                flagged={fl} active={active} accent="#7c3aed" onClick={() => navigateTo(c.chart_id)} />
             )
           })}
         </div>
@@ -927,13 +865,7 @@ function CodeEntryForm({ chart, entry, ip, ed, em, onChange, onSave, saving, sav
                 sends it either. */}
           </div>
         </div>
-        <button
-          onClick={() => onChange({ flagged: !entry.flagged })}
-          style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6, padding: '7px 12px', borderRadius: 8, border: entry.flagged ? '1.5px solid #f59e0b' : '1.5px solid #d1d5db', background: entry.flagged ? '#fef9c3' : '#fff', cursor: 'pointer', fontSize: 13, fontWeight: 600, color: entry.flagged ? '#b45309' : '#6b7280', whiteSpace: 'nowrap' }}
-        >
-          <Flag size={14} />
-          {entry.flagged ? 'Flagged' : 'Flag'}
-        </button>
+        <FlagButton flagged={!!entry.flagged} onToggle={() => onChange({ flagged: !entry.flagged })} />
       </div>
 
       {/* ── E/M MDM form ── */}
@@ -1777,6 +1709,7 @@ interface ResultRow {
   sdx_answer_key?: Array<{ code: string; poa?: string; ccmcc?: string }>
   flagged: boolean
   review?: ChartReview
+  dpo?: ChartDpo | null
 }
 
 function _shapeResult(r: unknown): ResultRow { return r as ResultRow }
@@ -1834,7 +1767,10 @@ function EMResultCard({ r }: { r: ResultRow }) {
       {/* Classified like IP/OP: E/M level, diagnoses, CPT — then the
           reasoning, COPA / Data Review / Risk element by element, so a
           partial score (6.7 of 10) shows which element it lost. */}
-      <SubmissionReview review={r.review} />
+      <DpoStrip dpo={r.dpo} />
+              {/* On an inpatient chart the notes box IS the physician query. */}
+              <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
+              <SubmissionReview review={r.review} />
     </div>
   )
 }
@@ -1884,6 +1820,9 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
           return (
             <div key={i} style={reviewCardStyle}>
               <ReviewHeader chartNumber={r.chart_number} score={r.total_score} passFail={r.pass_fail} flagged={r.flagged} />
+              <DpoStrip dpo={r.dpo} />
+              {/* On an inpatient chart the notes box IS the physician query. */}
+              <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
               <SubmissionReview review={r.review} />
               {/* Only when the review could not be built for this result:
                   otherwise every fact here is already on a review row. */}

@@ -703,130 +703,150 @@ def parse_em_answer_key_upload(file_bytes: bytes) -> list[dict]:
 
 # ── Results Excel export ──────────────────────────────────────────────────────
 
-def export_batch_results(batch_name: str, results: list[dict]) -> bytes:
+def export_batch_results(batch_name: str, results: list[dict], weights: Optional[dict] = None,
+                         review: Optional[list] = None, pass_mark: Optional[int] = None) -> bytes:
     """
-    Export grading results to Excel with three sheets:
-    Batch_Summary, Results_Summary (per coder), Feedback_Detail
+    A PracticeLab batch's results, in the house layout (services.excel_style).
+
+    Four sheets: Summary, Results by Coder, Results by Chart, Review.
+
+    Rewritten 2026-12 after a side-by-side of every export. The old file
+    averaged component POINTS with no denominator ("Avg PDx 20" — of what?),
+    wrote 0 for a DRG component that had not been reviewed yet, held the pass
+    rate as text, and listed the grader's raw lines ("Wrong_POA") without the
+    coder's extra codes. Components are now labelled with the weight they are
+    out of, a component that never applied is NA, and the review is the same
+    classified side-by-side the review screens and the per-session export use.
     """
+    from services.excel_style import (FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT,
+                                      na, standard_sheet)
+    from services.practice_review import STATUS_LABELS
+    weights = weights or {}
     wb = Workbook()
     wb.remove(wb.active)
 
-    # ── Batch Summary sheet
-    bs = wb.create_sheet("Batch_Summary")
-    bs["A1"] = "Batch"
-    bs["B1"] = batch_name
-    bs["A1"].font = bs["B1"].font = Font(bold=True)
-
-    # Aggregate from results
-    coders = {}
-    for r in results:
-        name = r["coder_name"]
-        if name not in coders:
-            coders[name] = {"scores": [], "pass": 0, "fail": 0}
-        if r.get("total_score") is not None:
-            coders[name]["scores"].append(r["total_score"])
-            if r.get("pass_fail") == "PASS":
-                coders[name]["pass"] += 1
-            else:
-                coders[name]["fail"] += 1
-
-    total_coders = len(coders)
-    # Only count coders with at least one finalized score; ties go to FAIL
-    passed = sum(1 for v in coders.values() if (v["pass"] + v["fail"]) > 0 and v["pass"] > v["fail"])
-    all_scores = [s for v in coders.values() for s in v["scores"]]
-    avg = round(sum(all_scores) / len(all_scores), 1) if all_scores else 0
-
-    bs["A3"] = "Total Coders"; bs["B3"] = total_coders
-    bs["A4"] = "Passed"; bs["B4"] = passed
-    bs["A5"] = "Failed"; bs["B5"] = total_coders - passed
-    bs["A6"] = "Pass Rate"; bs["B6"] = f"{round(passed/total_coders*100, 1)}%" if total_coders else "N/A"
-    bs["A7"] = "Avg Grading Score"; bs["B7"] = f"{avg}%"
-    for r in range(3, 8):
-        bs.cell(r, 1).font = Font(bold=True)
-    bs.column_dimensions["A"].width = 20
-    bs.column_dimensions["B"].width = 20
-
-    # ── Results Summary sheet
-    rs = wb.create_sheet("Results_Summary")
     is_ip = any(r.get("specialty") == "IP-DRG" for r in results)
-    headers = ["Coder", "Charts", "Avg PDx", "Avg SDx"]
-    if is_ip:
-        headers += ["Avg PCS", "Avg DRG"]
-    else:
-        headers.append("Avg CPT")
-    headers += ["Avg Total", "Pass/Fail"]
+    comps = (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
+    label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG"}
 
-    for c, h in enumerate(headers, 1):
-        _header(rs, c, 1, h)
+    def comp_head(k):
+        w = weights.get(k)
+        return f"{label[k]} points (of {w})" if w else f"{label[k]} points"
 
-    # Per-coder aggregation
-    coder_detail: dict[str, dict] = {}
+    def mean(vals):
+        vals = [v for v in vals if v is not None]
+        return round(sum(vals) / len(vals), 1) if vals else None
+
+    # ── per coder
+    coders: dict = {}
     for r in results:
-        name = r["coder_name"]
-        if name not in coder_detail:
-            coder_detail[name] = {
-                "count": 0, "scored": 0, "pdx": 0, "sdx": 0, "pcs": 0, "cpt": 0,
-                "drg": 0, "total": 0, "passed": 0,
-            }
-        d = coder_detail[name]
-        d["count"] += 1
-        d["pdx"] += r.get("pdx_score", 0)
-        d["sdx"] += r.get("sdx_score", 0)
-        d["pcs"] += r.get("pcs_score") or 0
-        d["cpt"] += r.get("cpt_score") or 0
-        d["drg"] += r.get("drg_score") or 0
-        if r.get("total_score") is not None:
-            d["total"] += r["total_score"]
-            d["scored"] += 1
-        if r.get("pass_fail") == "PASS":
-            d["passed"] += 1
+        coders.setdefault(r["coder_name"], []).append(r)
+    coder_rows = []
+    for name, rs in coders.items():
+        scored = [r for r in rs if r.get("total_score") is not None]
+        passed = sum(1 for r in scored if r.get("pass_fail") == "PASS")
+        verdict = ("PENDING" if not scored else "PASS" if passed > len(scored) / 2 else "FAIL")
+        coder_rows.append([name, len(rs), len(scored), passed]
+                          + [na(mean([r.get(f"{k}_score") for r in scored])) for k in comps]
+                          + [na(mean([r["total_score"] for r in scored])), verdict])
 
-    for row_num, (name, d) in enumerate(coder_detail.items(), 2):
-        cnt = d["count"] or 1
-        scored = d["scored"]
-        pf = "PENDING" if scored == 0 else ("PASS" if d["passed"] > scored / 2 else "FAIL")
-        row_data = [name, d["count"],
-                    round(d["pdx"] / cnt, 1), round(d["sdx"] / cnt, 1)]
-        if is_ip:
-            row_data += [round(d["pcs"] / cnt, 1), round(d["drg"] / cnt, 1)]
-        else:
-            row_data.append(round(d["cpt"] / cnt, 1))
-        row_data += [round(d["total"] / cnt, 1), pf]
-        for c, val in enumerate(row_data, 1):
-            cell = rs.cell(row=row_num, column=c, value=val)
-            cell.border = THIN_BORDER
-            if c == len(row_data):
-                pf_color = "00A000" if val == "PASS" else "6B7280" if val == "PENDING" else "CC0000"
-                cell.font = Font(bold=True, color=pf_color)
-    for c in range(1, len(headers) + 1):
-        rs.column_dimensions[get_column_letter(c)].width = 14
+    # ── summary
+    all_scored = [r for r in results if r.get("total_score") is not None]
+    coders_passed = sum(1 for row in coder_rows if row[-1] == "PASS")
+    coders_judged = sum(1 for row in coder_rows if row[-1] != "PENDING")
+    summary = [
+        ["Coders", len(coders), "coders with at least one chart in this batch"],
+        ["Coders passed", coders_passed, f"{coders_passed}/{coders_judged} coders with a graded chart"],
+        ["Coder pass rate %", na(round(coders_passed / coders_judged * 100, 1) if coders_judged else None),
+         "a coder passes on more than half their charts"],
+        ["Charts graded", len(all_scored), "graded charts across all coders"],
+        ["Chart pass rate %", na(round(sum(1 for r in all_scored if r.get("pass_fail") == "PASS")
+                                       / len(all_scored) * 100, 1) if all_scored else None),
+         f"pass mark {pass_mark}% per chart" if pass_mark else "configured pass mark per chart"],
+        ["Average score %", na(mean([r["total_score"] for r in all_scored])), "averages chart scores"],
+    ]
+    standard_sheet(wb, "Summary", f"Batch results: {batch_name}",
+                   "Rates show their basis in the third column. NA means there was nothing to measure.",
+                   ["Measure", "Value", "Basis"], summary)
 
-    # ── Feedback Detail sheet
-    fd = wb.create_sheet("Feedback_Detail")
-    fb_headers = ["Coder", "Chart_Number", "Section", "Issue_Type", "AK_Code", "Coder_Code", "Detail"]
-    for c, h in enumerate(fb_headers, 1):
-        _header(fd, c, 1, h)
+    ws = standard_sheet(
+        wb, "Results by Coder", f"Results by coder: {batch_name}",
+        "Component columns average POINTS earned, out of the configured weight in the heading; "
+        "NA means the component did not apply (e.g. DRG before DRG review).",
+        ["Coder", "Charts", "Graded", "Passed"] + [comp_head(k) for k in comps]
+        + ["Average score %", "Result"], coder_rows)
+    _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT)
 
-    fb_row = 2
-    for r in results:
-        for fb in r.get("feedback", []):
-            fd.cell(fb_row, 1, r["coder_name"]).border = THIN_BORDER
-            fd.cell(fb_row, 2, r.get("chart_number", "")).border = THIN_BORDER
-            fd.cell(fb_row, 3, fb.get("section", "")).border = THIN_BORDER
-            fd.cell(fb_row, 4, fb.get("issue_type", "")).border = THIN_BORDER
-            fd.cell(fb_row, 5, fb.get("ak_code", "")).border = THIN_BORDER
-            fd.cell(fb_row, 6, fb.get("coder_code", "")).border = THIN_BORDER
-            fd.cell(fb_row, 7, fb.get("detail", "")).border = THIN_BORDER
-            fb_row += 1
-    for c, w in enumerate([18, 16, 10, 18, 14, 14, 30], 1):
-        fd.column_dimensions[get_column_letter(c)].width = w
+    chart_rows = [[r["coder_name"], r.get("chart_number", "")]
+                  + [na(r.get(f"{k}_score")) for k in comps]
+                  + [na(r.get("total_score")), r.get("pass_fail") or "PENDING",
+                     r.get("coder_notes") or ""] for r in results]
+    ws = standard_sheet(
+        wb, "Results by Chart", f"Results by chart: {batch_name}",
+        "One row per coder per chart. Component points are out of the weight in the heading.",
+        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result",
+                                                               "Coder notes / query text"], chart_rows)
+    _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=ws.max_column - 1)
+
+    # ── review: the same classified lines as the review screens
+    review_rows = []
+    for item in review or []:
+        for sec in item["review"].get("sections", []):
+            for row in sec.get("rows", []):
+                review_rows.append([
+                    item["coder_name"], item["chart_number"], na(item.get("total_score")),
+                    sec["title"], row.get("item", ""),
+                    row.get("key", "") + ("  " + row["weight"] if row.get("weight") else ""),
+                    row.get("coded", ""), STATUS_LABELS.get(row["status"], row["status"]),
+                    row.get("note", "")])
+    standard_sheet(
+        wb, "Review", f"Line-by-line review: {batch_name}",
+        "Every line the key and the coder produced, right and wrong — the same review the trainer "
+        "and coder screens show. Filter Result to see only errors.",
+        ["Coder", "Chart", "Score %", "Section", "Item", "Answer key", "Coded", "Result", "Note"],
+        review_rows)
 
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
+def _colour_results(ws, n_rows: int, pass_fill, pass_font, fail_fill, fail_font,
+                    col: Optional[int] = None) -> None:
+    """Colour the PASS/FAIL cells (the last column unless told), rows 4 onward."""
+    col = col or ws.max_column
+    for r in range(4, 4 + n_rows):
+        c = ws.cell(row=r, column=col)
+        if c.value == "PASS":
+            c.fill, c.font = pass_fill, pass_font
+        elif c.value == "FAIL":
+            c.fill, c.font = fail_fill, fail_font
+
+
 # ── Coder performance export ─────────────────────────────────────────────────
+
+
+# Notes for the standard layout's second row. Every analytics sheet gets a
+# title; the ones whose figures need a reading get a note saying how.
+_SHEET_NOTES = {
+    "Results": "One row per graded chart. PDx-DRG are points earned; DPO columns are accuracy %. NA means the component did not apply.",
+    "By Coder": "Pass Rate % = charts passed / charts graded. Avg Score % averages chart scores.",
+    "Errors": "One row per grader finding. Filter Section or Issue to focus.",
+    "Batches": "The batch list as filtered on screen.",
+    "Batch Performance": "Chart Pass Rate % = charts at or above the pass mark / graded charts.",
+    "Chart Signals": "Pass Rate % = attempts at or above the pass mark / attempts on that chart.",
+    "By Issue Type": "Share % = this issue's errors / all errors in scope.",
+    "By Section": "Share % = this section's errors / all errors in scope.",
+    "By Specialty": "Errors per chart = errors / graded charts. Small samples are flagged, not ranked.",
+}
+
+
+def _std(wb) -> None:
+    """The house layout for a cell-built workbook (services.excel_style.retitle)."""
+    from services.excel_style import retitle
+    retitle(wb, {ws.title: (ws.title, _SHEET_NOTES.get(ws.title, ""))
+                 for ws in wb.worksheets if ws.title not in ("Insights",)})
+
 
 def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
     """
@@ -865,7 +885,12 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
             "total_score", "pass_fail", "pdx_score", "sdx_score", "pcs_score",
             "cpt_score", "drg_score", "dpo_dx", "dpo_poa", "dpo_proc", "dpo_overall",
         ], start=1):
-            ws.cell(row=r, column=i, value=row.get(key))
+            v = row.get(key)
+            # A component or DPO figure that did not apply is NA, never blank
+            # and never 0 — the same rule as every other export.
+            if v is None and i >= 13:
+                v = "NA"
+            ws.cell(row=r, column=i, value=v)
 
     # ── Sheet 2: per-coder summary, for the reader who just wants the answer ──
     ws2 = wb.create_sheet("By Coder")
@@ -922,7 +947,7 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
         ws.cell(2, 1, "No results match the selected filters.")
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
@@ -954,7 +979,7 @@ def export_batch_list(rows: list) -> bytes:
 
     if not rows:
         ws.cell(2, 1, "No batches match the selected filters.")
-        buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+        buf = io.BytesIO(); _std(wb); wb.save(buf); return buf.getvalue()
 
     keys = ["name", "type", "specialty", "status", "coder_count", "charts_per_coder",
             "cycles", "graded_count", "days_open", "created_by", "created_at", "closed_at"]
@@ -963,7 +988,7 @@ def export_batch_list(rows: list) -> bytes:
             ws.cell(r, i, row.get(key))
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
@@ -996,7 +1021,7 @@ def export_batch_analytics(rows: list) -> bytes:
 
     if not rows:
         ws.cell(2, 1, "No batches match the selected filters.")
-        buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+        buf = io.BytesIO(); _std(wb); wb.save(buf); return buf.getvalue()
 
     keys = ["batch_name", "type", "specialty", "created_at", "coder_count",
             "chart_count", "graded_count", "pass_threshold", "avg_score",
@@ -1006,7 +1031,7 @@ def export_batch_analytics(rows: list) -> bytes:
             ws.cell(r, i, row.get(key))
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
@@ -1043,7 +1068,7 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
 
     if not rows:
         ws.cell(2, 1, "No data matches the selected filters.")
-        buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+        buf = io.BytesIO(); _std(wb); wb.save(buf); return buf.getvalue()
 
     for r, row in enumerate(rows, start=2):
         ws.cell(r, 1, row["label"] + (f" ({row['sub']})" if row.get("sub") else ""))
@@ -1057,7 +1082,7 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
             ws.cell(r, overall_col, row["overall"])
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
@@ -1078,7 +1103,7 @@ def export_chart_signals(rows: list) -> bytes:
 
     if not rows:
         ws.cell(2, 1, "No charts match the selected filters.")
-        buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+        buf = io.BytesIO(); _std(wb); wb.save(buf); return buf.getvalue()
 
     keys = ["chart_number", "teaching_label", "specialty", "category",
             "attempt_count", "avg_score", "pass_rate", "pass_threshold", "error_variety"]
@@ -1087,7 +1112,7 @@ def export_chart_signals(rows: list) -> bytes:
             ws.cell(r, i, row.get(key))
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
@@ -1211,7 +1236,7 @@ def export_error_analysis(data: dict) -> bytes:
                data["trend"], ["month", "total"])
 
     buf = io.BytesIO()
-    wb.save(buf)
+    _std(wb); wb.save(buf)
     return buf.getvalue()
 
 
