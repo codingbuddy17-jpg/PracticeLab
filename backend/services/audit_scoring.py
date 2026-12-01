@@ -438,6 +438,10 @@ def _attribute_scores(claim: dict, matched: list, over: list,
     claim = claim or {}
     dx_lines = (1 if str(claim.get("pdx_code") or "").strip() else 0) \
         + _codes_in(claim.get("sdx"))
+    # Every code on the claim is a POA opportunity, exempt ones included (the
+    # user, 2026-12), exactly as the coder's DPO counts them: an exempt code's
+    # POA is never planted wrong, so it counts as correct unless the auditor
+    # changes it needlessly — the auditor's advantage, not a reason to drop it.
     cpt_lines = _codes_in(claim.get("cpt"))
     mdm = claim.get("mdm") or {}
     mdm_fields = [f for f in ("copa", "dr", "risk") if str(mdm.get(f) or "").strip()]
@@ -497,14 +501,23 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
     """
     opp = review_opportunities(claim, ground_truth)
 
-    # A line is wrong once, however many things are wrong on it.
+    # A line is wrong once, however many things are wrong on it. A POA error
+    # does not make its CODE line wrong: POA is judged as its own opportunity
+    # below, exactly as the coder's Accuracy (DPO) scores the diagnosis code
+    # and the POA separately (2026-12, the user's decision).
+    def _is_poa(e: dict) -> bool:
+        return ATTRIBUTE_SCORES.get((e.get("field") or "").lower()) == "POA"
+
     wrong: set = set()
     for entry in matched or []:
         if entry.get("outcome") == "correct":
             continue
-        wrong.add(_line_key(entry.get("planting") or {}))
+        planting = entry.get("planting") or {}
+        if not _is_poa(planting):
+            wrong.add(_line_key(planting))
     for finding in over or []:
-        wrong.add(_line_key(finding or {}))
+        if not _is_poa(finding or {}):
+            wrong.add(_line_key(finding or {}))
 
     defects: dict = {}
     for section, _kind, _ref in list(wrong):
@@ -521,9 +534,17 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
                           "score": round(correct / o * 100, 2)}
         total_opp += o
         total_correct += correct
+    attributes = _attribute_scores(claim, matched, over, poa_applies)
+    # Overall Accuracy (DPO) = code lines + POA judgements, pooled — the
+    # coder's DPO overall is (Dx + POA + Proc) / opportunities. POA stays in
+    # `attributes` for its own percentage; it is added to the totals only.
+    poa = attributes.get("POA")
+    if poa:
+        total_opp += poa["total"]
+        total_correct += poa["correct"]
     return {
         "sections": sections,
-        "attributes": _attribute_scores(claim, matched, over, poa_applies),
+        "attributes": attributes,
         "total": total_opp,
         "correct": total_correct,
         "score": round(total_correct / total_opp * 100, 2) if total_opp else None,

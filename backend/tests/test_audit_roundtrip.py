@@ -151,15 +151,17 @@ def test_the_clean_half_cannot_hide_a_failing_detection_half():
     assert s.opportunity_accuracy == 0.0
     assert s.audit_accuracy < 40                # detection barely registers
 
-    # And the verdict, which is decided on the Review Score, must still FAIL.
-    # This is the load-bearing assertion of the whole review scheme. Review
-    # counts every code line, and most lines on any chart are correct, so
-    # "change nothing" starts from a high floor by arithmetic. Two things keep
-    # it under the bar: the clean share sits at 30 rather than 50, and POA,
-    # modifiers and units are attributes of a line rather than lines of their
-    # own. Undo either and a passive auditor passes — at a 50% clean share
-    # they score 90.1%, and counting POA separately took them to 94%.
+    # And the verdict must still FAIL. This is the load-bearing assertion of
+    # the whole review scheme. Since 2026-12 the review figure is Accuracy
+    # (DPO) and, at the user's decision, counts POA as its own opportunity as
+    # the coder's DPO does. Most POA values on any chart are right, so "change
+    # nothing" now scores 91.5% DPO at the default 30% clean share (85.7%
+    # before; 94.3% at a 50% share). DPO alone is therefore NOT a pass signal
+    # for an auditor: the verdict is decided on the Audit Score, which blends
+    # in detection, and that is what keeps a passive auditor failing.
     assert s.review_total >= 50
-    assert s.review_score < 90, (
-        f"a passive auditor scored {s.review_score} and would PASS")
+    assert s.review_score < 93, (
+        f"a passive auditor's DPO rose to {s.review_score}: re-measure the ceiling")
+    assert s.audit_score is not None and s.audit_score < 70, (
+        f"a passive auditor's Audit Score {s.audit_score} is near the pass mark")
     assert s.pass_fail == "FAIL"

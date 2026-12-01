@@ -94,13 +94,18 @@ def test_without_the_list_everything_is_graded_as_before():
     assert any(f.issue_type == "Wrong_POA" for f in grade_ip(ak, sub).feedback)
 
 
-def test_an_exempt_code_is_no_poa_opportunity():
+def test_an_exempt_code_is_a_poa_opportunity_that_cannot_be_wrong():
+    """
+    Every code on the chart counts toward POA accuracy, exempt ones included
+    (the user, 2026-12): an exempt POA is never graded, so it can only count
+    as correct — the coder's advantage, not a reason to drop it.
+    """
     ak, sub = _ip([{"code": "Z87.891", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
                   [{"code": "Z87.891", "poa": "N"}, {"code": "I10", "poa": "Y"}],
                   exempt=frozenset({"Z87891"}))
     dpo = compute_dpo_ip(ak, sub, True)
-    # PDx + I10 only; Z87.891 is neither a chance nor a defect.
-    assert (dpo.poa.opportunities, dpo.poa.defects) == (2, 0)
+    # PDx + Z87.891 + I10; the exempt one counts and is not a defect.
+    assert (dpo.poa.opportunities, dpo.poa.defects) == (3, 0)
 
 
 # ── keys ─────────────────────────────────────────────────────────────────────

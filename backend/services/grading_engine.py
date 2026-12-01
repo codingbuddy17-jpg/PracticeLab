@@ -909,18 +909,20 @@ def compute_dpo_ip(ak: IPAnswerKey, sub: IPSubmission, overcoding_penalty: bool)
     poa_opp = 0
     poa_defects = 0
 
-    # A POA-exempt code is no POA opportunity at all: not graded, so neither
-    # counted as a chance nor as a defect.
-    if pdx_code_ok and norm_dx(ak.pdx_code) not in ak.poa_exempt:
+    # Every code on the chart is a POA opportunity, exempt ones included (the
+    # user, 2026-12). An exempt code's POA is never graded, so it can only
+    # count as correct — the coder's advantage, not a reason to drop it.
+    if pdx_code_ok:
         poa_opp += 1
-        if norm_poa(sub.pdx_poa) != norm_poa(ak.pdx_poa):
+        if norm_dx(ak.pdx_code) not in ak.poa_exempt and \
+                norm_poa(sub.pdx_poa) != norm_poa(ak.pdx_poa):
             poa_defects += 1
 
     cdr_sdx_used_set = {ci for _, ci in sdx_code_matched_idx}
     for ai, ci in sdx_code_matched_idx:
+        poa_opp += 1
         if norm_dx(ak_sdx[ai].get("code", "")) in ak.poa_exempt:
             continue
-        poa_opp += 1
         if norm_poa(cdr_sdx[ci].get("poa", "")) != norm_poa(ak_sdx[ai].get("poa", "")):
             poa_defects += 1
 
