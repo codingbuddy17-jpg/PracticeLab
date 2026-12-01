@@ -120,14 +120,24 @@ def test_a_dpo_batch_shows_the_coder_their_accuracy_dpo(client, db):
     assert all(p["total"] > 0 for p in c["dpo"]["parts"])
 
 
-def test_without_dpo_enabled_nothing_is_shown(client, db):
+def test_without_dpo_enabled_the_coder_sees_none_but_the_trainer_does(client, db):
+    """
+    The batch switch decides what the CODER sees; trainers always see DPO where
+    the specialty computes it (the user, 2026-12).
+    """
     from models import Batch
     _, sess = _submit(client, db, Specialty.IP_DRG, "N")
     b = db.query(Batch).get(sess["batch_id"])
     b.use_dpo = False
     db.commit()
-    c = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
-    assert "dpo" not in c
+    coder = client.get(f"/practicelab/practice-sessions/by-token/{sess['token']}").json()["results"][0]
+    assert "dpo" not in coder
+    trainer = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
+    assert trainer["dpo"]["overall"] is not None
+    results = client.get(f"/practicelab/batches/{sess['batch_id']}/results").json()
+    assert results["dpo_to_coders"] is False
+    assert any(ch["dpo_overall_accuracy"] is not None
+               for c in results["coder_summaries"] for ch in c["charts"])
 
 
 def test_the_coders_notes_reach_their_results_and_both_exports(client, db):

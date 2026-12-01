@@ -811,11 +811,10 @@ def build_coder_summary(results, coder_name: str, db: Session):
     has_dpo = False
     for r in results:
         batch = getattr(r, "batch", None)
-        dpo_allowed = bool(
-            batch
-            and getattr(batch, "use_dpo", False)
-            and _uses_dpo(getattr(batch, "specialty", None))
-        )
+        # Analytics and the reports a trainer reads always carry DPO where the
+        # specialty computes it (2026-12); the batch switch governs only what
+        # the coder is shown.
+        dpo_allowed = bool(batch and _uses_dpo(getattr(batch, "specialty", None)))
         if not dpo_allowed:
             continue
         if r.dpo_dx_total is not None:

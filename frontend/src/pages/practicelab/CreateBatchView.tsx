@@ -282,7 +282,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
                 onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
               <div>
                 <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
-                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities</div>
+                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
               </div>
             </label>
             {!form.use_weighted && !form.use_dpo && (
@@ -314,7 +314,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
                 onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
               <div>
                 <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
-                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder</div>
+                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
               </div>
             </label>
             {!form.use_weighted && !form.use_dpo && (

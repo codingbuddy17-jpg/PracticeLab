@@ -167,7 +167,10 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
                .join(Chart).all())
 
     is_ip = _is_ip(batch.specialty)
-    use_dpo = bool(getattr(batch, "use_dpo", False) and _uses_dpo(batch.specialty))
+    # Trainers always see Accuracy (DPO) where the specialty computes it (the
+    # user, 2026-12). The batch switch decides only what the CODER sees.
+    use_dpo = _uses_dpo(batch.specialty)          # computed and shown to trainers
+    dpo_to_coders = bool(getattr(batch, "use_dpo", False) and use_dpo)
 
     coder_map: dict[str, dict] = {}
     for r in results:
@@ -306,7 +309,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
         # uses, and whether this work counts toward cohort analytics.
         "is_direct_assignment": bool(batch.is_direct_assignment),
         "use_weighted": getattr(batch, "use_weighted", True),
-        "use_dpo": use_dpo,
+        # use_dpo keeps its meaning — the batch switch (what coders see) — so
+        # nothing reading it changes; dpo_shown says the trainer columns are on.
+        "use_dpo": dpo_to_coders,
+        "dpo_to_coders": dpo_to_coders,
+        "dpo_shown": use_dpo,
         # Whether DPO figures EXIST for this batch, which is not the same
         # question as whether they are being shown. They are computed for every
         # chart whose specialty supports it, whatever the batch flag says — so
@@ -384,7 +391,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
             "WHERE batch_id=:b AND status='submitted' ORDER BY coder_name, id"),
             {"b": batch_id}).fetchall():
         try:
-            for ch in _build_coder_results(sid, db):
+            for ch in _build_coder_results(sid, db, for_trainer=True):
                 notes[(coder, ch["chart_number"])] = (
                     ("Query: " if ch.get("query_flag") else "") + (ch.get("coder_notes") or "").strip())
                 if ch.get("review"):

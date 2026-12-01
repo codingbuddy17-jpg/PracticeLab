@@ -959,7 +959,7 @@ def _iso(v):
     return v.isoformat() if hasattr(v, "isoformat") else v
 
 
-def _build_coder_results(session_id: int, db) -> list:
+def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list:
     from sqlalchemy import text
     import json
 
@@ -1054,7 +1054,10 @@ def _build_coder_results(session_id: int, db) -> list:
     sess_row = db.execute(text(
         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
     batch = db.query(Batch).filter(Batch.id == sess_row[0]).first() if sess_row and sess_row[0] else None
-    if batch is not None and getattr(batch, "use_dpo", False):
+    # Trainers always see it (2026-12); the coder only when the batch says so.
+    from .shared import _uses_dpo
+    if batch is not None and (getattr(batch, "use_dpo", False) or
+                              (for_trainer and _uses_dpo(batch.specialty))):
         graded = {g.chart_id: g for g in db.query(GradingResult).filter(
             GradingResult.batch_id == batch.id, GradingResult.coder_name == sess_row[1])}
         for res in results:
@@ -1183,7 +1186,7 @@ def trainer_review_session(session_id: int, db: Session = Depends(get_db)):
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    results = _build_coder_results(session_id, db)
+    results = _build_coder_results(session_id, db, for_trainer=True)
     return {
         "session_id": session_id,
         "coder_name": sess[0], "specialty": sess[1],

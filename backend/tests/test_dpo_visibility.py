@@ -33,12 +33,18 @@ def _batch_with_dpo_figures(db, use_dpo=False, specialty=Specialty.IP_DRG):
     return b.id
 
 
-def test_the_figures_are_masked_when_the_flag_is_off(client, db):
+def test_the_trainer_sees_the_figures_even_when_coders_do_not(client, db):
+    """
+    The user's rule (2026-12): the batch switch decides what CODERS see;
+    trainers always see DPO where the specialty computes it. use_dpo keeps
+    meaning the switch; dpo_shown says the trainer columns are on.
+    """
     bid = _batch_with_dpo_figures(db, use_dpo=False)
     d = client.get("/practicelab/batches/%d/results" % bid).json()
-    assert d["use_dpo"] is False
+    assert d["use_dpo"] is False and d["dpo_to_coders"] is False
+    assert d["dpo_shown"] is True
     charts = [ch for c in d["coder_summaries"] for ch in c["charts"]]
-    assert all(ch["dpo_overall_accuracy"] is None for ch in charts)
+    assert charts and all(ch["dpo_overall_accuracy"] is not None for ch in charts)
 
 
 def test_but_the_response_admits_they_exist(client, db):

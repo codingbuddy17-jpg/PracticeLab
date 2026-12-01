@@ -23,38 +23,33 @@ export function ResultsView({ batchId }: any) {
 
   useEffect(() => { reload() }, [reload])
 
-  // DPO is computed for every chart whose specialty supports it, whatever the
-  // batch says — the flag only decides whether the figures are shown, and it
-  // could previously only be set while CREATING the batch. A trainer who meant
-  // to enable it and did not had the numbers all along, behind a switch they
-  // could no longer reach. Turning it on here reveals them; nothing is
-  // re-graded, because there is nothing to re-grade.
-  async function enableDpo() {
+  // Trainers always see Accuracy (DPO) where the specialty computes it; the
+  // batch switch decides only whether CODERS see theirs (the user, 2026-12).
+  // Nothing is re-graded either way — the figures are always recorded.
+  async function setCoderDpo(on: boolean) {
     try {
-      await setBatchScoring(batchId, true, true)
-      toast.success('Accuracy (DPO) shown — these figures were already recorded')
+      await setBatchScoring(batchId, true, on)
+      toast.success(on ? 'Coders will now see their Accuracy (DPO)' : 'Accuracy (DPO) hidden from coders')
       reload()
     } catch (e: any) {
-      toast.error(e?.response?.data?.detail || 'Could not enable DPO for this batch')
+      toast.error(e?.response?.data?.detail || 'Could not change the DPO setting')
     }
   }
 
   if (loading) return <div style={styles.center}><Loader size={24} /></div>
   if (!data) return <div style={styles.center}>No results yet</div>
 
-  const { batch_summary: bs, coder_summaries, is_ip, use_dpo, dpo_available } = data
+  const { batch_summary: bs, coder_summaries, is_ip, dpo_shown, dpo_available, dpo_to_coders } = data
 
   // The per-chart DPO column only earns its width when the batch is scored on
   // DPO and at least one chart actually carries a figure — a specialty that
   // does not compute it would otherwise get a column of dashes.
-  const showChartDpo = !!use_dpo && (coder_summaries || []).some(
+  const showChartDpo = !!dpo_shown && (coder_summaries || []).some(
     (c: any) => (c.charts || []).some((ch: any) => ch.dpo_overall_accuracy != null))
   const chartCols = showChartDpo ? '100px 1fr 90px 110px 70px' : '100px 1fr 100px 70px'
 
-  // The server answers this, because the payload masks the figures to null
-  // when the flag is off — so the screen cannot tell from the data whether
-  // there is anything to reveal.
-  const dpoAvailable = !use_dpo && !!dpo_available
+  // The coder-visibility switch is offered wherever DPO was recorded.
+  const dpoAvailable = !!dpo_shown && !!dpo_available
 
   function copySummary() {
     const lines = [
@@ -128,12 +123,14 @@ export function ResultsView({ batchId }: any) {
                       background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 8,
                       padding: '10px 14px', marginBottom: 12 }}>
           <span style={{ fontSize: 13, color: '#6b21a8' }}>
-            Accuracy (DPO) was recorded for these charts but is not switched on for this batch.
+            {dpo_to_coders
+              ? 'Coders in this batch see their Accuracy (DPO) with their results.'
+              : 'Coders in this batch do not see their Accuracy (DPO). You always do.'}
           </span>
           <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px',
                            borderColor: '#c084fc', color: '#7c3aed' }}
-            onClick={enableDpo}>
-            Show Accuracy (DPO)
+            onClick={() => setCoderDpo(!dpo_to_coders)}>
+            {dpo_to_coders ? 'Hide from coders' : 'Show to coders'}
           </button>
         </div>
       )}
@@ -224,7 +221,7 @@ export function ResultsView({ batchId }: any) {
                     {/* Header bar */}
                     <div style={{ background: '#ede9fe', padding: '7px 18px', display: 'flex', gap: 24 }}>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#6366f1', textTransform: 'uppercase' as const, letterSpacing: 0.7 }}>Cumulative — This Batch</span>
-                      {use_dpo && c.cumulative_dpo && <span style={{ fontSize: 11, fontWeight: 700, color: '#a78bfa', textTransform: 'uppercase' as const, letterSpacing: 0.7, marginLeft: 'auto' }}>Accuracy (DPO)</span>}
+                      {dpo_shown && c.cumulative_dpo && <span style={{ fontSize: 11, fontWeight: 700, color: '#a78bfa', textTransform: 'uppercase' as const, letterSpacing: 0.7, marginLeft: 'auto' }}>Accuracy (DPO)</span>}
                     </div>
                     {/* One wrapping grid rather than two flex groups.
                         The left group was flex:'0 0 auto', so it could not
@@ -243,7 +240,7 @@ export function ResultsView({ batchId }: any) {
                         { value: String(c.charts_scored ?? c.chart_count), label: 'Charts Graded', color: '#374151', bg: '#f8faff' },
                         { value: `${c.avg_total}%`, label: 'Grading Score', color: scoreColor(c.avg_total), extra: gradingMetricStyle },
                         { value: `${c.charts_passed ?? 0}/${c.charts_scored ?? c.chart_count}`, label: 'Charts Passed', color: pfBadge(c.pass_fail).color, bg: '#f8faff' },
-                        ...(use_dpo && c.cumulative_dpo ? [
+                        ...(dpo_shown && c.cumulative_dpo ? [
                           c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Overall accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
                           c.cumulative_dpo.dx_total > 0 ? { value: `${c.cumulative_dpo.dx_accuracy}%`, label: 'Diagnosis accuracy', color: scoreColor(c.cumulative_dpo.dx_accuracy), extra: accuracyMetricStyle } : null,
                           c.cumulative_dpo.proc_total > 0 ? { value: `${c.cumulative_dpo.proc_accuracy}%`, label: 'Procedure accuracy', color: scoreColor(c.cumulative_dpo.proc_accuracy), extra: accuracyMetricStyle } : null,
