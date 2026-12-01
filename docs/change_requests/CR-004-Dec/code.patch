@@ -1,0 +1,289 @@
+From aca3f5443714dfb084440014231d4e5cf7c0a37a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 13:43:31 +0000
+Subject: [PATCH] CR-004-Dec - Trainers always see Accuracy (DPO); the batch
+ switch governs only the coder
+
+The batch use_dpo switch hid DPO from the trainer's batch results, review
+window, analytics and coder PDF as well as from the coder. Trainer views now
+show it wherever the specialty computes it; the coder sees theirs only when
+the batch allows (unchanged). Results response keeps use_dpo meaning the
+switch and adds dpo_shown and dpo_to_coders. Display only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/practicelab_pkg/analytics.py  |  9 ++---
+ backend/routers/practicelab_pkg/grading.py    | 13 +++++--
+ .../practicelab_pkg/practice_sessions.py      |  9 +++--
+ backend/tests/test_dpo_visibility.py          | 12 ++++--
+ backend/tests/test_specialty_flow.py          | 16 ++++++--
+ .../src/pages/practicelab/CreateBatchView.tsx |  4 +-
+ .../src/pages/practicelab/ResultsView.tsx     | 39 +++++++++----------
+ 7 files changed, 62 insertions(+), 40 deletions(-)
+
+diff --git a/backend/routers/practicelab_pkg/analytics.py b/backend/routers/practicelab_pkg/analytics.py
+index 08554dd..e320c2e 100644
+--- a/backend/routers/practicelab_pkg/analytics.py
++++ b/backend/routers/practicelab_pkg/analytics.py
+@@ -811,11 +811,10 @@ def build_coder_summary(results, coder_name: str, db: Session):
+     has_dpo = False
+     for r in results:
+         batch = getattr(r, "batch", None)
+-        dpo_allowed = bool(
+-            batch
+-            and getattr(batch, "use_dpo", False)
+-            and _uses_dpo(getattr(batch, "specialty", None))
+-        )
++        # Analytics and the reports a trainer reads always carry DPO where the
++        # specialty computes it (2026-12); the batch switch governs only what
++        # the coder is shown.
++        dpo_allowed = bool(batch and _uses_dpo(getattr(batch, "specialty", None)))
+         if not dpo_allowed:
+             continue
+         if r.dpo_dx_total is not None:
+diff --git a/backend/routers/practicelab_pkg/grading.py b/backend/routers/practicelab_pkg/grading.py
+index 21ebe7e..6923af4 100644
+--- a/backend/routers/practicelab_pkg/grading.py
++++ b/backend/routers/practicelab_pkg/grading.py
+@@ -167,7 +167,10 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+                .join(Chart).all())
+ 
+     is_ip = _is_ip(batch.specialty)
+-    use_dpo = bool(getattr(batch, "use_dpo", False) and _uses_dpo(batch.specialty))
++    # Trainers always see Accuracy (DPO) where the specialty computes it (the
++    # user, 2026-12). The batch switch decides only what the CODER sees.
++    use_dpo = _uses_dpo(batch.specialty)          # computed and shown to trainers
++    dpo_to_coders = bool(getattr(batch, "use_dpo", False) and use_dpo)
+ 
+     coder_map: dict[str, dict] = {}
+     for r in results:
+@@ -306,7 +309,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+         # uses, and whether this work counts toward cohort analytics.
+         "is_direct_assignment": bool(batch.is_direct_assignment),
+         "use_weighted": getattr(batch, "use_weighted", True),
+-        "use_dpo": use_dpo,
++        # use_dpo keeps its meaning — the batch switch (what coders see) — so
++        # nothing reading it changes; dpo_shown says the trainer columns are on.
++        "use_dpo": dpo_to_coders,
++        "dpo_to_coders": dpo_to_coders,
++        "dpo_shown": use_dpo,
+         # Whether DPO figures EXIST for this batch, which is not the same
+         # question as whether they are being shown. They are computed for every
+         # chart whose specialty supports it, whatever the batch flag says — so
+@@ -384,7 +391,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+             "WHERE batch_id=:b AND status='submitted' ORDER BY coder_name, id"),
+             {"b": batch_id}).fetchall():
+         try:
+-            for ch in _build_coder_results(sid, db):
++            for ch in _build_coder_results(sid, db, for_trainer=True):
+                 notes[(coder, ch["chart_number"])] = (
+                     ("Query: " if ch.get("query_flag") else "") + (ch.get("coder_notes") or "").strip())
+                 if ch.get("review"):
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 97986ea..df111b0 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -959,7 +959,7 @@ def _iso(v):
+     return v.isoformat() if hasattr(v, "isoformat") else v
+ 
+ 
+-def _build_coder_results(session_id: int, db) -> list:
++def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list:
+     from sqlalchemy import text
+     import json
+ 
+@@ -1054,7 +1054,10 @@ def _build_coder_results(session_id: int, db) -> list:
+     sess_row = db.execute(text(
+         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
+     batch = db.query(Batch).filter(Batch.id == sess_row[0]).first() if sess_row and sess_row[0] else None
+-    if batch is not None and getattr(batch, "use_dpo", False):
++    # Trainers always see it (2026-12); the coder only when the batch says so.
++    from .shared import _uses_dpo
++    if batch is not None and (getattr(batch, "use_dpo", False) or
++                              (for_trainer and _uses_dpo(batch.specialty))):
+         graded = {g.chart_id: g for g in db.query(GradingResult).filter(
+             GradingResult.batch_id == batch.id, GradingResult.coder_name == sess_row[1])}
+         for res in results:
+@@ -1183,7 +1186,7 @@ def trainer_review_session(session_id: int, db: Session = Depends(get_db)):
+     if not sess:
+         raise HTTPException(status_code=404, detail="Session not found")
+ 
+-    results = _build_coder_results(session_id, db)
++    results = _build_coder_results(session_id, db, for_trainer=True)
+     return {
+         "session_id": session_id,
+         "coder_name": sess[0], "specialty": sess[1],
+diff --git a/backend/tests/test_dpo_visibility.py b/backend/tests/test_dpo_visibility.py
+index 6eda480..4501686 100644
+--- a/backend/tests/test_dpo_visibility.py
++++ b/backend/tests/test_dpo_visibility.py
+@@ -33,12 +33,18 @@ def _batch_with_dpo_figures(db, use_dpo=False, specialty=Specialty.IP_DRG):
+     return b.id
+ 
+ 
+-def test_the_figures_are_masked_when_the_flag_is_off(client, db):
++def test_the_trainer_sees_the_figures_even_when_coders_do_not(client, db):
++    """
++    The user's rule (2026-12): the batch switch decides what CODERS see;
++    trainers always see DPO where the specialty computes it. use_dpo keeps
++    meaning the switch; dpo_shown says the trainer columns are on.
++    """
+     bid = _batch_with_dpo_figures(db, use_dpo=False)
+     d = client.get("/practicelab/batches/%d/results" % bid).json()
+-    assert d["use_dpo"] is False
++    assert d["use_dpo"] is False and d["dpo_to_coders"] is False
++    assert d["dpo_shown"] is True
+     charts = [ch for c in d["coder_summaries"] for ch in c["charts"]]
+-    assert all(ch["dpo_overall_accuracy"] is None for ch in charts)
++    assert charts and all(ch["dpo_overall_accuracy"] is not None for ch in charts)
+ 
+ 
+ def test_but_the_response_admits_they_exist(client, db):
+diff --git a/backend/tests/test_specialty_flow.py b/backend/tests/test_specialty_flow.py
+index 02c9f1b..2175354 100644
+--- a/backend/tests/test_specialty_flow.py
++++ b/backend/tests/test_specialty_flow.py
+@@ -120,14 +120,24 @@ def test_a_dpo_batch_shows_the_coder_their_accuracy_dpo(client, db):
+     assert all(p["total"] > 0 for p in c["dpo"]["parts"])
+ 
+ 
+-def test_without_dpo_enabled_nothing_is_shown(client, db):
++def test_without_dpo_enabled_the_coder_sees_none_but_the_trainer_does(client, db):
++    """
++    The batch switch decides what the CODER sees; trainers always see DPO where
++    the specialty computes it (the user, 2026-12).
++    """
+     from models import Batch
+     _, sess = _submit(client, db, Specialty.IP_DRG, "N")
+     b = db.query(Batch).get(sess["batch_id"])
+     b.use_dpo = False
+     db.commit()
+-    c = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
+-    assert "dpo" not in c
++    coder = client.get(f"/practicelab/practice-sessions/by-token/{sess['token']}").json()["results"][0]
++    assert "dpo" not in coder
++    trainer = client.get(f"/practicelab/practice-sessions/{sess['session_id']}/review").json()["charts"][0]
++    assert trainer["dpo"]["overall"] is not None
++    results = client.get(f"/practicelab/batches/{sess['batch_id']}/results").json()
++    assert results["dpo_to_coders"] is False
++    assert any(ch["dpo_overall_accuracy"] is not None
++               for c in results["coder_summaries"] for ch in c["charts"])
+ 
+ 
+ def test_the_coders_notes_reach_their_results_and_both_exports(client, db):
+diff --git a/frontend/src/pages/practicelab/CreateBatchView.tsx b/frontend/src/pages/practicelab/CreateBatchView.tsx
+index 5b236a3..22fb4d5 100644
+--- a/frontend/src/pages/practicelab/CreateBatchView.tsx
++++ b/frontend/src/pages/practicelab/CreateBatchView.tsx
+@@ -282,7 +282,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+                 onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+               <div>
+                 <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities</div>
++                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+               </div>
+             </label>
+             {!form.use_weighted && !form.use_dpo && (
+@@ -314,7 +314,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+                 onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+               <div>
+                 <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder</div>
++                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+               </div>
+             </label>
+             {!form.use_weighted && !form.use_dpo && (
+diff --git a/frontend/src/pages/practicelab/ResultsView.tsx b/frontend/src/pages/practicelab/ResultsView.tsx
+index 4da2478..d2fc76d 100644
+--- a/frontend/src/pages/practicelab/ResultsView.tsx
++++ b/frontend/src/pages/practicelab/ResultsView.tsx
+@@ -23,38 +23,33 @@ export function ResultsView({ batchId }: any) {
+ 
+   useEffect(() => { reload() }, [reload])
+ 
+-  // DPO is computed for every chart whose specialty supports it, whatever the
+-  // batch says — the flag only decides whether the figures are shown, and it
+-  // could previously only be set while CREATING the batch. A trainer who meant
+-  // to enable it and did not had the numbers all along, behind a switch they
+-  // could no longer reach. Turning it on here reveals them; nothing is
+-  // re-graded, because there is nothing to re-grade.
+-  async function enableDpo() {
++  // Trainers always see Accuracy (DPO) where the specialty computes it; the
++  // batch switch decides only whether CODERS see theirs (the user, 2026-12).
++  // Nothing is re-graded either way — the figures are always recorded.
++  async function setCoderDpo(on: boolean) {
+     try {
+-      await setBatchScoring(batchId, true, true)
+-      toast.success('Accuracy (DPO) shown — these figures were already recorded')
++      await setBatchScoring(batchId, true, on)
++      toast.success(on ? 'Coders will now see their Accuracy (DPO)' : 'Accuracy (DPO) hidden from coders')
+       reload()
+     } catch (e: any) {
+-      toast.error(e?.response?.data?.detail || 'Could not enable DPO for this batch')
++      toast.error(e?.response?.data?.detail || 'Could not change the DPO setting')
+     }
+   }
+ 
+   if (loading) return <div style={styles.center}><Loader size={24} /></div>
+   if (!data) return <div style={styles.center}>No results yet</div>
+ 
+-  const { batch_summary: bs, coder_summaries, is_ip, use_dpo, dpo_available } = data
++  const { batch_summary: bs, coder_summaries, is_ip, dpo_shown, dpo_available, dpo_to_coders } = data
+ 
+   // The per-chart DPO column only earns its width when the batch is scored on
+   // DPO and at least one chart actually carries a figure — a specialty that
+   // does not compute it would otherwise get a column of dashes.
+-  const showChartDpo = !!use_dpo && (coder_summaries || []).some(
++  const showChartDpo = !!dpo_shown && (coder_summaries || []).some(
+     (c: any) => (c.charts || []).some((ch: any) => ch.dpo_overall_accuracy != null))
+   const chartCols = showChartDpo ? '100px 1fr 90px 110px 70px' : '100px 1fr 100px 70px'
+ 
+-  // The server answers this, because the payload masks the figures to null
+-  // when the flag is off — so the screen cannot tell from the data whether
+-  // there is anything to reveal.
+-  const dpoAvailable = !use_dpo && !!dpo_available
++  // The coder-visibility switch is offered wherever DPO was recorded.
++  const dpoAvailable = !!dpo_shown && !!dpo_available
+ 
+   function copySummary() {
+     const lines = [
+@@ -128,12 +123,14 @@ export function ResultsView({ batchId }: any) {
+                       background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 8,
+                       padding: '10px 14px', marginBottom: 12 }}>
+           <span style={{ fontSize: 13, color: '#6b21a8' }}>
+-            Accuracy (DPO) was recorded for these charts but is not switched on for this batch.
++            {dpo_to_coders
++              ? 'Coders in this batch see their Accuracy (DPO) with their results.'
++              : 'Coders in this batch do not see their Accuracy (DPO). You always do.'}
+           </span>
+           <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px',
+                            borderColor: '#c084fc', color: '#7c3aed' }}
+-            onClick={enableDpo}>
+-            Show Accuracy (DPO)
++            onClick={() => setCoderDpo(!dpo_to_coders)}>
++            {dpo_to_coders ? 'Hide from coders' : 'Show to coders'}
+           </button>
+         </div>
+       )}
+@@ -224,7 +221,7 @@ export function ResultsView({ batchId }: any) {
+                     {/* Header bar */}
+                     <div style={{ background: '#ede9fe', padding: '7px 18px', display: 'flex', gap: 24 }}>
+                       <span style={{ fontSize: 11, fontWeight: 700, color: '#6366f1', textTransform: 'uppercase' as const, letterSpacing: 0.7 }}>Cumulative — This Batch</span>
+-                      {use_dpo && c.cumulative_dpo && <span style={{ fontSize: 11, fontWeight: 700, color: '#a78bfa', textTransform: 'uppercase' as const, letterSpacing: 0.7, marginLeft: 'auto' }}>Accuracy (DPO)</span>}
++                      {dpo_shown && c.cumulative_dpo && <span style={{ fontSize: 11, fontWeight: 700, color: '#a78bfa', textTransform: 'uppercase' as const, letterSpacing: 0.7, marginLeft: 'auto' }}>Accuracy (DPO)</span>}
+                     </div>
+                     {/* One wrapping grid rather than two flex groups.
+                         The left group was flex:'0 0 auto', so it could not
+@@ -243,7 +240,7 @@ export function ResultsView({ batchId }: any) {
+                         { value: String(c.charts_scored ?? c.chart_count), label: 'Charts Graded', color: '#374151', bg: '#f8faff' },
+                         { value: `${c.avg_total}%`, label: 'Grading Score', color: scoreColor(c.avg_total), extra: gradingMetricStyle },
+                         { value: `${c.charts_passed ?? 0}/${c.charts_scored ?? c.chart_count}`, label: 'Charts Passed', color: pfBadge(c.pass_fail).color, bg: '#f8faff' },
+-                        ...(use_dpo && c.cumulative_dpo ? [
++                        ...(dpo_shown && c.cumulative_dpo ? [
+                           c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Overall accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
+                           c.cumulative_dpo.dx_total > 0 ? { value: `${c.cumulative_dpo.dx_accuracy}%`, label: 'Diagnosis accuracy', color: scoreColor(c.cumulative_dpo.dx_accuracy), extra: accuracyMetricStyle } : null,
+                           c.cumulative_dpo.proc_total > 0 ? { value: `${c.cumulative_dpo.proc_accuracy}%`, label: 'Procedure accuracy', color: scoreColor(c.cumulative_dpo.proc_accuracy), extra: accuracyMetricStyle } : null,
+-- 
+2.43.0
+

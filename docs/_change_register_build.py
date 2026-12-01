@@ -201,6 +201,15 @@ CRS.append({
                 "closing summaries; auditor Topics/Matrix."),
 })
 
+CRS.append({
+    "id": "CR-004-Dec", "title": "Trainers always see Accuracy (DPO); the batch switch governs only the coder",
+    "kind": "C", "module": "PracticeLab batch results, trainer review, analytics, coder PDF", "score_impact": "No",
+    "schema": "None", "commits": "aca3f54", "date": "2026-12-01", "order": "After CR-003-Dec; backend first",
+    "spec": "change_requests/CR-004-Dec/CR-004-Dec.md",
+    "summary": ("The batch DPO switch hid DPO from trainers as well as coders. Trainer views, analytics and reports "
+                "now always show it; coders see theirs only when the batch allows."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -220,6 +229,7 @@ SAME_BACKEND = {
     "CR-001-Dec": "git am code.patch; deploy; re-enable DPO on IP/ED batches that should have it.",
     "CR-002-Dec": "git am code.patch; deploy. Re-grade a session to see it under the new rule.",
     "CR-003-Dec": "git am code.patch; deploy (2 columns added at startup); check logs for 'Migration DDL failed'.",
+    "CR-004-Dec": "git am code.patch; deploy.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -482,6 +492,14 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-004-Dec ──
+    ("CR-004-Dec", "Backend", "backend/routers/practicelab_pkg/grading.py · analytics.py · practice_sessions.py",
+     "batch results · coder summary · _build_coder_results(for_trainer)", "Modified",
+     "Trainer DPO always where computed; use_dpo kept as the switch; dpo_shown/dpo_to_coders added.",
+     "Switch hid DPO from trainers too.", "Trainers always see it.", "Implement in .NET", "No", "CR-004-Dec"),
+    ("CR-004-Dec", "Frontend", "frontend/src/pages/practicelab/ResultsView.tsx · CreateBatchView.tsx", "DPO banner · create form", "Modified",
+     "Banner controls coder visibility; checkbox explains.", "Banner offered to 'show' DPO to the trainer.", "Coder switch.",
+     "Apply patch", "No", "CR-004-Dec"),
     # ── CR-003-Dec ──
     ("CR-003-Dec", "Database", "backend/database.py · models/auditor.py", "audit_chart_drafts.flagged · audit_batches.use_dpo", "Added",
      "Two BOOLEAN NOT NULL DEFAULT FALSE columns via _add_col.", "—", "Added at startup.", "Run DDL", "No", "CR-003-Dec"),

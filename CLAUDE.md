@@ -524,6 +524,18 @@ from them. The auditor module had this from the start; PracticeLab's four
 checks were all trainer-side and the coder's own submit was ungated until
 2026-08-24.
 
+**A coder or auditor sees their own results only when the batch allows it —
+the user's standing rule (2026-12).** Two switches, the same for both roles:
+results are released per batch (`show_results_to_coder` on the access codes,
+`show_results_to_auditor`), and Accuracy (DPO) is shown to the person only when
+the batch's `use_dpo` is on. Until released, nothing leaves the server — not
+the summary, not a figure the screen merely hides. **Trainer views, analytics
+and the reports a trainer reads always show DPO** wherever the specialty
+computes it; the batch switch never hides it from them. DPO is always
+computed (for auditors it is half the Audit Score), so a switch changes what
+is shown, never what is scored. New person-facing figures go through
+`_for_auditor` (auditor) or `_build_coder_results(for_trainer=False)` (coder).
+
 **A guard must be per FIELD, not per file.** "Does this file mention
 `CodeSuggest`" passes as soon as one branch has it — which is how the E/M
 diagnosis rows and both key editors were reported as wired while rendering

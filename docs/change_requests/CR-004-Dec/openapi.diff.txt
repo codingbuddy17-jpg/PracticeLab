@@ -1,0 +1,12 @@
+No route, parameter or schema change.
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  GET /practicelab/batches/{batch_id}/results
+      use_dpo         unchanged meaning: the batch switch (what CODERS see)
+      dpo_to_coders   NEW, same value as use_dpo, named for clarity
+      dpo_shown       NEW, true wherever the specialty computes DPO: the trainer columns are on
+      coder_summaries[].charts[].dpo_*  now populated whenever computed (were null when the switch was off)
+  GET /practicelab/practice-sessions/{session_id}/review   (trainer)
+      charts[].dpo    now present whenever computed (was only when the switch was on)
+  Analytics coder summary / coder PDF: cumulative_dpo now present whenever computed
+  Coder-facing routes (by-token, submit): unchanged — dpo only when the switch is on
