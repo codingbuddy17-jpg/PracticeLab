@@ -1,0 +1,215 @@
+From 6a1954f0e6517bd538e2b7c3cc1decebac6774ee Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 12:44:44 +0000
+Subject: [PATCH] CR-002-Dec - Accuracy (DPO) counts every code's POA, the same
+ in both modules
+
+Coder DPO: a POA-exempt code is now a POA opportunity that cannot be wrong
+(it was skipped). Auditor DPO: overall = code lines + POA judgements pooled,
+as the coder's; a POA error is a POA defect, not a defective code line; exempt
+codes count. Score-impacting for new and re-graded work only; stored scores
+are not rescored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/services/audit_scoring.py     | 29 +++++++++++++++++++----
+ backend/services/grading_engine.py    | 12 ++++++----
+ backend/tests/test_audit_roundtrip.py | 22 +++++++++--------
+ backend/tests/test_auditor_dpo_poa.py | 34 +++++++++++++++++++++++++++
+ backend/tests/test_poa_exempt.py      | 11 ++++++---
+ 5 files changed, 86 insertions(+), 22 deletions(-)
+ create mode 100644 backend/tests/test_auditor_dpo_poa.py
+
+diff --git a/backend/services/audit_scoring.py b/backend/services/audit_scoring.py
+index 6b1695f..901a932 100644
+--- a/backend/services/audit_scoring.py
++++ b/backend/services/audit_scoring.py
+@@ -438,6 +438,10 @@ def _attribute_scores(claim: dict, matched: list, over: list,
+     claim = claim or {}
+     dx_lines = (1 if str(claim.get("pdx_code") or "").strip() else 0) \
+         + _codes_in(claim.get("sdx"))
++    # Every code on the claim is a POA opportunity, exempt ones included (the
++    # user, 2026-12), exactly as the coder's DPO counts them: an exempt code's
++    # POA is never planted wrong, so it counts as correct unless the auditor
++    # changes it needlessly — the auditor's advantage, not a reason to drop it.
+     cpt_lines = _codes_in(claim.get("cpt"))
+     mdm = claim.get("mdm") or {}
+     mdm_fields = [f for f in ("copa", "dr", "risk") if str(mdm.get(f) or "").strip()]
+@@ -497,14 +501,23 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
+     """
+     opp = review_opportunities(claim, ground_truth)
+ 
+-    # A line is wrong once, however many things are wrong on it.
++    # A line is wrong once, however many things are wrong on it. A POA error
++    # does not make its CODE line wrong: POA is judged as its own opportunity
++    # below, exactly as the coder's Accuracy (DPO) scores the diagnosis code
++    # and the POA separately (2026-12, the user's decision).
++    def _is_poa(e: dict) -> bool:
++        return ATTRIBUTE_SCORES.get((e.get("field") or "").lower()) == "POA"
++
+     wrong: set = set()
+     for entry in matched or []:
+         if entry.get("outcome") == "correct":
+             continue
+-        wrong.add(_line_key(entry.get("planting") or {}))
++        planting = entry.get("planting") or {}
++        if not _is_poa(planting):
++            wrong.add(_line_key(planting))
+     for finding in over or []:
+-        wrong.add(_line_key(finding or {}))
++        if not _is_poa(finding or {}):
++            wrong.add(_line_key(finding or {}))
+ 
+     defects: dict = {}
+     for section, _kind, _ref in list(wrong):
+@@ -521,9 +534,17 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
+                           "score": round(correct / o * 100, 2)}
+         total_opp += o
+         total_correct += correct
++    attributes = _attribute_scores(claim, matched, over, poa_applies)
++    # Overall Accuracy (DPO) = code lines + POA judgements, pooled — the
++    # coder's DPO overall is (Dx + POA + Proc) / opportunities. POA stays in
++    # `attributes` for its own percentage; it is added to the totals only.
++    poa = attributes.get("POA")
++    if poa:
++        total_opp += poa["total"]
++        total_correct += poa["correct"]
+     return {
+         "sections": sections,
+-        "attributes": _attribute_scores(claim, matched, over, poa_applies),
++        "attributes": attributes,
+         "total": total_opp,
+         "correct": total_correct,
+         "score": round(total_correct / total_opp * 100, 2) if total_opp else None,
+diff --git a/backend/services/grading_engine.py b/backend/services/grading_engine.py
+index b9a6efb..c498d4d 100644
+--- a/backend/services/grading_engine.py
++++ b/backend/services/grading_engine.py
+@@ -909,18 +909,20 @@ def compute_dpo_ip(ak: IPAnswerKey, sub: IPSubmission, overcoding_penalty: bool)
+     poa_opp = 0
+     poa_defects = 0
+ 
+-    # A POA-exempt code is no POA opportunity at all: not graded, so neither
+-    # counted as a chance nor as a defect.
+-    if pdx_code_ok and norm_dx(ak.pdx_code) not in ak.poa_exempt:
++    # Every code on the chart is a POA opportunity, exempt ones included (the
++    # user, 2026-12). An exempt code's POA is never graded, so it can only
++    # count as correct — the coder's advantage, not a reason to drop it.
++    if pdx_code_ok:
+         poa_opp += 1
+-        if norm_poa(sub.pdx_poa) != norm_poa(ak.pdx_poa):
++        if norm_dx(ak.pdx_code) not in ak.poa_exempt and \
++                norm_poa(sub.pdx_poa) != norm_poa(ak.pdx_poa):
+             poa_defects += 1
+ 
+     cdr_sdx_used_set = {ci for _, ci in sdx_code_matched_idx}
+     for ai, ci in sdx_code_matched_idx:
++        poa_opp += 1
+         if norm_dx(ak_sdx[ai].get("code", "")) in ak.poa_exempt:
+             continue
+-        poa_opp += 1
+         if norm_poa(cdr_sdx[ci].get("poa", "")) != norm_poa(ak_sdx[ai].get("poa", "")):
+             poa_defects += 1
+ 
+diff --git a/backend/tests/test_audit_roundtrip.py b/backend/tests/test_audit_roundtrip.py
+index 6c469c2..be39f50 100644
+--- a/backend/tests/test_audit_roundtrip.py
++++ b/backend/tests/test_audit_roundtrip.py
+@@ -151,15 +151,17 @@ def test_the_clean_half_cannot_hide_a_failing_detection_half():
+     assert s.opportunity_accuracy == 0.0
+     assert s.audit_accuracy < 40                # detection barely registers
+ 
+-    # And the verdict, which is decided on the Review Score, must still FAIL.
+-    # This is the load-bearing assertion of the whole review scheme. Review
+-    # counts every code line, and most lines on any chart are correct, so
+-    # "change nothing" starts from a high floor by arithmetic. Two things keep
+-    # it under the bar: the clean share sits at 30 rather than 50, and POA,
+-    # modifiers and units are attributes of a line rather than lines of their
+-    # own. Undo either and a passive auditor passes — at a 50% clean share
+-    # they score 90.1%, and counting POA separately took them to 94%.
++    # And the verdict must still FAIL. This is the load-bearing assertion of
++    # the whole review scheme. Since 2026-12 the review figure is Accuracy
++    # (DPO) and, at the user's decision, counts POA as its own opportunity as
++    # the coder's DPO does. Most POA values on any chart are right, so "change
++    # nothing" now scores 91.5% DPO at the default 30% clean share (85.7%
++    # before; 94.3% at a 50% share). DPO alone is therefore NOT a pass signal
++    # for an auditor: the verdict is decided on the Audit Score, which blends
++    # in detection, and that is what keeps a passive auditor failing.
+     assert s.review_total >= 50
+-    assert s.review_score < 90, (
+-        f"a passive auditor scored {s.review_score} and would PASS")
++    assert s.review_score < 93, (
++        f"a passive auditor's DPO rose to {s.review_score}: re-measure the ceiling")
++    assert s.audit_score is not None and s.audit_score < 70, (
++        f"a passive auditor's Audit Score {s.audit_score} is near the pass mark")
+     assert s.pass_fail == "FAIL"
+diff --git a/backend/tests/test_auditor_dpo_poa.py b/backend/tests/test_auditor_dpo_poa.py
+new file mode 100644
+index 0000000..83f9aca
+--- /dev/null
++++ b/backend/tests/test_auditor_dpo_poa.py
+@@ -0,0 +1,34 @@
++"""
++Auditor Accuracy (DPO) counts POA as its own opportunity (2026-12), as the
++coder's DPO does: a POA error is a POA defect, not a defective code line,
++and overall = (code lines + POA) pooled.
++"""
++from services.audit_scoring import score_review
++
++CLAIM = {"pdx_code": "J18.9", "sdx": [{"code": "I10", "poa": "Y"}, {"code": "E11.9", "poa": "Y"}]}
++
++
++def test_a_poa_error_is_a_poa_defect_not_a_wrong_code_line():
++    poa_error = {"section": "SDx", "action": "Revise", "field": "poa", "line": 0,
++                 "claim_value": "Y", "correct_value": "N"}
++    r = score_review(CLAIM, [poa_error], [{"planting": poa_error, "outcome": "missed"}], [], True)
++    assert r["sections"]["SDx"]["correct"] == r["sections"]["SDx"]["total"], "the code was right"
++    assert r["attributes"]["POA"]["correct"] == r["attributes"]["POA"]["total"] - 1
++    lines = sum(v["total"] for v in r["sections"].values())
++    assert r["total"] == lines + r["attributes"]["POA"]["total"]
++    assert r["correct"] == r["total"] - 1
++
++
++def test_outside_inpatient_poa_adds_nothing():
++    r = score_review(CLAIM, [], [], [], False)
++    assert "POA" not in r["attributes"]
++    assert r["total"] == sum(v["total"] for v in r["sections"].values())
++
++
++def test_a_poa_exempt_line_counts_as_a_correct_poa_opportunity():
++    """Every code counts, exempt included — as the coder's DPO (2026-12)."""
++    claim = {"pdx_code": "J18.9", "pdx_poa": "Y",
++             "sdx": [{"code": "I10", "poa": "Y"}, {"code": "Z79.4", "poa": "E"}]}
++    r = score_review(claim, [], [], [], True)
++    assert r["attributes"]["POA"]["total"] == 3
++    assert r["attributes"]["POA"]["correct"] == 3
+diff --git a/backend/tests/test_poa_exempt.py b/backend/tests/test_poa_exempt.py
+index 5e992aa..692e339 100644
+--- a/backend/tests/test_poa_exempt.py
++++ b/backend/tests/test_poa_exempt.py
+@@ -94,13 +94,18 @@ def test_without_the_list_everything_is_graded_as_before():
+     assert any(f.issue_type == "Wrong_POA" for f in grade_ip(ak, sub).feedback)
+ 
+ 
+-def test_an_exempt_code_is_no_poa_opportunity():
++def test_an_exempt_code_is_a_poa_opportunity_that_cannot_be_wrong():
++    """
++    Every code on the chart counts toward POA accuracy, exempt ones included
++    (the user, 2026-12): an exempt POA is never graded, so it can only count
++    as correct — the coder's advantage, not a reason to drop it.
++    """
+     ak, sub = _ip([{"code": "Z87.891", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
+                   [{"code": "Z87.891", "poa": "N"}, {"code": "I10", "poa": "Y"}],
+                   exempt=frozenset({"Z87891"}))
+     dpo = compute_dpo_ip(ak, sub, True)
+-    # PDx + I10 only; Z87.891 is neither a chance nor a defect.
+-    assert (dpo.poa.opportunities, dpo.poa.defects) == (2, 0)
++    # PDx + Z87.891 + I10; the exempt one counts and is not a defect.
++    assert (dpo.poa.opportunities, dpo.poa.defects) == (3, 0)
+ 
+ 
+ # ── keys ─────────────────────────────────────────────────────────────────────
+-- 
+2.43.0
+
