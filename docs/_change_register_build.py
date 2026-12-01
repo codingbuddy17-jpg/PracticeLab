@@ -172,6 +172,15 @@ CRS.append({
                 "E/M now decided by specialty; empty lists repaired on read; PDx POA shown; exempt codes marked."),
 })
 
+CRS.append({
+    "id": "CR-001-Dec", "title": "Stop every deploy switching DPO off on IP-DRG and ED batches",
+    "kind": "B", "module": "PracticeLab batch scoring (Accuracy (DPO))", "score_impact": "No",
+    "schema": "None", "commits": "f80ad5c", "date": "2026-12-01", "order": "First, on its own",
+    "spec": "change_requests/CR-001-Dec/CR-001-Dec.md",
+    "summary": ("A boot-time clean-up compared enum values with the enum names the column stores, so every "
+                "deploy switched DPO off on IP-DRG, ED Facility and ED Single Path batches. Both spellings now."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -188,6 +197,7 @@ SAME_BACKEND = {
     "CR-010-Nov": "git am code.patch; deploy. Past E/M results show their diagnoses without a re-grade.",
     "CR-011-Nov": "git am code.patch; deploy. Display only.",
     "CR-012-Nov": "git am code.patch; deploy. Past results repaired on read; no re-grade needed.",
+    "CR-001-Dec": "git am code.patch; deploy; re-enable DPO on IP/ED batches that should have it.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -450,6 +460,13 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-001-Dec ──
+    ("CR-001-Dec", "Backend", "backend/database.py", "_run_migrations — use_dpo clean-up", "Modified",
+     "Non-DPO list carries enum names and values.", "Every boot cleared DPO on IP-DRG, ED Facility, ED Single Path.",
+     "Only Edits, Denials, E/M, ED Profee cleared.", "Check equivalent boot step", "No", "CR-001-Dec"),
+    ("CR-001-Dec", "Test", "backend/tests/test_boot_keeps_dpo.py", "1 test", "Added",
+     "Boots twice over a DPO batch of every specialty; fails on the old statement.", "—", "—",
+     "None (reference)", "No", "CR-001-Dec"),
     # ── CR-012-Nov ──
     ("CR-012-Nov", "Backend", "backend/routers/practicelab_pkg/practice_sessions.py", "_upsert_practice_result", "Modified",
      "E/M decided by specialty, not by an E/M form being present.", "Blank form on every chart stored empty SDx/CPT lists.", "Lists stored for every specialty.",

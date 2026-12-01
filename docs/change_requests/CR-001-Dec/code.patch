@@ -1,0 +1,81 @@
+From f80ad5ca574e6ce92bc5cdb19fd3ceaa931058e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 12:41:53 +0000
+Subject: [PATCH] CR-001-Dec - Stop every deploy switching DPO off on IP-DRG
+ and ED batches
+
+init_db() clears use_dpo on specialties that cannot carry DPO, comparing
+against enum VALUES ('IP-DRG') while the column stores enum NAMES ('IP_DRG').
+Only SDS, Surgery and Ancillary matched, so every boot - every deploy -
+switched DPO off on every IP-DRG, ED Facility and ED Single Path batch. The
+list now carries both spellings; a test boots twice over a DPO batch of every
+specialty and fails on the old migration.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                  | 10 +++++++++-
+ backend/tests/test_boot_keeps_dpo.py | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 backend/tests/test_boot_keeps_dpo.py
+
+diff --git a/backend/database.py b/backend/database.py
+index 4f7d3fd..8853c09 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -290,9 +290,17 @@ def _run_migrations():
+         ('EDSP', 20, 20, NULL, NULL, 20, 20, 20, 90, '[]', TRUE, TRUE, TRUE, 80.0)
+        ON CONFLICT (specialty_type) DO NOTHING""")
+     _run("UPDATE scoring_configs SET dpo_enabled = TRUE WHERE specialty_type IN ('IP', 'OP', 'EDSP')")
++    # Clears DPO only on specialties that cannot carry it. The column holds the
++    # enum NAME (SQLAlchemy's default: 'IP_DRG', 'ED_FACILITY'), not the value
++    # ('IP-DRG'), so this list must carry both spellings. With values alone it
++    # matched nothing but SDS, Surgery and Ancillary — and switched DPO off on
++    # every IP-DRG, ED Facility and ED Single Path batch at every boot, i.e.
++    # every deploy (found 2026-12 while screenshotting the coder's DPO).
+     _run("""UPDATE batches SET use_dpo = FALSE
+             WHERE CAST(specialty AS TEXT)
+-                  NOT IN ('IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path')""")
++                  NOT IN ('IP-DRG', 'IP_DRG', 'ED Facility', 'ED_FACILITY', 'SDS',
++                          'Surgery', 'SURGERY', 'Ancillary', 'ANCILLARY',
++                          'ED Single Path', 'ED_SINGLE_PATH')""")
+ 
+     # ── self_practice tables ──────────────────────────────────────────────────
+     _run("""CREATE TABLE IF NOT EXISTS self_practice_submissions (
+diff --git a/backend/tests/test_boot_keeps_dpo.py b/backend/tests/test_boot_keeps_dpo.py
+new file mode 100644
+index 0000000..65f6b46
+--- /dev/null
++++ b/backend/tests/test_boot_keeps_dpo.py
+@@ -0,0 +1,28 @@
++"""
++init_db() runs on every boot. Its DPO clean-up must clear only specialties
++that cannot carry DPO — it once matched enum VALUES against a column holding
++enum NAMES and switched DPO off on every IP-DRG batch at every deploy.
++"""
++from sqlalchemy import create_engine, text
++
++
++def test_a_boot_keeps_dpo_on_every_dpo_specialty(tmp_path, monkeypatch):
++    import database
++    from models import Specialty
++    from routers.practicelab_pkg.shared import DPO_SPECIALTIES
++    engine = create_engine(f"sqlite:///{tmp_path}/boot.db")
++    monkeypatch.setattr(database, "engine", engine)
++    database.init_db()
++    from sqlalchemy.orm import sessionmaker
++    from models import Batch
++    db = sessionmaker(bind=engine)()
++    for sp in Specialty:
++        db.add(Batch(name=f"b-{sp.name}", specialty=sp, charts_per_coder=1,
++                     created_by="t", use_weighted=True, use_dpo=True))
++    db.commit()
++    db.close()
++    database.init_db()                                   # the next deploy
++    with engine.begin() as c:
++        got = dict(c.execute(text("SELECT specialty, use_dpo FROM batches")).fetchall())
++    for sp in Specialty:
++        assert bool(got[sp.name]) == (sp in DPO_SPECIALTIES), sp
+-- 
+2.43.0
+
