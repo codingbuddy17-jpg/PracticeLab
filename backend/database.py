@@ -290,9 +290,17 @@ def _run_migrations():
         ('EDSP', 20, 20, NULL, NULL, 20, 20, 20, 90, '[]', TRUE, TRUE, TRUE, 80.0)
        ON CONFLICT (specialty_type) DO NOTHING""")
     _run("UPDATE scoring_configs SET dpo_enabled = TRUE WHERE specialty_type IN ('IP', 'OP', 'EDSP')")
+    # Clears DPO only on specialties that cannot carry it. The column holds the
+    # enum NAME (SQLAlchemy's default: 'IP_DRG', 'ED_FACILITY'), not the value
+    # ('IP-DRG'), so this list must carry both spellings. With values alone it
+    # matched nothing but SDS, Surgery and Ancillary — and switched DPO off on
+    # every IP-DRG, ED Facility and ED Single Path batch at every boot, i.e.
+    # every deploy (found 2026-12 while screenshotting the coder's DPO).
     _run("""UPDATE batches SET use_dpo = FALSE
             WHERE CAST(specialty AS TEXT)
-                  NOT IN ('IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path')""")
+                  NOT IN ('IP-DRG', 'IP_DRG', 'ED Facility', 'ED_FACILITY', 'SDS',
+                          'Surgery', 'SURGERY', 'Ancillary', 'ANCILLARY',
+                          'ED Single Path', 'ED_SINGLE_PATH')""")
 
     # ── self_practice tables ──────────────────────────────────────────────────
     _run("""CREATE TABLE IF NOT EXISTS self_practice_submissions (
