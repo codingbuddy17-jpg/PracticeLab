@@ -27,13 +27,10 @@ router = APIRouter()
 SESSION_EXPIRY_HOURS = 8
 
 
-def _make_token(db: Session) -> str:
+def _make_token(db: Optional[Session] = None) -> str:
+    """A candidate code. Uniqueness is checked by the caller, for the whole batch at once."""
     chars = string.ascii_uppercase + string.digits
-    for _ in range(20):
-        token = "ASM-" + "".join(random.choices(chars, k=8))
-        if not db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first():
-            return token
-    raise RuntimeError("Could not generate unique token")
+    return "ASM-" + "".join(random.choices(chars, k=8))
 
 
 class SpecialtyMixItem(BaseModel):
@@ -470,6 +467,7 @@ def generate_assessment(req: GenerateRequest, db: Session = Depends(get_db)):
             shared_pool_base = shared_combined
             served_question_ids.update(q.id for q in shared_combined)
 
+    papers = []
     for coder in coders:
         if req.randomise:
             if is_standalone:
@@ -501,31 +499,45 @@ def generate_assessment(req: GenerateRequest, db: Session = Depends(get_db)):
             else:
                 questions_for_coder = [_shuffle_options(q) for q in coder_copy]
 
-        student_row = GeneratedAssessmentStudent(
-            assessment_id=assessment.id,
-            student_label=coder.coder_name.strip(),
-            questions_json=questions_for_coder,
-        )
-        db.add(student_row)
-        db.flush()
+        papers.append((coder, questions_for_coder))
 
-        token = _make_token(db)
-        session = AssessmentSession(
-            session_token=token,
-            assessment_id=assessment.id,
-            student_slot_id=student_row.id,
-            coder_name=coder.coder_name.strip(),
-            employee_id=coder.employee_id.strip() if coder.employee_id else None,
-            duration_minutes=req.duration_minutes,
-            expires_at=expires_at,
-            status="pending",
-        )
-        db.add(session)
+    # Every paper, then every session, as multi-row INSERTs (200 rows each),
+    # with the codes checked in one query: a fixed handful of round trips
+    # whatever the batch size. Flushing and checking a code per coder cost
+    # three trips each; ORM batching depends on the driver, so it is explicit.
+    from sqlalchemy import insert
+    from services.session_tokens import unique_tokens
+    slot_ids: Dict[str, List[int]] = {}
+    for i in range(0, len(papers), 200):
+        chunk = papers[i:i + 200]
+        rows = db.execute(insert(GeneratedAssessmentStudent).values([
+            {"assessment_id": assessment.id, "student_label": coder.coder_name.strip(),
+             "questions_json": qs} for coder, qs in chunk
+        ]).returning(GeneratedAssessmentStudent.id, GeneratedAssessmentStudent.student_label)).fetchall()
+        for rid, label in sorted(rows):
+            slot_ids.setdefault(label, []).append(rid)
+    codes = unique_tokens(db, _make_token, "assessment_sessions", "session_token", len(papers))
+    session_rows = []
+    for (coder, _qs), token in zip(papers, codes):
+        name = coder.coder_name.strip()
+        session_rows.append({
+            "session_token": token,
+            "assessment_id": assessment.id,
+            # Ids ascend in insert order, so same-named people keep their order.
+            "student_slot_id": slot_ids[name].pop(0),
+            "coder_name": name,
+            "employee_id": coder.employee_id.strip() if coder.employee_id else None,
+            "duration_minutes": req.duration_minutes,
+            "expires_at": expires_at,
+            "status": "pending",
+        })
         sessions_created.append({
-            "coder_name": coder.coder_name.strip(),
+            "coder_name": name,
             "employee_id": coder.employee_id,
             "session_token": token,
         })
+    for i in range(0, len(session_rows), 200):
+        db.execute(insert(AssessmentSession).values(session_rows[i:i + 200]))
 
     # ── Question rotation ─────────────────────────────────────────────────────
     # Age only the questions a coder actually received. Stamping the whole

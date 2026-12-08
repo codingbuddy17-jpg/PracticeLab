@@ -493,6 +493,12 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
     # remote database — the reason "Run allocation" sat greyed out.
     observed = load_observations_bulk(db, [c.id for c in pool], keys)
 
+    # Every code this run can issue, checked against the table in one query.
+    # Codes were drawn with no check at all, so a clash with any existing
+    # session failed the whole allocation on the unique index.
+    from services.session_tokens import unique_tokens
+    codes = unique_tokens(db, new_token, "audit_sessions", "token", len(auditors))
+
     total, notes, issued = 0, [], []
     for auditor in auditors:
         auditor_key = _auditor_key(auditor.auditor_name, auditor.emp_id)
@@ -543,7 +549,7 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
         session = AuditSession(
             batch_id=batch_id, cycle_id=cycle.id,
             auditor_name=auditor.auditor_name, emp_id=auditor.emp_id,
-            specialty=batch.specialty, token=new_token(),
+            specialty=batch.specialty, token=codes.pop(),
             chart_ids=[c.id for c in drawn], status="in_progress",
             show_results_to_auditor=bool(batch.show_results_to_auditor))
         db.add(session)

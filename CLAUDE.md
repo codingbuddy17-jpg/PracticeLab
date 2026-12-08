@@ -557,8 +557,12 @@ the three routes, and every action writes a `session_events` row
 access activity list. The one-device claim (`services/session_claim`) covers
 open, save AND submit in all three — PracticeLab and Auditor once claimed only
 on open, so a second browser could still post the submit. Reissue uses the
-module's own token format through `services/session_tokens.unique_token`; code
-generation at batch creation is untouched, at the user's request. A late
+module's own token format through `services/session_tokens.unique_token`. Batch
+code generation (PracticeLab tokens, auditor allocation, both assessment routes)
+draws every code through `unique_tokens` — one uniqueness query per 500 — and
+writes multi-row INSERTs; auditor allocation once drew codes with no check, so a
+clash failed the whole run. `tests/test_code_generation_scale.py` holds 3 and 40
+people to the same statement count. A late
 auditor joins the CURRENT cycle (`late_auditors`), and its chart-use count must
 exclude that cycle or rotation hands them the next version; a late assessment
 candidate's paper is drawn from the questions already on that assessment's

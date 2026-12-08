@@ -311,40 +311,35 @@ def generate_practice_tokens(payload: GeneratePracticeTokens, db: Session = Depe
 
     from sqlalchemy import text
     import json
+    from services.session_tokens import unique_tokens
     tokens = []
     try:
-        for coder_name, chart_ids in coder_charts.items():
-            # Check if token already exists for this batch/cycle/coder
-            existing = db.execute(text(
-                "SELECT id, token FROM practice_sessions "
-                "WHERE batch_id=:b AND cycle_id=:c AND coder_name=:n LIMIT 1"
-            ), {"b": payload.batch_id, "c": cycle.id, "n": coder_name}).fetchone()
+        # A fixed handful of statements whatever the batch size: one read of the
+        # codes this cycle already has, one uniqueness check per 500 new codes,
+        # and one multi-row INSERT per 200 sessions. One-per-coder lookups were
+        # ~3 round trips each, which timed a 1,000-person batch out.
+        have = {r[0]: r[1] for r in db.execute(text(
+            "SELECT coder_name, token FROM practice_sessions WHERE batch_id=:b AND cycle_id=:c"
+        ), {"b": payload.batch_id, "c": cycle.id}).fetchall()}
+        fresh = [n for n in coder_charts if n not in have]
+        new_tokens = dict(zip(fresh, unique_tokens(db, _gen_token, "practice_sessions", "token", len(fresh))))
+        for coder_name in coder_charts:
+            if coder_name in have:
+                tokens.append({"coder_name": coder_name, "token": have[coder_name], "reused": True})
+            else:
+                tokens.append({"coder_name": coder_name, "token": new_tokens[coder_name], "reused": False})
 
-            if existing:
-                tokens.append({"coder_name": coder_name, "token": existing[1], "reused": True})
-                continue
-
-            token = _gen_token()
-            # ensure uniqueness
-            while db.execute(text("SELECT 1 FROM practice_sessions WHERE token=:t"), {"t": token}).fetchone():
-                token = _gen_token()
-
-            db.execute(text("""
-                INSERT INTO practice_sessions
-                  (batch_id, cycle_id, coder_name, specialty, token,
-                   chart_ids, show_results_to_coder, status, created_at)
-                VALUES
-                  (:b, :c, :n, :sp, :t, :ci, :sr, 'pending', CURRENT_TIMESTAMP)
-            """), {
-                "b": payload.batch_id,
-                "c": cycle.id,
-                "n": coder_name,
-                "sp": specialty_val,
-                "t": token,
-                "ci": json.dumps(chart_ids),
-                "sr": payload.show_results_to_coder,
-            })
-            tokens.append({"coder_name": coder_name, "token": token, "reused": False})
+        for i in range(0, len(fresh), 200):
+            chunk = fresh[i:i + 200]
+            rows, params = [], {"b": payload.batch_id, "c": cycle.id, "sp": specialty_val,
+                                "sr": payload.show_results_to_coder}
+            for j, name in enumerate(chunk):
+                rows.append(f"(:b, :c, :n{j}, :sp, :t{j}, :ci{j}, :sr, 'pending', CURRENT_TIMESTAMP)")
+                params.update({f"n{j}": name, f"t{j}": new_tokens[name],
+                               f"ci{j}": json.dumps(coder_charts[name])})
+            db.execute(text(
+                "INSERT INTO practice_sessions (batch_id, cycle_id, coder_name, specialty, token, "
+                "chart_ids, show_results_to_coder, status, created_at) VALUES " + ", ".join(rows)), params)
 
         db.commit()
     except Exception as exc:

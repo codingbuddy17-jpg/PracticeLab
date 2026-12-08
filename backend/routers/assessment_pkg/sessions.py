@@ -76,43 +76,41 @@ def create_sessions(req: CreateSessionsRequest, db: Session = Depends(get_db)):
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_EXPIRY_HOURS)
 
-    created = []
-    for coder in req.coders:
-        name = coder.coder_name.strip()
-        if not name:
-            continue
-        # Ensure token uniqueness
-        token = None
-        for _ in range(10):
-            candidate = _make_token()
-            if not db.query(AssessmentSession).filter(AssessmentSession.session_token == candidate).first():
-                token = candidate
-                break
-        if not token:
-            raise HTTPException(status_code=500, detail="Failed to generate unique session token. Please retry.")
+    # A fixed handful of statements whatever the batch size: one uniqueness
+    # check per 500 codes, one read of the paper slots, one batched INSERT.
+    # Per coder it was a token query and a slot query, each of which also
+    # flushed the previous coder's row on its own.
+    from services.session_tokens import unique_tokens
+    people = [(c.coder_name.strip(), c.employee_id) for c in req.coders if c.coder_name.strip()]
+    codes = unique_tokens(db, _make_token, "assessment_sessions", "session_token", len(people))
+    labels = {n for n, _ in people}
+    slots = {}
+    for s in db.query(GeneratedAssessmentStudent).filter(
+            GeneratedAssessmentStudent.assessment_id == req.assessment_id
+    ).order_by(GeneratedAssessmentStudent.id).all():
+        if s.student_label in labels:
+            slots.setdefault(s.student_label, s.id)   # the first match, as before
 
-        # Try to find this coder's dedicated student slot by name match
-        slot = db.query(GeneratedAssessmentStudent).filter(
-            GeneratedAssessmentStudent.assessment_id == req.assessment_id,
-            GeneratedAssessmentStudent.student_label == name,
-        ).first()
-
-        session = AssessmentSession(
-            session_token=token,
-            assessment_id=req.assessment_id,
-            coder_name=name,
-            employee_id=coder.employee_id.strip() if coder.employee_id else None,
-            duration_minutes=req.duration_minutes,
-            expires_at=expires_at,
-            status="pending",
-            student_slot_id=slot.id if slot else None,
-        )
-        db.add(session)
+    from sqlalchemy import insert
+    created, rows = [], []
+    for (name, emp), token in zip(people, codes):
+        rows.append({
+            "session_token": token,
+            "assessment_id": req.assessment_id,
+            "coder_name": name,
+            "employee_id": emp.strip() if emp else None,
+            "duration_minutes": req.duration_minutes,
+            "expires_at": expires_at,
+            "status": "pending",
+            "student_slot_id": slots.get(name),
+        })
         created.append({
             "coder_name": name,
-            "employee_id": coder.employee_id,
+            "employee_id": emp,
             "session_token": token,
         })
+    for i in range(0, len(rows), 200):
+        db.execute(insert(AssessmentSession).values(rows[i:i + 200]))
 
     db.commit()
     return {
