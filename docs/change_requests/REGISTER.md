@@ -47,6 +47,7 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [010-Dec](CR-010-Dec/CR-010-Dec.md) | Dec 2026 | Access codes for large batches, and the auditor code clash | A | No | None | `22eb139` | Independent; backend only |
 | [011-Dec](CR-011-Dec/CR-011-Dec.md) | Dec 2026 | Batch TNI bands every topic, tagging limited data | C | No | None | `273ece2` | After CR-009-Dec; backend first |
 | [012-Dec](CR-012-Dec/CR-012-Dec.md) | Dec 2026 | Specialty filter in Assessment analytics | C | No | None | `1804ec0` | After CR-011-Dec; backend first |
+| [013-Dec](CR-013-Dec/CR-013-Dec.md) | Dec 2026 | Delete Sessions guarded, and E/M key edits re-grade | C | Yes | None | `3ea493d` | After CR-012-Dec; backend first |
 
 Built 08 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 

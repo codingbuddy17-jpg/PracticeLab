@@ -93,7 +93,7 @@ A = [
  ("PracticeLab", "Create a NEW IP/OP answer key", "Key / answer", "None", 0,1,1,1, "Gated only when a key already exists, so the first write is open"),
  ("PracticeLab", "Edit an EXISTING IP/OP answer key", "Key / answer", "Passphrase", 0,1,1,1, "A wrong key silently grades everyone against it"),
  ("PracticeLab", "Upload answer keys in bulk", "Key / answer", "Passphrase to replace", 0,1,1,1, "Gated only when replace is set; adding new keys is open"),
- ("PracticeLab", "Enter or edit an E/M answer key", "Key / answer", "NONE", 0,1,1,1, "ASYMMETRY: editing an existing IP/OP key is gated, the E/M equivalent is not"),
+ ("PracticeLab", "Enter or edit an E/M answer key", "Key / answer", "Passphrase to edit", 0,1,1,1, "A first key is open; changing one needs the passphrase and re-grades scored work, as IP/OP (closed gap 2, CR-013-Dec)"),
  ("PracticeLab", "Upload E/M answer keys in bulk", "Key / answer", "Passphrase to replace", 0,1,1,1, ""),
  ("PracticeLab", "Delete an answer key (IP/OP)", "Irreversible", "Passphrase", 0,0,0,1, ""),
  ("PracticeLab", "Delete an E/M answer key", "Irreversible", "Passphrase", 0,0,0,1, ""),
@@ -134,7 +134,7 @@ A = [
  ("Assessment", "Export an assessment's answer key", "Sensitive read", "NONE", 0,0,1,1, "ASYMMETRY: the question bank behind it is gated, this key export is not"),
  ("Assessment", "Export responses and student PDFs", "Sensitive read", "None", 0,1,1,1, ""),
  ("Assessment", "View the assessment audit log", "Sensitive read", "Passphrase", 0,0,1,1, ""),
- ("Assessment", "Delete sessions", "Destructive", "NONE", 0,0,1,1, "ASYMMETRY: deleting the assessment is gated, deleting its sessions is not"),
+ ("Assessment", "Delete sessions", "Destructive", "Passphrase", 0,0,1,1, "Refused once anyone has started; logged in the access activity list (closed gap 5, CR-013-Dec)"),
  ("Assessment", "Delete a question", "Irreversible", "Passphrase", 0,0,0,1, ""),
  ("Assessment", "Delete an assessment", "Irreversible", "Passphrase", 0,0,0,1, ""),
  ("Assessment", "Override a coder's response", "Irreversible", "Passphrase", 0,0,0,1, "Gated by a Depends. Changes a graded answer; integrity, not convenience"),
@@ -420,7 +420,7 @@ ws.cell(row=r, column=1, value="HOW TO READ AND USE THIS").font = Font(name="Cal
 r += 1
 for text in [
     "Gate TODAY is what the running application enforces right now — Passphrase, an access code, or NONE. It was read off the routes, not assumed.",
-    "Five rows are marked ASYMMETRY or GAP: the application gates an action and leaves a comparable one open. Those are defects, not design, and the Build Reference tab lists them with their endpoints. Two more that an earlier draft of this sheet named have been WITHDRAWN after checking the code: allocation and batch close are ungated in both modules, so neither was an asymmetry.",
+    "Three rows are marked ASYMMETRY or GAP: the application gates an action and leaves a comparable one open. Those are defects, not design, and the Build Reference tab lists them with their endpoints. Two more that an earlier draft of this sheet named have been WITHDRAWN after checking the code: allocation and batch close are ungated in both modules, so neither was an asymmetry.",
     "Required gate is what the role column implies. Where it disagrees with Gate TODAY, that row is work for the auth layer.",
     "Enforce on the SERVER, per route. Hiding a button is not a control: every row here is an HTTP endpoint anyone on the network can call directly today.",
     "Roles are exclusive and do not compose. A person holds exactly one. Leader includes everything Trainer has; Admin includes everything Leader has.",
@@ -511,16 +511,16 @@ ws2.sheet_properties.pageSetUpPr.fitToPage = True
 ws2.print_title_rows = "%d:%d" % (h, h)
 
 r += 1
-ws2.cell(row=r, column=1, value="FIVE GAPS AND ASYMMETRIES  —  fix these whatever the role model ends up being").font = Font(name="Calibri", bold=True, size=11, color=RED)
+ws2.cell(row=r, column=1, value="THREE OPEN GAPS AND ASYMMETRIES  —  fix these whatever the role model ends up being").font = Font(name="Calibri", bold=True, size=11, color=RED)
 ws2.merge_cells(start_row=r, start_column=1, end_row=r, end_column=7)
 r += 1
 for text in [
  "Not role decisions. In each case the application gates one action and leaves a comparable one open, so one of the two is wrong today whatever role model you land on. Every gate below was read off the route's own enforcement, including the ones injected as a FastAPI dependency, which a search for the word \"passphrase\" does not find.",
  "1.  THE PLANTED-ERROR LIST IS UNGATED.  GET /auditor/batches/{id}/plantings and GET /auditor/sessions/{id}/review. The single most damaging read in the application: it does not merely leak answers, it voids the restraint measurement the auditor module exists to produce. Nothing comparable is left open anywhere else.",
- "2.  E/M answer keys edit with NO gate, while editing an existing IP/OP key needs the passphrase. POST /practicelab/em/answer-key against PUT /practicelab/answer-key/{chart_id}. The same data, the same consequence, one of them free.",
+ "2.  CLOSED (CR-013-Dec): changing an existing E/M key now needs the passphrase, as IP/OP does, and re-grades the work already scored on it -- before, it did neither, so old results kept the old key's scores. POST /practicelab/em/answer-key.",
  "3.  Per-chart answer keys read with NO gate, while the bulk export needs it. GET /practicelab/answer-key/{chart_id}/detail and /em/answer-key/{chart_id}. Gating the export and not the read protects nothing: it is the same keys, one chart at a time.",
  "4.  An assessment's answer key exports with NO gate, while the question bank behind it is gated by a dependency. GET /assessment/{id}/export-answer-key against GET /assessment/questions.",
- "5.  Deleting an assessment's sessions is ungated, while deleting the assessment is gated. DELETE /assessment/{id}/sessions against DELETE /assessment/{id}.",
+ "5.  CLOSED (CR-013-Dec): deleting an assessment's sessions now needs the passphrase, is refused once anyone has started, and is logged. DELETE /assessment/{id}/sessions.",
  "AND ONE PATTERN WORTH DECIDING ON: the FIRST answer key written to a chart is ungated in both IP/OP and E/M. PUT /practicelab/answer-key/{chart_id} checks the passphrase only when a key already exists, and the bulk uploads check it only when replace is set. So creating a key is open and changing one is gated, which is a defensible rule but an undocumented one -- and it is why two rows on the checklist split what used to be a single \"enter or edit a key\" line.",
  "WITHDRAWN after reading the code, and listed here because an earlier draft of this workbook named them as defects:  allocation is ungated in BOTH PracticeLab and Auditor, not gated in one;  batch close is ungated in BOTH, not gated in the auditor.  Neither was an asymmetry. Replacing a chart's page files IS stricter than adding them, but deliberately so, with a comment in the code explaining that it destroys the only copy of the original pages -- design, not defect.",
 ]:

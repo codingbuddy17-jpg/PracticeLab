@@ -283,6 +283,15 @@ CRS.append({
                 "one is picked and that specialty's accuracy shown instead."),
 })
 
+CRS.append({
+    "id": "CR-013-Dec", "title": "Delete Sessions guarded, and E/M key edits re-grade",
+    "kind": "C", "module": "Assessment Sessions screen; PracticeLab E/M answer keys", "score_impact": "Yes",
+    "schema": "None", "commits": "3ea493d", "date": "2026-12-08", "order": "After CR-012-Dec; backend first",
+    "spec": "change_requests/CR-013-Dec/CR-013-Dec.md",
+    "summary": ("Deleting sessions needs the passphrase, is refused once anyone has started and is logged. "
+                "Changing an existing E/M key needs the passphrase and re-grades results already scored on it."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -311,6 +320,7 @@ SAME_BACKEND = {
     "CR-010-Dec": "git am code.patch; deploy. Backend only.",
     "CR-011-Dec": "git am code.patch; deploy. Display only.",
     "CR-012-Dec": "git am code.patch; deploy. Display only.",
+    "CR-013-Dec": "git am code.patch; deploy. Tell trainers: E/M key edits now re-grade.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -573,6 +583,24 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-013-Dec ──
+    ("CR-013-Dec", "Backend", "backend/routers/assessment_pkg/sessions.py", "DELETE /assessment/{assessment_id}/sessions", "Modified",
+     "Passphrase; refused once anyone has started (status, start time or saved answer); logged as delete-sessions.",
+     "Ungated; refused only after a submission.", "Gated, refused once started, logged.", "Implement in .NET", "No", "CR-013-Dec"),
+    ("CR-013-Dec", "Backend", "backend/routers/practicelab_pkg/em_grading.py", "POST /practicelab/em/answer-key", "Modified",
+     "Passphrase to change an existing key; 409 when closed batches used it unless regrade_closed; re-grades after saving.",
+     "No passphrase, no re-grade.", "Same rules as the IP/OP key edit.", "Implement in .NET", "Yes", "CR-013-Dec"),
+    ("CR-013-Dec", "Backend", "backend/routers/practicelab_pkg/chart_grading.py · practice_sessions.py", "regrade_chart_everywhere · _regrade_em_chart · _grade_em_entry", "Modified",
+     "Chart-wide re-grade handles E/M from the coder's stored entry, through the same function as the one-session re-grade.",
+     "Returned early for E/M.", "Re-grades E/M results.", "Implement in .NET", "Yes", "CR-013-Dec"),
+    ("CR-013-Dec", "Frontend", "frontend/src/pages/assessment/SessionsView.tsx · components/SessionActivity.tsx · api/assessmentApi.ts", "Delete Sessions", "Modified",
+     "Greyed out once anyone has started; confirm panel with passphrase; 'Codes deleted' in the activity list.",
+     "Browser confirm, no passphrase.", "Guarded delete.", "Apply patch", "No", "CR-013-Dec"),
+    ("CR-013-Dec", "Frontend", "frontend/src/pages/practicelab/EMAnswerKeysView.tsx · AnswerKeyEditor.tsx · components/KeyImpactNotice.tsx · api/practicelabApi.ts", "E/M key save", "Modified",
+     "Shows what an edit re-grades, asks for the passphrase, handles closed batches; impact notice shared with IP/OP.",
+     "Plain save.", "Save & re-grade.", "Apply patch", "No", "CR-013-Dec"),
+    ("CR-013-Dec", "Test", "backend/tests/test_assessment_delete_sessions.py · test_em_key_regrade.py", "10 tests", "Added",
+     "Delete guarded and logged; E/M edit re-grades, needs passphrase, respects closed batches.", "—", "—", "None (reference)", "No", "CR-013-Dec"),
     # ── CR-012-Dec ──
     ("CR-012-Dec", "Backend", "backend/routers/assessment_pkg/analytics.py", "AFilters.specialty · sessions_carrying · assessments_carrying · overview · by-topic · question-signals · coder-matrix(.xlsx) · by-batch · batch-drill · batch-report.pdf · batch-tni.xlsx", "Modified",
      "Optional specialty parameter: sessions whose paper carried it, its answers only; whole-paper figures returned null.",

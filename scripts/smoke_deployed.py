@@ -200,7 +200,7 @@ def _app_404(s, label, path, says):
 
 def _december_checks(s):
     """
-    CR-005-Dec to CR-012-Dec, mostly with no data needed: id 0 never exists. The
+    CR-005-Dec to CR-013-Dec, mostly with no data needed: id 0 never exists. The
     session-event and join reads query the two NEW tables, so a 500 here means
     session_events or join_windows was not created.
     """
@@ -254,6 +254,13 @@ def _december_checks(s):
                  "got %s %s" % (code, str(summ)[:160]))
     else:
         print("  - CR-011-Dec TNI check skipped: no assessment batch to read")
+
+    # CR-013-Dec: deleting sessions needs the passphrase. Id 0 has no sessions,
+    # so even an old deployment deletes nothing here — it answers 200, where
+    # the gated route refuses with 403 before looking.
+    code, body = call(s.base, "/assessment/0/sessions", method="DELETE")
+    s.expect("CR-013-Dec deleting sessions needs the passphrase", code == 403,
+             "got %s %s" % (code, str(body)[:160]))
 
 
 REVIEW_STATUSES = {"correct", "wrong", "missed", "extra", "different", "order", "info"}

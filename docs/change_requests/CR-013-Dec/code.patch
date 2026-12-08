@@ -1,0 +1,1017 @@
+From 3ea493d8b4186aecf216e7a7f706f60182ab92fe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 04:33:38 +0000
+Subject: [PATCH] CR-013-Dec: Delete Sessions guarded, and E/M key edits
+ re-grade
+
+Deleting an assessment's sessions now needs the passphrase, is refused
+once anyone has started (status, start time or a saved answer), and is
+logged in the access activity list. The button greys out once anyone
+has started.
+
+Changing an existing E/M answer key now needs the passphrase, as IP/OP
+does, and re-grades every result already scored on it. The chart-wide
+re-grade returned early for E/M, so old results kept the old key's
+scores. Closed batches are rewritten only when the trainer asks. The
+E/M key screen shows what an edit will re-grade, using the same notice
+as the IP/OP editor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/sessions.py    | 64 +++++++++----
+ .../routers/practicelab_pkg/chart_grading.py  | 80 +++++++++++++++-
+ backend/routers/practicelab_pkg/em_grading.py | 53 ++++++++--
+ .../practicelab_pkg/practice_sessions.py      | 52 ++++++----
+ .../tests/test_assessment_delete_sessions.py  | 86 +++++++++++++++++
+ backend/tests/test_code_generation_scale.py   |  3 +-
+ backend/tests/test_em_key_regrade.py          | 96 +++++++++++++++++++
+ backend/tests/test_manual_key_entry_phase2.py |  8 +-
+ frontend/src/api/assessmentApi.ts             |  6 +-
+ frontend/src/api/practicelabApi.ts            |  5 +-
+ frontend/src/components/KeyImpactNotice.tsx   | 51 ++++++++++
+ frontend/src/components/SessionActivity.tsx   |  1 +
+ .../src/pages/assessment/SessionsView.tsx     | 59 +++++++++++-
+ .../src/pages/practicelab/AnswerKeyEditor.tsx | 38 +-------
+ .../pages/practicelab/EMAnswerKeysView.tsx    | 66 ++++++++++++-
+ 15 files changed, 570 insertions(+), 98 deletions(-)
+ create mode 100644 backend/tests/test_assessment_delete_sessions.py
+ create mode 100644 backend/tests/test_em_key_regrade.py
+ create mode 100644 frontend/src/components/KeyImpactNotice.tsx
+
+diff --git a/backend/routers/assessment_pkg/sessions.py b/backend/routers/assessment_pkg/sessions.py
+index 528a3f9..20393c7 100644
+--- a/backend/routers/assessment_pkg/sessions.py
++++ b/backend/routers/assessment_pkg/sessions.py
+@@ -25,6 +25,7 @@ from models import (
+     AssessmentResult, AssessmentResponse,
+ )
+ from services import session_claim, session_events
++from routers.assessment_pkg.security import require_passphrase
+ 
+ router = APIRouter()
+ 
+@@ -386,32 +387,53 @@ def add_late_people(assessment_id: int, payload: AddPeople, db: Session = Depend
+ 
+ 
+ @router.delete("/{assessment_id}/sessions")
+-def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
+-    """Delete all sessions for an assessment (only if none submitted yet)."""
+-    sessions = db.query(AssessmentSession).filter(
+-        AssessmentSession.assessment_id == assessment_id
+-    ).all()
+-    submitted = sum(1 for s in sessions if s.status == "submitted")
+-
+-    # A scored session is a result regardless of what its status column says —
+-    # status is one flag and can be stale, while an AssessmentResult row is the
+-    # work itself. Checking only the status would delete graded work whose
+-    # status had not been written for any reason.
+-    graded = db.query(AssessmentResult).filter(
+-        AssessmentResult.session_id.in_([s.id for s in sessions] or [-1])
++def delete_sessions(assessment_id: int,
++                    deleted_by: str = Query(default="Trainer"),
++                    _: None = Depends(require_passphrase),
++                    db: Session = Depends(get_db)):
++    """
++    Delete every issued code for an assessment — only before anyone has started.
++
++    Refusing only once someone had SUBMITTED left a live sitting deletable: with
++    people mid-paper and nobody finished, the codes and every answer saved so far
++    vanished. So any sign of a start refuses it — a status past pending, a start
++    time, or a saved answer, because each is one flag and any can be stale.
++    Codes that lapsed unused are not starts and may still be deleted.
++    Passphrase-gated like deleting the assessment itself, and logged in the
++    access activity list, which outlives the sessions it records.
++    """
++    in_assessment = AssessmentSession.assessment_id == assessment_id
++    ids = db.query(AssessmentSession.id).filter(in_assessment)
++    issued = ids.count()
++    if not issued:
++        raise HTTPException(status_code=404, detail="No sessions to delete for this assessment")
++
++    started = db.query(AssessmentSession.id).filter(
++        in_assessment,
++        # "expired" is written only to codes whose start window lapsed UNUSED
++        # (assessment_scoring), so it is not a start; a timed-out sitting
++        # becomes submitted.
++        or_(AssessmentSession.status.notin_(("pending", "expired")),
++            AssessmentSession.started_at.isnot(None)),
+     ).count()
+-
+-    if submitted or graded:
++    answered = db.query(AssessmentResponse.session_id).filter(
++        AssessmentResponse.session_id.in_(ids)).distinct().count()
++    graded = db.query(AssessmentResult.session_id).filter(
++        AssessmentResult.session_id.in_(ids)).distinct().count()
++    blocking = max(started, answered, graded)
++    if blocking:
+         raise HTTPException(
+             status_code=409,
+-            detail=(f"Cannot delete — {max(submitted, graded)} session(s) have results. "
+-                    "Deleting would lose them."),
++            detail=(f"Cannot delete — {blocking} of {issued} people have already started "
++                    "this assessment. Deleting would remove their paper and every answer "
++                    "saved so far. Sessions can be deleted only before anyone starts."),
+         )
+-    db.query(AssessmentSession).filter(
+-        AssessmentSession.assessment_id == assessment_id
+-    ).delete(synchronize_session=False)
++    db.query(AssessmentSession).filter(in_assessment).delete(synchronize_session=False)
++    session_events.record(
++        db, "assessment", assessment_id, "delete-sessions", actor=deleted_by,
++        details=f"Deleted all {issued} issued codes before anyone started.")
+     db.commit()
+-    return {"deleted": True}
++    return {"deleted": True, "sessions": issued}
+ 
+ 
+ @router.get("/{assessment_id}/session-events")
+diff --git a/backend/routers/practicelab_pkg/chart_grading.py b/backend/routers/practicelab_pkg/chart_grading.py
+index af2f5c4..4786215 100644
+--- a/backend/routers/practicelab_pkg/chart_grading.py
++++ b/backend/routers/practicelab_pkg/chart_grading.py
+@@ -251,11 +251,17 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
+     from .practice_sessions import _upsert_practice_result
+ 
+     chart = db.query(Chart).filter(Chart.id == chart_id).first()
++    if not chart:
++        return {"regraded": 0, "skipped_closed": 0, "sessions": 0}
++    from .em_grading import _is_em
++    if _is_em(chart.specialty):
++        # E/M keys live in em_answer_keys and use the MDM engine. Before
++        # CR-013-Dec this returned here, so an edited E/M key left every result
++        # already graded on the old key while later submits used the new one.
++        return _regrade_em_chart(db, chart_id, include_closed)
+     ak_rec = db.query(AnswerKey).filter(AnswerKey.chart_id == chart_id).first()
+-    # E/M charts key off em_answer_keys and need the MDM engine, so they have no
+-    # AnswerKey row and fall out here. Explicit so it reads as intent, not luck.
+-    if not chart or not ak_rec:
+-        return {"regraded": 0, "skipped_closed": 0, "sessions": 0, "unsupported_em": True}
++    if not ak_rec:
++        return {"regraded": 0, "skipped_closed": 0, "sessions": 0}
+ 
+     rows = db.execute(text("""
+         SELECT ps.id, ps.batch_id, ps.coder_name, ps.specialty
+@@ -323,3 +329,69 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
+ 
+     db.commit()
+     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
++
++
++def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
++    """
++    The E/M half of regrade_chart_everywhere: every submitted result on this
++    chart, re-graded on its current E/M key with the coder's stored entry.
++
++    Closed batches are skipped unless the trainer chose to rewrite them, the
++    same rule the IP/OP path follows.
++    """
++    import json
++    from sqlalchemy import text
++    from models import Batch, BatchStatus, Specialty
++    from .practice_sessions import _upsert_practice_result, _grade_em_entry
++
++    rows = db.execute(text("""
++        SELECT ps.id, ps.batch_id, ps.specialty
++        FROM practice_results pr
++        JOIN practice_sessions ps ON ps.id = pr.session_id
++        WHERE pr.chart_id = :c AND ps.status = 'submitted'
++    """), {"c": chart_id}).fetchall()
++    batches = {b.id: b for b in db.query(Batch).filter(
++        Batch.id.in_({r[1] for r in rows} or {-1})).all()}
++
++    regraded = skipped = 0
++    for session_id, batch_id, spec in rows:
++        batch = batches.get(batch_id)
++        if batch and batch.status == BatchStatus.CLOSED and not include_closed:
++            skipped += 1
++            continue
++        # The same columns the one-session re-grade reads, so a result
++        # re-graded either way is stored identically.
++        draft = db.execute(text("""
++            SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
++                   facility_level, profee_level, query_flag
++            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
++        """), {"s": session_id, "c": chart_id}).fetchone()
++        if not draft:
++            continue
++
++        def _j(v):
++            return json.loads(v) if isinstance(v, str) else (v or [])
++
++        em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
++        graded = _grade_em_entry(db, chart_id, em_data)
++        if graded is None:          # key deleted meanwhile: nothing to grade against
++            continue
++
++        class _Entry:
++            pass
++        entry = _Entry()
++        entry.chart_id = chart_id
++        entry.em_data = em_data
++        entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
++        entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
++        entry.flagged, entry.coder_notes = draft[6], draft[7]
++        entry.facility_level, entry.profee_level = draft[8], draft[9]
++        entry.query_flag = bool(draft[10])
++        result_kwargs, feedback_items = graded
++        _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
++                                result_kwargs=result_kwargs, feedback_items=feedback_items,
++                                ak_rec=None)
++        regraded += 1
++
++    db.commit()
++    return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+diff --git a/backend/routers/practicelab_pkg/em_grading.py b/backend/routers/practicelab_pkg/em_grading.py
+index b484425..adc51e1 100644
+--- a/backend/routers/practicelab_pkg/em_grading.py
++++ b/backend/routers/practicelab_pkg/em_grading.py
+@@ -823,6 +823,11 @@ class EMAnswerKeyPayload(BaseModel):
+     dx_codes: list = []
+     procedure_cpts: list = []
+     entered_by: str
++    # The IP/OP key edit's two fields, for the same reasons: changing a key
++    # that exists re-grades work, so it needs the passphrase, and closed
++    # batches are rewritten only when the trainer says so.
++    passphrase: str = ""
++    regrade_closed: bool = False
+ 
+ 
+ class EMScoringConfigPayload(BaseModel):
+@@ -996,9 +1001,39 @@ def get_em_answer_key(chart_id: int, db: Session = Depends(get_db)):
+ 
+ @router.post("/em/answer-key")
+ def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_db)):
++    """
++    Create or edit one E/M key, then re-grade everything already scored on it.
++
++    The same rules as the IP/OP key edit (CR-013-Dec): changing an existing key
++    needs the master passphrase, creating one does not; closed batches that used
++    the key are rewritten only with regrade_closed. Before this an edit needed
++    nothing and re-graded nothing, so results graded on the old key kept their
++    scores while later submits were graded on the new one.
++    """
++    from .chart_grading import regrade_chart_everywhere, chart_regrade_impact
++    from services.chart_service import log_audit
++
+     d = payload.dict()
+     chart_id = d.pop("chart_id")
+     entered_by = d.pop("entered_by")
++    passphrase = d.pop("passphrase")
++    regrade_closed = d.pop("regrade_closed")
++
++    if not db.query(Chart.id).filter(Chart.id == chart_id).first():
++        raise HTTPException(status_code=404, detail="Chart not found")
++    had_key = db.execute(
++        text("SELECT id FROM em_answer_keys WHERE chart_id = :c"), {"c": chart_id}
++    ).first()
++    if had_key and passphrase != MASTER_PASSPHRASE:
++        raise HTTPException(status_code=403,
++                            detail="Editing an existing answer key requires the master passphrase")
++    impact = chart_regrade_impact(db, chart_id) if had_key else None
++    if impact and impact["closed_batches"] > 0 and not regrade_closed:
++        raise HTTPException(
++            status_code=409,
++            detail=(f"{impact['closed_batches']} closed batch(es) already used this key. "
++                    "Re-grading rewrites closed history — resend with regrade_closed=true to proceed."),
++        )
+ 
+     # Derive levels (or use override)
+     copa_level = d.pop("copa_level_override") or derive_copa_level(d)
+@@ -1016,11 +1051,7 @@ def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_
+     _category = resolve_category(d.pop("em_category", None), payload.em_code)
+     d.pop("critical_care_minutes", None)
+ 
+-    existing = db.execute(
+-        text("SELECT id FROM em_answer_keys WHERE chart_id = :c"), {"c": chart_id}
+-    ).first()
+-
+-    if existing:
++    if had_key:
+         db.execute(text("""
+             UPDATE em_answer_keys SET
+                 copa_self_limited=:copa_self_limited,
+@@ -1125,10 +1156,20 @@ def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_
+                                          if _category == CRITICAL_CARE else None),
+                "dx_codes": dx_codes, "procedure_cpts": procedure_cpts})
+     db.commit()
++
++    # IP/OP configs are unused on an E/M chart; the E/M engine reads its own.
++    regrade = regrade_chart_everywhere(db, chart_id, None, None,
++                                       include_closed=regrade_closed)
++    log_audit(db, chart_id=chart_id, action="answer_key_saved", actor=entered_by,
++              details=(f"E/M key {'edited' if had_key else 'created'} via interface; "
++                      f"re-graded {regrade['regraded']} result(s), "
++                      f"skipped {regrade['skipped_closed']} in closed batches"))
++    db.commit()
+     return {"status": "ok", "copa_level": copa_level, "dr_level": dr_level,
+             "risk_level": risk_level, "em_category": _category,
+             "em_category_label": EM_CATEGORY_LABELS.get(_category, "Other"),
+-            "uses_mdm": category_uses_mdm(_category)}
++            "uses_mdm": category_uses_mdm(_category),
++            "saved": True, "created": not had_key, **regrade}
+ 
+ 
+ @router.delete("/em/answer-key/{chart_id}")
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 003cae8..5149f50 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -163,6 +163,35 @@ def _em_answer_key(db, chart_id: int):
+     return dict(row) if row else None
+ 
+ 
++def _grade_em_entry(db, chart_id: int, em_data):
++    """
++    Grade one E/M chart exactly as a re-grade does, or None when it has no key.
++
++    One place for both re-grade paths — one session, and every session after a
++    key edit — so the two cannot drift. Returns (result_kwargs, feedback_items)
++    for _upsert_practice_result.
++    """
++    from .em_grading import grade_em_chart
++    em_ak = _em_answer_key(db, chart_id)
++    if not em_ak:
++        return None
++    em_cfg = _em_scoring_cfg(db)
++    scoring = grade_em_chart(em_ak, _em_submission_dict(em_data),
++                             em_cfg, em_cfg["overcoding_penalty"])
++    # The grader's own total: a hand-rolled sum of components dropped TIME.
++    total = round(scoring["total_score"], 1)
++    result_kwargs = {
++        "weighted_score": total,
++        "pass_fail": "PASS" if total >= em_cfg["pass_threshold"] else "FAIL",
++        "drg_flag": False,
++        # Stored as submit stores them, or a re-graded result keeps its score
++        # but loses the key's codes from the review.
++        "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
++        "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
++    }
++    return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
++
++
+ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
+     """Per-chart E/M feedback rows. Shared by submit and re-grade."""
+     items = []
+@@ -1657,7 +1686,7 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
+     specialty = Specialty(sess[1])
+     if _is_ed(specialty):
+         raise HTTPException(status_code=400, detail="E&D sessions use rubric scoring, not auto-regrade")
+-    from .em_grading import _is_em as _is_em_spec, grade_em_chart
++    from .em_grading import _is_em as _is_em_spec
+     is_em_session = _is_em_spec(specialty)
+ 
+     ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+@@ -1710,25 +1739,10 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
+             "profee_level": entry.profee_level or "",
+         }
+         if is_em_session:
+-            em_ak = _em_answer_key(db, chart_id)
+-            if not em_ak:
++            graded = _grade_em_entry(db, chart_id, entry.em_data)
++            if graded is None:
+                 continue
+-            em_cfg = _em_scoring_cfg(db)
+-            scoring = grade_em_chart(em_ak, _em_submission_dict(entry.em_data),
+-                                     em_cfg, em_cfg["overcoding_penalty"])
+-            # Same fault as the batch path: the hand-rolled sum drops the
+-            # TIME component. grade_em_chart already returns the total.
+-            total = round(scoring["total_score"], 1)
+-            result_kwargs = {
+-                "weighted_score": total,
+-                "pass_fail": "PASS" if total >= em_cfg["pass_threshold"] else "FAIL",
+-                "drg_flag": False,
+-                # Stored as submit stores them, or a re-graded result keeps
+-                # its score but loses the key's codes from the review.
+-                "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
+-                "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
+-            }
+-            feedback_items = _em_feedback_items(scoring, em_ak, entry.em_data or {}, em_cfg)
++            result_kwargs, feedback_items = graded
+         else:
+             result_kwargs, feedback_items = _grade_chart_for_sp(
+                 chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
+diff --git a/backend/tests/test_assessment_delete_sessions.py b/backend/tests/test_assessment_delete_sessions.py
+new file mode 100644
+index 0000000..084b4b9
+--- /dev/null
++++ b/backend/tests/test_assessment_delete_sessions.py
+@@ -0,0 +1,86 @@
++"""
++Deleting an assessment's issued codes (user, 2026-12).
++
++Passphrase-gated like deleting the assessment itself, and refused once ANYONE
++has started — not merely once someone has submitted. Before this, a sitting
++with people mid-paper and nobody finished could be wiped, codes and saved
++answers with it, by anyone who could reach the API.
++"""
++from datetime import datetime, timedelta, timezone
++
++from conftest import make_question
++from models import AssessmentSession, AssessmentResponse
++
++H = {"X-Admin-Passphrase": "test-passphrase"}
++
++
++def _issue(client, db, n=3):
++    for i in range(4):
++        make_question(db, specialty="IP-DRG", topic="Sepsis", text=f"Q{i}")
++    db.commit()
++    r = client.post("/assessment/generate", json={
++        "assessment_name": "Delete me", "duration_minutes": 30, "total_questions": 2,
++        "coders": [{"coder_name": f"C{i}", "employee_id": f"E{i}"} for i in range(n)],
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "trainer", "save_config": False,
++        "randomise": True, "batch_name": "B",
++    })
++    assert r.status_code == 200, r.text
++    return r.json()["assessment_id"], [s["session_token"] for s in r.json()["sessions"]]
++
++
++def _remaining(db, aid):
++    db.expire_all()
++    return db.query(AssessmentSession).filter(AssessmentSession.assessment_id == aid).count()
++
++
++def test_needs_the_passphrase(client, db):
++    aid, _ = _issue(client, db)
++    assert client.delete(f"/assessment/{aid}/sessions").status_code == 403
++    assert client.delete(f"/assessment/{aid}/sessions",
++                         headers={"X-Admin-Passphrase": "wrong"}).status_code == 403
++    assert _remaining(db, aid) == 3
++
++
++def test_deletes_unstarted_codes_and_logs_who(client, db):
++    aid, _ = _issue(client, db)
++    r = client.delete(f"/assessment/{aid}/sessions", params={"deleted_by": "Asha"}, headers=H)
++    assert r.status_code == 200 and r.json() == {"deleted": True, "sessions": 3}
++    assert _remaining(db, aid) == 0
++    [ev] = client.get(f"/assessment/{aid}/session-events").json()["events"]
++    assert ev["action"] == "delete-sessions" and ev["actor"] == "Asha"
++    assert "3 issued codes" in ev["details"]
++
++
++def test_refused_once_one_person_has_started_though_nobody_submitted(client, db):
++    aid, codes = _issue(client, db)
++    assert client.post(f"/assessment/take/{codes[1]}/start").status_code == 200
++    r = client.delete(f"/assessment/{aid}/sessions", headers=H)
++    assert r.status_code == 409
++    assert "1 of 3 people have already started" in r.json()["detail"]
++    assert _remaining(db, aid) == 3
++
++
++def test_a_saved_answer_refuses_it_even_if_the_status_is_stale(client, db):
++    aid, codes = _issue(client, db)
++    started = client.post(f"/assessment/take/{codes[0]}/start").json()
++    q = started["questions"][0]
++    client.post(f"/assessment/take/{codes[0]}/answer", json={
++        "question_index": 0, "question_id": q["question_id"], "selected_answer": "A"})
++    s = db.query(AssessmentSession).filter(AssessmentSession.session_token == codes[0]).first()
++    s.status, s.started_at = "pending", None          # the flags lie; the answer does not
++    db.commit()
++    assert db.query(AssessmentResponse).filter(AssessmentResponse.session_id == s.id).count() == 1
++    assert client.delete(f"/assessment/{aid}/sessions", headers=H).status_code == 409
++    assert _remaining(db, aid) == 3
++
++
++def test_codes_that_lapsed_unused_can_still_be_deleted(client, db):
++    aid, _ = _issue(client, db)
++    past = datetime.now(timezone.utc) - timedelta(days=1)
++    for s in db.query(AssessmentSession).filter(AssessmentSession.assessment_id == aid):
++        s.expires_at = past
++    db.commit()
++    r = client.delete(f"/assessment/{aid}/sessions", headers=H)
++    assert r.status_code == 200, r.text
++    assert _remaining(db, aid) == 0
+diff --git a/backend/tests/test_code_generation_scale.py b/backend/tests/test_code_generation_scale.py
+index b8fab60..a43121e 100644
+--- a/backend/tests/test_code_generation_scale.py
++++ b/backend/tests/test_code_generation_scale.py
+@@ -153,7 +153,8 @@ def test_assessment_session_create_costs_the_same_for_3_or_40(db, client, engine
+ 
+     def fresh(n, name):
+         gen = _generate_assessment(client, n, name)
+-        r = client.delete(f"/assessment/{gen['assessment_id']}/sessions")
++        r = client.delete(f"/assessment/{gen['assessment_id']}/sessions",
++                          headers={"X-Admin-Passphrase": "test-passphrase"})
+         assert r.status_code == 200, r.text
+         return gen["assessment_id"]
+ 
+diff --git a/backend/tests/test_em_key_regrade.py b/backend/tests/test_em_key_regrade.py
+new file mode 100644
+index 0000000..c67b820
+--- /dev/null
++++ b/backend/tests/test_em_key_regrade.py
+@@ -0,0 +1,96 @@
++"""
++Editing an E/M key re-grades the work already scored on it (CR-013-Dec).
++
++Before this, the chart-wide re-grade returned early for E/M, so an edited key
++left every result graded on the old key while later submits were graded on
++the new one: one chart, two truths, nothing on screen saying so. The edit is
++now held to the IP/OP rules — passphrase to change an existing key, and closed
++batches rewritten only when the trainer says so.
++"""
++import pytest
++from sqlalchemy import text
++
++from conftest import make_chart
++from models import Batch, BatchStatus, GradingResult, Specialty
++from test_practice_submission_phase3a import _coder_session, _em_entry, _em_key_payload
++
++PASS = "test-passphrase"
++
++
++def _scored(client, db, spec, number):
++    chart = make_chart(db, specialty=spec.value, chart_number=number)
++    db.commit()
++    assert client.post("/practicelab/em/answer-key",
++                       json=_em_key_payload(chart.id, spec)).status_code == 200
++    session = _coder_session(client, spec, chart.id)
++    r = client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
++                    json={"entries": [_em_entry(chart.id, spec)]})
++    assert r.status_code == 200 and r.json()["results"][0]["total_score"] == 100
++    return chart, session
++
++
++def _score(db, session, chart):
++    db.expire_all()
++    stored = db.execute(text(
++        "SELECT total_score FROM practice_results WHERE session_id=:s AND chart_id=:c"),
++        {"s": session["session_id"], "c": chart.id}).scalar()
++    mirrored = db.query(GradingResult).filter_by(
++        batch_id=session["batch_id"], chart_id=chart.id).one().total_score
++    assert stored == mirrored, "practice_results and grading_results disagree"
++    return stored
++
++
++def _edit(client, chart, spec, **extra):
++    changed = {**_em_key_payload(chart.id, spec), "dx_codes": ["E11.9", "I10", "E78.5"]}
++    return client.post("/practicelab/em/answer-key", json={**changed, **extra})
++
++
++@pytest.mark.parametrize("spec", [Specialty.EM, Specialty.ED_PROFEE], ids=lambda s: s.value)
++def test_editing_the_key_regrades_what_was_already_scored(client, db, spec):
++    chart, session = _scored(client, db, spec, f"EMRG{spec.name}")
++
++    impact = client.get(f"/practicelab/answer-key/{chart.id}/impact").json()
++    assert impact["total_results"] == 1 and impact["closed_batches"] == 0
++
++    r = _edit(client, chart, spec, passphrase=PASS)
++    assert r.status_code == 200, r.text
++    assert r.json()["regraded"] == 1 and r.json()["created"] is False
++    after = _score(db, session, chart)
++    assert after < 100                       # the coder lacks the diagnosis the key now has
++
++    # Same answer as re-grading that one session by hand: the two paths agree.
++    one = client.post(f"/practicelab/practice-sessions/{session['session_id']}/regrade")
++    assert one.status_code == 200, one.text
++    assert _score(db, session, chart) == after
++
++
++def test_changing_an_existing_key_needs_the_passphrase(client, db):
++    chart, session = _scored(client, db, Specialty.EM, "EMRGPASS")
++    for extra in ({}, {"passphrase": "wrong"}):
++        assert _edit(client, chart, Specialty.EM, **extra).status_code == 403
++    dx = db.execute(text("SELECT dx_codes FROM em_answer_keys WHERE chart_id=:c"),
++                    {"c": chart.id}).scalar()
++    assert "E78.5" not in dx                 # refused edits wrote nothing
++    assert _score(db, session, chart) == 100
++
++
++def test_a_closed_batch_is_rewritten_only_when_asked(client, db):
++    chart, session = _scored(client, db, Specialty.EM, "EMRGCLOSED")
++    db.query(Batch).filter(Batch.id == session["batch_id"]).update(
++        {"status": BatchStatus.CLOSED})
++    db.commit()
++
++    held = _edit(client, chart, Specialty.EM, passphrase=PASS)
++    assert held.status_code == 409 and "closed batch" in held.json()["detail"]
++    assert _score(db, session, chart) == 100
++
++    r = _edit(client, chart, Specialty.EM, passphrase=PASS, regrade_closed=True)
++    assert r.status_code == 200 and r.json()["regraded"] == 1
++    assert _score(db, session, chart) < 100
++
++
++def test_creating_a_first_key_still_needs_no_passphrase(client, db):
++    chart = make_chart(db, specialty="E/M", chart_number="EMRGNEW")
++    db.commit()
++    r = client.post("/practicelab/em/answer-key", json=_em_key_payload(chart.id, Specialty.EM))
++    assert r.status_code == 200 and r.json()["created"] is True and r.json()["regraded"] == 0
+diff --git a/backend/tests/test_manual_key_entry_phase2.py b/backend/tests/test_manual_key_entry_phase2.py
+index d609a97..5926956 100644
+--- a/backend/tests/test_manual_key_entry_phase2.py
++++ b/backend/tests/test_manual_key_entry_phase2.py
+@@ -276,8 +276,14 @@ def test_manual_em_key_edit_replaces_the_existing_row(client, db):
+     assert client.post("/practicelab/em/answer-key",
+                        json=_em_payload(chart.id, Specialty.EM)).status_code == 200
+ 
++    # Changing an existing key needs the passphrase, as it does for IP/OP.
++    refused = client.post("/practicelab/em/answer-key",
++                          json=_em_payload(chart.id, Specialty.EM, em_code="99215"))
++    assert refused.status_code == 403
++
+     r = client.post("/practicelab/em/answer-key",
+-                    json=_em_payload(chart.id, Specialty.EM, em_code="99215"))
++                    json={**_em_payload(chart.id, Specialty.EM, em_code="99215"),
++                          "passphrase": PASS})
+     assert r.status_code == 200, r.text
+ 
+     rows = db.execute(text(
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index a41bd07..55e1b46 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -288,8 +288,10 @@ export function downloadAssessmentResponsesXlsx(assessmentId: number) {
+     `Assessment_${assessmentId}_Responses.xlsx`)
+ }
+ 
+-export async function deleteAssessmentSessions(assessmentId: number) {
+-  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`)
++export async function deleteAssessmentSessions(assessmentId: number, passphrase: string, deletedBy: string) {
++  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`, {
++    params: { deleted_by: deletedBy }, ...adminAuth(passphrase),
++  })
+   return data
+ }
+ 
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index c6ad350..427e0f5 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -413,7 +413,10 @@ export async function listEMAnswerKeys(opts: { search?: string; page?: number; p
+ 
+ export async function upsertEMAnswerKey(payload: Record<string, any>) {
+   const { data } = await api.post('/practicelab/em/answer-key', payload)
+-  return data as { status: string; copa_level: string; dr_level: string; risk_level: string }
++  return data as {
++    status: string; copa_level: string; dr_level: string; risk_level: string
++    created: boolean; regraded: number; skipped_closed: number; sessions: number
++  }
+ }
+ 
+ /** One E/M key in full, including the element ticks the list omits. */
+diff --git a/frontend/src/components/KeyImpactNotice.tsx b/frontend/src/components/KeyImpactNotice.tsx
+new file mode 100644
+index 0000000..384fa67
+--- /dev/null
++++ b/frontend/src/components/KeyImpactNotice.tsx
+@@ -0,0 +1,51 @@
++import { AlertTriangle } from 'lucide-react'
++import type { AnswerKeyImpact } from '../api'
++
++/**
++ * What saving a changed answer key will rewrite, shown BEFORE saving.
++ *
++ * Shared by the IP/OP key editor and the E/M key screen, because both now
++ * re-grade the work already scored on the key (E/M from CR-013-Dec) and a
++ * trainer should read the same warning in both places.
++ */
++export function KeyImpactNotice({ impact, regradeClosed, onRegradeClosed }: {
++  impact: AnswerKeyImpact | null
++  regradeClosed: boolean
++  onRegradeClosed: (v: boolean) => void
++}) {
++  if (!impact || impact.total_results === 0) return null
++  return (
++    <div style={{
++      background: impact.blocked ? '#fef2f2' : '#fffbeb',
++      border: `1px solid ${impact.blocked ? '#fecaca' : '#fde68a'}`,
++      borderRadius: 8, padding: '10px 12px', marginBottom: 14, fontSize: 12.5,
++      color: impact.blocked ? '#991b1b' : '#92400e',
++    }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
++        <AlertTriangle size={14} /> This key has already graded work
++      </div>
++      <div>
++        <strong>{impact.total_results}</strong> result(s) across{' '}
++        <strong>{impact.batches.length}</strong> batch(es),{' '}
++        <strong>{impact.coders_affected}</strong> coder(s). Saving re-grades them
++        and the new scores flow straight into reports and analytics.
++      </div>
++      {impact.drg_decisions_preserved > 0 && (
++        <div style={{ marginTop: 4 }}>
++          {impact.drg_decisions_preserved} trainer DRG decision(s) will be preserved.
++        </div>
++      )}
++      {impact.released_to_coders > 0 && (
++        <div style={{ marginTop: 4 }}>
++          ⚠️ {impact.released_to_coders} result(s) were already visible to coders — their score may change.
++        </div>
++      )}
++      {impact.closed_batches > 0 && (
++        <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, cursor: 'pointer', fontWeight: 600 }}>
++          <input type="checkbox" checked={regradeClosed} onChange={e => onRegradeClosed(e.target.checked)} />
++          Also re-grade {impact.closed_batches} closed batch(es) — rewrites closed history
++        </label>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 8f962b8..9834e92 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -22,6 +22,7 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'join-refused': { text: 'Join refused', colour: '#dc2626' },
+   'join-open': { text: 'Joining opened', colour: '#6b7280' },
+   'join-close': { text: 'Joining closed', colour: '#6b7280' },
++  'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index f97d331..5ce41d7 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -94,6 +94,9 @@ export function SessionsView() {
+   const [correcting, setCorrecting] = useState<number | null>(null)
+   const [reason, setReason] = useState('')
+   const [correctionPassphrase, setCorrectionPassphrase] = useState('')
++  const [deleteOpen, setDeleteOpen] = useState(false)
++  const [deletePassphrase, setDeletePassphrase] = useState('')
++  const [deleting, setDeleting] = useState(false)
+   const [saving, setSaving] = useState(false)
+ 
+   async function loadAssessments() {
+@@ -171,16 +174,23 @@ export function SessionsView() {
+ 
+   async function handleDelete() {
+     if (!selectedId) return
+-    if (!confirm('Delete all sessions for this assessment? This cannot be undone if no submissions exist.')) return
++    const passphrase = getPassphrase() || deletePassphrase.trim()
++    if (!passphrase) { toast.error('Enter the trainer passphrase.'); return }
++    setDeleting(true)
+     try {
+-      await deleteAssessmentSessions(selectedId as number)
++      const out = await deleteAssessmentSessions(selectedId as number, passphrase, trainerName())
++      if (deletePassphrase.trim()) rememberPassphrase(deletePassphrase.trim())
+       setSessions([])
+       setSessionTotal(0)
+       setSessionCounts(EMPTY_COUNTS)
+-      toast.success('Sessions deleted')
++      setDeleteOpen(false)
++      setDeletePassphrase('')
++      toast.success(`Deleted ${out.sessions} codes`)
+     } catch (e: unknown) {
+       const err = e as { response?: { data?: { detail?: string } } }
+       toast.error(err?.response?.data?.detail || 'Failed to delete sessions')
++    } finally {
++      setDeleting(false)
+     }
+   }
+ 
+@@ -303,6 +313,12 @@ export function SessionsView() {
+   const inProgress = sessionCounts.in_progress
+   const submitted = sessionCounts.submitted + (sessionCounts.auto_submitted || 0)
+   const selectedAssessment = assessments.find(a => a.id === selectedId) ?? null
++  // Whole-assessment counts from the server, never the loaded page or the
++  // search. "expired" is left out: it also counts codes that lapsed unused,
++  // which may still be deleted — the server decides those, and refuses
++  // anything that was started.
++  const issuedCodes = Object.values(sessionCounts).reduce((a, b) => a + (b || 0), 0)
++  const anyoneStarted = inProgress + submitted > 0
+ 
+   return (
+     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+@@ -352,7 +368,13 @@ export function SessionsView() {
+                     title="The answer key for this assessment">
+                     <Download size={13} /> Answer Key
+                   </button>
+-                  <button style={s.btnDanger} onClick={handleDelete}>
++                  <button
++                    style={anyoneStarted ? { ...s.btnDanger, opacity: 0.45, cursor: 'not-allowed' } : s.btnDanger}
++                    disabled={anyoneStarted}
++                    onClick={() => setDeleteOpen(o => !o)}
++                    title={anyoneStarted
++                      ? 'Someone has already started this assessment, so its codes can no longer be deleted'
++                      : 'Delete every issued code for this assessment'}>
+                     <Trash2 size={13} /> Delete Sessions
+                   </button>
+                 </>
+@@ -360,6 +382,35 @@ export function SessionsView() {
+             </>
+           )}
+         </div>
++        {deleteOpen && !anyoneStarted && (
++          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid #fca5a5', background: '#fef2f2' }}>
++            <div style={{ fontSize: 12, fontWeight: 700, color: '#991b1b' }}>
++              Delete all {issuedCodes} issued codes for this assessment?
++            </div>
++            <div style={{ fontSize: 12, color: '#7f1d1d', marginTop: 4 }}>
++              This cannot be undone. Codes already handed out will stop working.
++            </div>
++            <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' as const }}>
++              {!getPassphrase() && (
++                <input
++                  type="password"
++                  autoComplete="current-password"
++                  value={deletePassphrase}
++                  onChange={e => setDeletePassphrase(e.target.value)}
++                  placeholder="Trainer passphrase"
++                  style={{ width: 220, padding: '7px 10px', borderRadius: 8, border: '1px solid #fca5a5', fontSize: 12 }}
++                />
++              )}
++              <button style={s.btnDanger} onClick={handleDelete}
++                disabled={deleting || (!getPassphrase() && !deletePassphrase.trim())}>
++                <Trash2 size={13} /> {deleting ? 'Deleting…' : 'Delete codes'}
++              </button>
++              <button style={s.btnOutline} onClick={() => { setDeleteOpen(false); setDeletePassphrase('') }}>
++                Cancel
++              </button>
++            </div>
++          </div>
++        )}
+       </div>
+ 
+       {(hasSessions || (selectedId && (search || statusFilter))) && (
+diff --git a/frontend/src/pages/practicelab/AnswerKeyEditor.tsx b/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
+index 75edeb8..8032124 100644
+--- a/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
++++ b/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
+@@ -1,5 +1,5 @@
+ import { useState, useEffect } from 'react'
+-import { X, Plus, Loader, AlertTriangle } from 'lucide-react'
++import { X, Plus, Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import {
+   getAnswerKeyDetail, getAnswerKeyImpact, saveAnswerKeyInline,
+@@ -9,6 +9,7 @@ import { CodeSuggest } from '../../components/CodeSuggest'
+ import { CodeCaption } from '../../components/CodeCaption'
+ import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
+ import { PoaSelect } from '../../components/PoaSelect'
++import { KeyImpactNotice } from '../../components/KeyImpactNotice'
+ import { errorMessage } from '../../api/errors'
+ import { trainerName } from './shared'
+ import styles from './styles'
+@@ -169,40 +170,7 @@ export function AnswerKeyEditor({ chartId, onClose, onSaved }: {
+         </div>
+ 
+         {/* Impact — shown before saving, not after */}
+-        {impact && impact.total_results > 0 && (
+-          <div style={{
+-            background: impact.blocked ? '#fef2f2' : '#fffbeb',
+-            border: `1px solid ${impact.blocked ? '#fecaca' : '#fde68a'}`,
+-            borderRadius: 8, padding: '10px 12px', marginBottom: 14, fontSize: 12.5,
+-            color: impact.blocked ? '#991b1b' : '#92400e',
+-          }}>
+-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
+-              <AlertTriangle size={14} /> This key has already graded work
+-            </div>
+-            <div>
+-              <strong>{impact.total_results}</strong> result(s) across{' '}
+-              <strong>{impact.batches.length}</strong> batch(es),{' '}
+-              <strong>{impact.coders_affected}</strong> coder(s). Saving re-grades them
+-              and the new scores flow straight into reports and analytics.
+-            </div>
+-            {impact.drg_decisions_preserved > 0 && (
+-              <div style={{ marginTop: 4 }}>
+-                {impact.drg_decisions_preserved} trainer DRG decision(s) will be preserved.
+-              </div>
+-            )}
+-            {impact.released_to_coders > 0 && (
+-              <div style={{ marginTop: 4 }}>
+-                ⚠️ {impact.released_to_coders} result(s) were already visible to coders — their score may change.
+-              </div>
+-            )}
+-            {impact.closed_batches > 0 && (
+-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, cursor: 'pointer', fontWeight: 600 }}>
+-                <input type="checkbox" checked={regradeClosed} onChange={e => setRegradeClosed(e.target.checked)} />
+-                Also re-grade {impact.closed_batches} closed batch(es) — rewrites closed history
+-              </label>
+-            )}
+-          </div>
+-        )}
++        <KeyImpactNotice impact={impact} regradeClosed={regradeClosed} onRegradeClosed={setRegradeClosed} />
+ 
+         {/* ED Single Path levels */}
+         {detail.single_path && (
+diff --git a/frontend/src/pages/practicelab/EMAnswerKeysView.tsx b/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
+index d0be569..a1743d8 100644
+--- a/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
++++ b/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
+@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
+ import { Download, Plus, Trash2, Pencil, ChevronDown, ChevronUp, CheckCircle, Upload } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { listEMAnswerKeys, upsertEMAnswerKey, deleteEMAnswerKey, getEMAnswerKey, downloadEMAnswerKeyTemplate, uploadEMAnswerKeys } from '../../api'
+-import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys } from '../../api'
++import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys, getAnswerKeyImpact, type AnswerKeyImpact } from '../../api'
++import { KeyImpactNotice } from '../../components/KeyImpactNotice'
+ import { CodeSuggest } from '../../components/CodeSuggest'
+ import { CodeCaption } from '../../components/CodeCaption'
+ import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
+@@ -126,6 +127,13 @@ export function EMAnswerKeysView() {
+   const [chartResults, setChartResults] = useState<any[]>([])
+   const [selectedChart, setSelectedChart] = useState<any>(null)
+   const [saving, setSaving] = useState(false)
++  // Whether the chosen chart already has an E/M key, and what changing it
++  // would re-grade. Changing one needs the passphrase (CR-013-Dec); a first
++  // key does not, the same rule as IP/OP.
++  const [keyExists, setKeyExists] = useState(false)
++  const [impact, setImpact] = useState<AnswerKeyImpact | null>(null)
++  const [keyPassphrase, setKeyPassphrase] = useState('')
++  const [regradeClosed, setRegradeClosed] = useState(false)
+   const [deleteDialog, setDeleteDialog] = useState<{ chartId: number; chartNumber: string } | null>(null)
+   const [deletePassphrase, setDeletePassphrase] = useState('')
+   const [deleting, setDeleting] = useState(false)
+@@ -230,6 +238,27 @@ export function EMAnswerKeysView() {
+     if (!steps.some(s => s.key === expandedSection)) setExpandedSection(steps[0].key)
+   }, [category])
+ 
++  // Every way of choosing a chart — Edit on a row, the chart search, the
++  // missing-keys list — lands here, so the check cannot be skipped by one.
++  const selectedChartId = selectedChart?.id as number | undefined
++  useEffect(() => {
++    setKeyPassphrase(''); setRegradeClosed(false); setImpact(null); setKeyExists(false)
++    if (!selectedChartId) return
++    let alive = true
++    ;(async () => {
++      try {
++        await getEMAnswerKey(selectedChartId)
++        if (!alive) return
++        setKeyExists(true)
++        const i = await getAnswerKeyImpact(selectedChartId)
++        if (alive) setImpact(i)
++      } catch {
++        /* 404: no key yet, so this save creates one */
++      }
++    })()
++    return () => { alive = false }
++  }, [selectedChartId])
++
+   /**
+    * Open an existing key for editing.
+    *
+@@ -288,6 +317,9 @@ export function EMAnswerKeysView() {
+   async function handleSave() {
+     if (!selectedChart) { toast.error('Select a chart first'); return }
+     if (!form.em_code) { toast.error('E/M code is required'); return }
++    if (keyExists && !keyPassphrase.trim()) {
++      toast.error('Editing an existing key requires the master passphrase'); return
++    }
+     setSaving(true)
+     try {
+       const payload = {
+@@ -316,9 +348,14 @@ export function EMAnswerKeysView() {
+         critical_care_minutes: category === 'critical_care' && form.critical_care_minutes
+           ? parseInt(form.critical_care_minutes, 10) : null,
+         entered_by: trainerName(),
++        passphrase: keyPassphrase,
++        regrade_closed: regradeClosed,
+       }
+       const res = await upsertEMAnswerKey(payload)
+-      toast.success(`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`)
++      const bits = [`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`]
++      if (res.regraded) bits.push(`${res.regraded} result(s) re-graded`)
++      if (res.skipped_closed) bits.push(`${res.skipped_closed} left untouched in closed batches`)
++      toast.success(bits.join(' · '))
+       setShowForm(false)
+       setForm(emptyForm())
+       setSelectedChart(null)
+@@ -329,7 +366,17 @@ export function EMAnswerKeysView() {
+       setChartSearch('')
+       setChartResults([])
+       loadList()
+-    } catch (e) { toast.error(errorMessage(e, 'Save failed')) }
++    } catch (e: any) {
++      if (e?.response?.status === 409) {
++        // Closed batches would be rewritten — make it an explicit second choice
++        setRegradeClosed(true)
++        toast((e.response.data?.detail || 'Closed batches used this key.') +
++              '  Tick the closed-batch box and save again if you intend to.',
++              { duration: 10000, icon: '⚠️' })
++      } else {
++        toast.error(errorMessage(e, 'Save failed'))
++      }
++    }
+     finally { setSaving(false) }
+   }
+ 
+@@ -835,11 +882,22 @@ export function EMAnswerKeysView() {
+             </div>
+           )}
+ 
++          {/* Changing an existing key: what it re-grades, and the same gate as IP/OP */}
++          {keyExists && (
++            <div style={{ marginTop: 16 }}>
++              <KeyImpactNotice impact={impact} regradeClosed={regradeClosed} onRegradeClosed={setRegradeClosed} />
++              <div style={{ fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>Master passphrase</div>
++              <input type="password" autoComplete="new-password" style={{ ...styles.input, maxWidth: 320 }}
++                placeholder="Required to change an existing key"
++                value={keyPassphrase} onChange={e => setKeyPassphrase(e.target.value)} />
++            </div>
++          )}
++
+           {/* Form actions */}
+           <div style={{ display: 'flex', gap: 10, marginTop: 16, paddingTop: 16, borderTop: '1px solid #e5e7eb' }}>
+             <button style={saving ? { ...styles.primaryBtn, opacity: 0.6 } : styles.primaryBtn}
+               onClick={handleSave} disabled={saving}>
+-              <CheckCircle size={14} /> {saving ? 'Saving...' : 'Save Answer Key'}
++              <CheckCircle size={14} /> {saving ? 'Saving...' : keyExists ? 'Save & re-grade' : 'Save Answer Key'}
+             </button>
+             <button style={styles.outlineBtn} onClick={() => { setShowForm(false); setForm(emptyForm()); setSelectedChart(null); setChartSearch(''); setChartResults([]) }}>
+               Cancel
+-- 
+2.43.0
+

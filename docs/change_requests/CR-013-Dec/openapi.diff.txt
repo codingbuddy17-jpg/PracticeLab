@@ -1,0 +1,21 @@
+DELETE /assessment/{assessment_id}/sessions
+  + query  passphrase   (string)  — required; may instead arrive as the X-Admin-Passphrase header
+  + query  deleted_by   (string, default "Trainer") — recorded in the access activity list
+  responses
+  + 403  passphrase missing or wrong
+  ~ 409  now also when anyone has STARTED (not only when someone has submitted)
+  ~ 200  {"deleted": true, "sessions": <count deleted>}   (was {"deleted": true})
+
+POST /practicelab/em/answer-key            (body: EMAnswerKeyPayload)
+  + body   passphrase      (string, default "")   — required when the chart already has an E/M key
+  + body   regrade_closed  (bool, default false)  — re-grade closed batches too
+  responses
+  + 404  chart not found
+  + 403  editing an existing key without the passphrase
+  + 409  closed batches used this key and regrade_closed is false
+  ~ 200  adds: saved, created, regraded, skipped_closed, sessions
+
+Hand-written: these routes return plain dicts, so the generated OpenAPI diff
+cannot see the response fields.
+
+No schema change.

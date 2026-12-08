@@ -1,0 +1,393 @@
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index a41bd07..55e1b46 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -288,8 +288,10 @@ export function downloadAssessmentResponsesXlsx(assessmentId: number) {
+     `Assessment_${assessmentId}_Responses.xlsx`)
+ }
+ 
+-export async function deleteAssessmentSessions(assessmentId: number) {
+-  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`)
++export async function deleteAssessmentSessions(assessmentId: number, passphrase: string, deletedBy: string) {
++  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`, {
++    params: { deleted_by: deletedBy }, ...adminAuth(passphrase),
++  })
+   return data
+ }
+ 
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index c6ad350..427e0f5 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -413,7 +413,10 @@ export async function listEMAnswerKeys(opts: { search?: string; page?: number; p
+ 
+ export async function upsertEMAnswerKey(payload: Record<string, any>) {
+   const { data } = await api.post('/practicelab/em/answer-key', payload)
+-  return data as { status: string; copa_level: string; dr_level: string; risk_level: string }
++  return data as {
++    status: string; copa_level: string; dr_level: string; risk_level: string
++    created: boolean; regraded: number; skipped_closed: number; sessions: number
++  }
+ }
+ 
+ /** One E/M key in full, including the element ticks the list omits. */
+diff --git a/frontend/src/components/KeyImpactNotice.tsx b/frontend/src/components/KeyImpactNotice.tsx
+new file mode 100644
+index 0000000..384fa67
+--- /dev/null
++++ b/frontend/src/components/KeyImpactNotice.tsx
+@@ -0,0 +1,51 @@
++import { AlertTriangle } from 'lucide-react'
++import type { AnswerKeyImpact } from '../api'
++
++/**
++ * What saving a changed answer key will rewrite, shown BEFORE saving.
++ *
++ * Shared by the IP/OP key editor and the E/M key screen, because both now
++ * re-grade the work already scored on the key (E/M from CR-013-Dec) and a
++ * trainer should read the same warning in both places.
++ */
++export function KeyImpactNotice({ impact, regradeClosed, onRegradeClosed }: {
++  impact: AnswerKeyImpact | null
++  regradeClosed: boolean
++  onRegradeClosed: (v: boolean) => void
++}) {
++  if (!impact || impact.total_results === 0) return null
++  return (
++    <div style={{
++      background: impact.blocked ? '#fef2f2' : '#fffbeb',
++      border: `1px solid ${impact.blocked ? '#fecaca' : '#fde68a'}`,
++      borderRadius: 8, padding: '10px 12px', marginBottom: 14, fontSize: 12.5,
++      color: impact.blocked ? '#991b1b' : '#92400e',
++    }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
++        <AlertTriangle size={14} /> This key has already graded work
++      </div>
++      <div>
++        <strong>{impact.total_results}</strong> result(s) across{' '}
++        <strong>{impact.batches.length}</strong> batch(es),{' '}
++        <strong>{impact.coders_affected}</strong> coder(s). Saving re-grades them
++        and the new scores flow straight into reports and analytics.
++      </div>
++      {impact.drg_decisions_preserved > 0 && (
++        <div style={{ marginTop: 4 }}>
++          {impact.drg_decisions_preserved} trainer DRG decision(s) will be preserved.
++        </div>
++      )}
++      {impact.released_to_coders > 0 && (
++        <div style={{ marginTop: 4 }}>
++          ⚠️ {impact.released_to_coders} result(s) were already visible to coders — their score may change.
++        </div>
++      )}
++      {impact.closed_batches > 0 && (
++        <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, cursor: 'pointer', fontWeight: 600 }}>
++          <input type="checkbox" checked={regradeClosed} onChange={e => onRegradeClosed(e.target.checked)} />
++          Also re-grade {impact.closed_batches} closed batch(es) — rewrites closed history
++        </label>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 8f962b8..9834e92 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -22,6 +22,7 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'join-refused': { text: 'Join refused', colour: '#dc2626' },
+   'join-open': { text: 'Joining opened', colour: '#6b7280' },
+   'join-close': { text: 'Joining closed', colour: '#6b7280' },
++  'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index f97d331..5ce41d7 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -94,6 +94,9 @@ export function SessionsView() {
+   const [correcting, setCorrecting] = useState<number | null>(null)
+   const [reason, setReason] = useState('')
+   const [correctionPassphrase, setCorrectionPassphrase] = useState('')
++  const [deleteOpen, setDeleteOpen] = useState(false)
++  const [deletePassphrase, setDeletePassphrase] = useState('')
++  const [deleting, setDeleting] = useState(false)
+   const [saving, setSaving] = useState(false)
+ 
+   async function loadAssessments() {
+@@ -171,16 +174,23 @@ export function SessionsView() {
+ 
+   async function handleDelete() {
+     if (!selectedId) return
+-    if (!confirm('Delete all sessions for this assessment? This cannot be undone if no submissions exist.')) return
++    const passphrase = getPassphrase() || deletePassphrase.trim()
++    if (!passphrase) { toast.error('Enter the trainer passphrase.'); return }
++    setDeleting(true)
+     try {
+-      await deleteAssessmentSessions(selectedId as number)
++      const out = await deleteAssessmentSessions(selectedId as number, passphrase, trainerName())
++      if (deletePassphrase.trim()) rememberPassphrase(deletePassphrase.trim())
+       setSessions([])
+       setSessionTotal(0)
+       setSessionCounts(EMPTY_COUNTS)
+-      toast.success('Sessions deleted')
++      setDeleteOpen(false)
++      setDeletePassphrase('')
++      toast.success(`Deleted ${out.sessions} codes`)
+     } catch (e: unknown) {
+       const err = e as { response?: { data?: { detail?: string } } }
+       toast.error(err?.response?.data?.detail || 'Failed to delete sessions')
++    } finally {
++      setDeleting(false)
+     }
+   }
+ 
+@@ -303,6 +313,12 @@ export function SessionsView() {
+   const inProgress = sessionCounts.in_progress
+   const submitted = sessionCounts.submitted + (sessionCounts.auto_submitted || 0)
+   const selectedAssessment = assessments.find(a => a.id === selectedId) ?? null
++  // Whole-assessment counts from the server, never the loaded page or the
++  // search. "expired" is left out: it also counts codes that lapsed unused,
++  // which may still be deleted — the server decides those, and refuses
++  // anything that was started.
++  const issuedCodes = Object.values(sessionCounts).reduce((a, b) => a + (b || 0), 0)
++  const anyoneStarted = inProgress + submitted > 0
+ 
+   return (
+     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+@@ -352,7 +368,13 @@ export function SessionsView() {
+                     title="The answer key for this assessment">
+                     <Download size={13} /> Answer Key
+                   </button>
+-                  <button style={s.btnDanger} onClick={handleDelete}>
++                  <button
++                    style={anyoneStarted ? { ...s.btnDanger, opacity: 0.45, cursor: 'not-allowed' } : s.btnDanger}
++                    disabled={anyoneStarted}
++                    onClick={() => setDeleteOpen(o => !o)}
++                    title={anyoneStarted
++                      ? 'Someone has already started this assessment, so its codes can no longer be deleted'
++                      : 'Delete every issued code for this assessment'}>
+                     <Trash2 size={13} /> Delete Sessions
+                   </button>
+                 </>
+@@ -360,6 +382,35 @@ export function SessionsView() {
+             </>
+           )}
+         </div>
++        {deleteOpen && !anyoneStarted && (
++          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid #fca5a5', background: '#fef2f2' }}>
++            <div style={{ fontSize: 12, fontWeight: 700, color: '#991b1b' }}>
++              Delete all {issuedCodes} issued codes for this assessment?
++            </div>
++            <div style={{ fontSize: 12, color: '#7f1d1d', marginTop: 4 }}>
++              This cannot be undone. Codes already handed out will stop working.
++            </div>
++            <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' as const }}>
++              {!getPassphrase() && (
++                <input
++                  type="password"
++                  autoComplete="current-password"
++                  value={deletePassphrase}
++                  onChange={e => setDeletePassphrase(e.target.value)}
++                  placeholder="Trainer passphrase"
++                  style={{ width: 220, padding: '7px 10px', borderRadius: 8, border: '1px solid #fca5a5', fontSize: 12 }}
++                />
++              )}
++              <button style={s.btnDanger} onClick={handleDelete}
++                disabled={deleting || (!getPassphrase() && !deletePassphrase.trim())}>
++                <Trash2 size={13} /> {deleting ? 'Deleting…' : 'Delete codes'}
++              </button>
++              <button style={s.btnOutline} onClick={() => { setDeleteOpen(false); setDeletePassphrase('') }}>
++                Cancel
++              </button>
++            </div>
++          </div>
++        )}
+       </div>
+ 
+       {(hasSessions || (selectedId && (search || statusFilter))) && (
+diff --git a/frontend/src/pages/practicelab/AnswerKeyEditor.tsx b/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
+index 75edeb8..8032124 100644
+--- a/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
++++ b/frontend/src/pages/practicelab/AnswerKeyEditor.tsx
+@@ -1,5 +1,5 @@
+ import { useState, useEffect } from 'react'
+-import { X, Plus, Loader, AlertTriangle } from 'lucide-react'
++import { X, Plus, Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import {
+   getAnswerKeyDetail, getAnswerKeyImpact, saveAnswerKeyInline,
+@@ -9,6 +9,7 @@ import { CodeSuggest } from '../../components/CodeSuggest'
+ import { CodeCaption } from '../../components/CodeCaption'
+ import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
+ import { PoaSelect } from '../../components/PoaSelect'
++import { KeyImpactNotice } from '../../components/KeyImpactNotice'
+ import { errorMessage } from '../../api/errors'
+ import { trainerName } from './shared'
+ import styles from './styles'
+@@ -169,40 +170,7 @@ export function AnswerKeyEditor({ chartId, onClose, onSaved }: {
+         </div>
+ 
+         {/* Impact — shown before saving, not after */}
+-        {impact && impact.total_results > 0 && (
+-          <div style={{
+-            background: impact.blocked ? '#fef2f2' : '#fffbeb',
+-            border: `1px solid ${impact.blocked ? '#fecaca' : '#fde68a'}`,
+-            borderRadius: 8, padding: '10px 12px', marginBottom: 14, fontSize: 12.5,
+-            color: impact.blocked ? '#991b1b' : '#92400e',
+-          }}>
+-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
+-              <AlertTriangle size={14} /> This key has already graded work
+-            </div>
+-            <div>
+-              <strong>{impact.total_results}</strong> result(s) across{' '}
+-              <strong>{impact.batches.length}</strong> batch(es),{' '}
+-              <strong>{impact.coders_affected}</strong> coder(s). Saving re-grades them
+-              and the new scores flow straight into reports and analytics.
+-            </div>
+-            {impact.drg_decisions_preserved > 0 && (
+-              <div style={{ marginTop: 4 }}>
+-                {impact.drg_decisions_preserved} trainer DRG decision(s) will be preserved.
+-              </div>
+-            )}
+-            {impact.released_to_coders > 0 && (
+-              <div style={{ marginTop: 4 }}>
+-                ⚠️ {impact.released_to_coders} result(s) were already visible to coders — their score may change.
+-              </div>
+-            )}
+-            {impact.closed_batches > 0 && (
+-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, cursor: 'pointer', fontWeight: 600 }}>
+-                <input type="checkbox" checked={regradeClosed} onChange={e => setRegradeClosed(e.target.checked)} />
+-                Also re-grade {impact.closed_batches} closed batch(es) — rewrites closed history
+-              </label>
+-            )}
+-          </div>
+-        )}
++        <KeyImpactNotice impact={impact} regradeClosed={regradeClosed} onRegradeClosed={setRegradeClosed} />
+ 
+         {/* ED Single Path levels */}
+         {detail.single_path && (
+diff --git a/frontend/src/pages/practicelab/EMAnswerKeysView.tsx b/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
+index d0be569..a1743d8 100644
+--- a/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
++++ b/frontend/src/pages/practicelab/EMAnswerKeysView.tsx
+@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
+ import { Download, Plus, Trash2, Pencil, ChevronDown, ChevronUp, CheckCircle, Upload } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { listEMAnswerKeys, upsertEMAnswerKey, deleteEMAnswerKey, getEMAnswerKey, downloadEMAnswerKeyTemplate, uploadEMAnswerKeys } from '../../api'
+-import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys } from '../../api'
++import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys, getAnswerKeyImpact, type AnswerKeyImpact } from '../../api'
++import { KeyImpactNotice } from '../../components/KeyImpactNotice'
+ import { CodeSuggest } from '../../components/CodeSuggest'
+ import { CodeCaption } from '../../components/CodeCaption'
+ import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
+@@ -126,6 +127,13 @@ export function EMAnswerKeysView() {
+   const [chartResults, setChartResults] = useState<any[]>([])
+   const [selectedChart, setSelectedChart] = useState<any>(null)
+   const [saving, setSaving] = useState(false)
++  // Whether the chosen chart already has an E/M key, and what changing it
++  // would re-grade. Changing one needs the passphrase (CR-013-Dec); a first
++  // key does not, the same rule as IP/OP.
++  const [keyExists, setKeyExists] = useState(false)
++  const [impact, setImpact] = useState<AnswerKeyImpact | null>(null)
++  const [keyPassphrase, setKeyPassphrase] = useState('')
++  const [regradeClosed, setRegradeClosed] = useState(false)
+   const [deleteDialog, setDeleteDialog] = useState<{ chartId: number; chartNumber: string } | null>(null)
+   const [deletePassphrase, setDeletePassphrase] = useState('')
+   const [deleting, setDeleting] = useState(false)
+@@ -230,6 +238,27 @@ export function EMAnswerKeysView() {
+     if (!steps.some(s => s.key === expandedSection)) setExpandedSection(steps[0].key)
+   }, [category])
+ 
++  // Every way of choosing a chart — Edit on a row, the chart search, the
++  // missing-keys list — lands here, so the check cannot be skipped by one.
++  const selectedChartId = selectedChart?.id as number | undefined
++  useEffect(() => {
++    setKeyPassphrase(''); setRegradeClosed(false); setImpact(null); setKeyExists(false)
++    if (!selectedChartId) return
++    let alive = true
++    ;(async () => {
++      try {
++        await getEMAnswerKey(selectedChartId)
++        if (!alive) return
++        setKeyExists(true)
++        const i = await getAnswerKeyImpact(selectedChartId)
++        if (alive) setImpact(i)
++      } catch {
++        /* 404: no key yet, so this save creates one */
++      }
++    })()
++    return () => { alive = false }
++  }, [selectedChartId])
++
+   /**
+    * Open an existing key for editing.
+    *
+@@ -288,6 +317,9 @@ export function EMAnswerKeysView() {
+   async function handleSave() {
+     if (!selectedChart) { toast.error('Select a chart first'); return }
+     if (!form.em_code) { toast.error('E/M code is required'); return }
++    if (keyExists && !keyPassphrase.trim()) {
++      toast.error('Editing an existing key requires the master passphrase'); return
++    }
+     setSaving(true)
+     try {
+       const payload = {
+@@ -316,9 +348,14 @@ export function EMAnswerKeysView() {
+         critical_care_minutes: category === 'critical_care' && form.critical_care_minutes
+           ? parseInt(form.critical_care_minutes, 10) : null,
+         entered_by: trainerName(),
++        passphrase: keyPassphrase,
++        regrade_closed: regradeClosed,
+       }
+       const res = await upsertEMAnswerKey(payload)
+-      toast.success(`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`)
++      const bits = [`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`]
++      if (res.regraded) bits.push(`${res.regraded} result(s) re-graded`)
++      if (res.skipped_closed) bits.push(`${res.skipped_closed} left untouched in closed batches`)
++      toast.success(bits.join(' · '))
+       setShowForm(false)
+       setForm(emptyForm())
+       setSelectedChart(null)
+@@ -329,7 +366,17 @@ export function EMAnswerKeysView() {
+       setChartSearch('')
+       setChartResults([])
+       loadList()
+-    } catch (e) { toast.error(errorMessage(e, 'Save failed')) }
++    } catch (e: any) {
++      if (e?.response?.status === 409) {
++        // Closed batches would be rewritten — make it an explicit second choice
++        setRegradeClosed(true)
++        toast((e.response.data?.detail || 'Closed batches used this key.') +
++              '  Tick the closed-batch box and save again if you intend to.',
++              { duration: 10000, icon: '⚠️' })
++      } else {
++        toast.error(errorMessage(e, 'Save failed'))
++      }
++    }
+     finally { setSaving(false) }
+   }
+ 
+@@ -835,11 +882,22 @@ export function EMAnswerKeysView() {
+             </div>
+           )}
+ 
++          {/* Changing an existing key: what it re-grades, and the same gate as IP/OP */}
++          {keyExists && (
++            <div style={{ marginTop: 16 }}>
++              <KeyImpactNotice impact={impact} regradeClosed={regradeClosed} onRegradeClosed={setRegradeClosed} />
++              <div style={{ fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>Master passphrase</div>
++              <input type="password" autoComplete="new-password" style={{ ...styles.input, maxWidth: 320 }}
++                placeholder="Required to change an existing key"
++                value={keyPassphrase} onChange={e => setKeyPassphrase(e.target.value)} />
++            </div>
++          )}
++
+           {/* Form actions */}
+           <div style={{ display: 'flex', gap: 10, marginTop: 16, paddingTop: 16, borderTop: '1px solid #e5e7eb' }}>
+             <button style={saving ? { ...styles.primaryBtn, opacity: 0.6 } : styles.primaryBtn}
+               onClick={handleSave} disabled={saving}>
+-              <CheckCircle size={14} /> {saving ? 'Saving...' : 'Save Answer Key'}
++              <CheckCircle size={14} /> {saving ? 'Saving...' : keyExists ? 'Save & re-grade' : 'Save Answer Key'}
+             </button>
+             <button style={styles.outlineBtn} onClick={() => { setShowForm(false); setForm(emptyForm()); setSelectedChart(null); setChartSearch(''); setChartResults([]) }}>
+               Cancel
