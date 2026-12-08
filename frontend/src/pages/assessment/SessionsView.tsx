@@ -45,6 +45,9 @@ interface ReviewQuestion {
   override_by: string | null
   override_at: string | null
   answered: boolean
+  /** Voided for the whole assessment after the sitting: shown, never counted. */
+  voided?: boolean
+  key_corrected?: boolean
 }
 interface ReviewData {
   coder_name: string
@@ -509,9 +512,9 @@ export function SessionsView() {
                 {/* Questions */}
                 <div style={{ padding: '16px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
                   {reviewData.questions.map((q, qi) => (
-                    <div key={qi} style={{ border: `1.5px solid ${q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
+                    <div key={qi} style={{ border: `1.5px solid ${q.voided ? '#e5e7eb' : q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
                       {/* Q header */}
-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.voided ? '#fafafa' : q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
                         <span style={{ fontWeight: 800, fontSize: 12, color: '#6b7280', minWidth: 28 }}>Q{qi + 1}</span>
                         <div style={{ flex: 1 }}>
                           <div style={{ fontSize: 13, fontWeight: 600, color: '#111', lineHeight: 1.5 }}>{q.question_text}</div>
@@ -522,7 +525,15 @@ export function SessionsView() {
                           </div>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {q.answered ? (
+                          {q.key_corrected && (
+                            <span title="The answer key was corrected after this paper was sat; it is graded on the corrected key."
+                              style={{ fontSize: 10, fontWeight: 800, color: '#7c3aed', background: '#ede9fe', borderRadius: 20, padding: '2px 8px' }}>
+                              KEY CORRECTED
+                            </span>
+                          )}
+                          {q.voided ? (
+                            <span style={{ fontSize: 12, color: '#6b7280', fontWeight: 700 }}>Voided, not scored</span>
+                          ) : q.answered ? (
                             q.is_correct
                               ? <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#15803d' }}><CheckCircle size={14} /> Correct</span>
                               : <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#dc2626' }}><XCircle size={14} /> Wrong</span>
@@ -535,7 +546,7 @@ export function SessionsView() {
                               CORRECTED
                             </span>
                           )}
-                          {q.answered && (
+                          {q.answered && !q.voided && (
                             <button
                               onClick={() => { setCorrecting(correcting === qi ? null : qi); setReason(q.override_reason || '') }}
                               style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', padding: 0 }}>

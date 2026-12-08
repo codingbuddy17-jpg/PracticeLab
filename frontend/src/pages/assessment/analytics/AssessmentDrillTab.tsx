@@ -1,7 +1,10 @@
 import { useState, useEffect, useMemo } from 'react'
 import toast from 'react-hot-toast'
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Cell } from 'recharts'
-import { getAssessmentAnalyticsByAssessment, listAssessmentHistory } from '../../../api'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+import { getAssessmentAnalyticsByAssessment, getAssessmentQuestionSummary, listAssessmentHistory, QuestionSummaryRow } from '../../../api'
+import { errorMessage } from '../../../api/errors'
+import { QuestionDetail, VOIDED_BADGE, REKEY_BADGE } from './QuestionDetail'
 import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle } from './helpers'
 import { usePagination } from '../../../components/Paginator'
 
@@ -12,6 +15,8 @@ export function AssessmentDrillTab() {
   const [loading, setLoading] = useState(false)
   const [listLoading, setListLoading] = useState(true)
   const [assessmentQuery, setAssessmentQuery] = useState('')
+  // Bumped after a question's key is corrected, so the figures reload.
+  const [reloadKey, setReloadKey] = useState(0)
 
   const filteredAssessments = useMemo(() => {
     const q = assessmentQuery.trim().toLowerCase()
@@ -36,13 +41,14 @@ export function AssessmentDrillTab() {
 
   useEffect(() => {
     if (selectedId == null) return
-    setLoading(true)
-    setData(null)
+    // A reload after a key change keeps the screen in place rather than
+    // blanking it, so the trainer stays on the question they just changed.
+    if (!reloadKey) { setLoading(true); setData(null) }
     getAssessmentAnalyticsByAssessment(selectedId)
       .then(setData)
       .catch(() => toast.error('Failed to load assessment analytics'))
       .finally(() => setLoading(false))
-  }, [selectedId])
+  }, [selectedId, reloadKey])
 
   return (
     <div>
@@ -61,7 +67,7 @@ export function AssessmentDrillTab() {
             <select
               style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #e5e7eb', fontSize: 13, background: 'white', cursor: 'pointer', minWidth: 300 }}
               value={selectedId ?? ''}
-              onChange={(e) => setSelectedId(e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => { setReloadKey(0); setSelectedId(e.target.value ? Number(e.target.value) : null) }}
             >
               <option value="">— Choose an assessment —</option>
               {filteredAssessments.map((a: any) => (
@@ -80,7 +86,7 @@ export function AssessmentDrillTab() {
       {loading && <LoadingSpinner />}
       {!loading && selectedId && !data && <EmptyState message="No data found for this assessment." />}
       {!loading && !selectedId && <EmptyState message="Select an assessment above to see detailed analytics." />}
-      {data && !loading && <AssessmentDrillContent data={data} />}
+      {data && !loading && <AssessmentDrillContent data={data} onChanged={() => setReloadKey(k => k + 1)} />}
     </div>
   )
 }
@@ -156,8 +162,36 @@ function CoderResultsTable({ rows, passThreshold }: { rows: any[]; passThreshold
   )
 }
 
-function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+function QuestionAccuracyTable({ rows, assessmentId, onChanged }: {
+  rows: any[]; assessmentId: number; onChanged: () => void
+}) {
   const [query, setQuery] = useState('')
+  // Who answered what, loaded once on the first question opened.
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [summary, setSummary] = useState<Record<string, QuestionSummaryRow> | null>(null)
+  const [summaryLoading, setSummaryLoading] = useState(false)
+
+  async function loadSummary() {
+    setSummaryLoading(true)
+    try {
+      const qs = await getAssessmentQuestionSummary(assessmentId)
+      setSummary(Object.fromEntries(qs.map(q => [q.question_id, q])))
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not load who answered what'))
+    } finally { setSummaryLoading(false) }
+  }
+
+  function toggle(qid: string) {
+    const next = openId === qid ? null : qid
+    setOpenId(next)
+    if (next && !summary && !summaryLoading) loadSummary()
+  }
+
+  function changed() {
+    setSummary(null)
+    loadSummary()
+    onChanged()
+  }
   const [topic, setTopic] = useState('')
   const [difficulty, setDifficulty] = useState('')
   const [missedOnly, setMissedOnly] = useState(false)
@@ -207,11 +241,17 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
             </tr>
           </thead>
           <tbody>
-            {pageData.map((q: any, i: number) => (
-              <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
+            {pageData.map((q: any) => [
+              <tr key={q.question_id} onClick={() => toggle(q.question_id)}
+                style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer', background: openId === q.question_id ? '#faf5ff' : undefined }}>
                 <td style={{ padding: '9px 12px', minWidth: 320 }}>
-                  <div style={{ fontWeight: 600, color: '#111', fontSize: 12 }}>{q.question_id}</div>
-                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4 }}>{q.question_text}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#111', fontSize: 12 }}>
+                    {openId === q.question_id ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    {q.question_id}
+                    {q.voided && <span style={VOIDED_BADGE}>VOIDED</span>}
+                    {q.key_corrected && <span style={REKEY_BADGE}>KEY CORRECTED</span>}
+                  </div>
+                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4, paddingLeft: 19 }}>{q.question_text}</div>
                 </td>
                 <td style={{ padding: '9px 12px', color: '#374151', fontSize: 12 }}>{q.topic}</td>
                 <td style={{ padding: '9px 12px' }}><DiffBadge diff={q.difficulty} /></td>
@@ -228,8 +268,19 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
                   </div>
                 </td>
                 <td style={{ padding: '9px 12px', color: '#6b7280', fontSize: 12 }}>{q.correct}/{q.total}</td>
-              </tr>
-            ))}
+              </tr>,
+              openId === q.question_id && (
+                <tr key={`${q.question_id}-detail`}>
+                  <td colSpan={5} style={{ padding: 0 }}>
+                    {summary && summary[q.question_id] ? (
+                      <QuestionDetail assessmentId={assessmentId} q={summary[q.question_id]} onChanged={changed} />
+                    ) : (
+                      <div style={{ padding: '12px 16px', fontSize: 12, color: '#9ca3af' }}>Loading…</div>
+                    )}
+                  </td>
+                </tr>
+              ),
+            ])}
           </tbody>
         </table>
         {filteredRows.length === 0 && <EmptyState message="No questions match the current filters." />}
@@ -239,7 +290,7 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
   )
 }
 
-function AssessmentDrillContent({ data }: { data: any }) {
+function AssessmentDrillContent({ data, onChanged }: { data: any; onChanged: () => void }) {
   const statusCounts = data.status_counts || {}
   return (
     <div>
@@ -354,7 +405,10 @@ function AssessmentDrillContent({ data }: { data: any }) {
 
       {data.question_accuracy && data.question_accuracy.length > 0 && (
         <Panel title="Question Accuracy (Most-Missed First)">
-          <QuestionAccuracyTable rows={data.question_accuracy} />
+          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>
+            Open a question to see who answered it right or wrong, and to correct its key or void it.
+          </div>
+          <QuestionAccuracyTable rows={data.question_accuracy} assessmentId={data.assessment_id} onChanged={onChanged} />
         </Panel>
       )}
     </div>

@@ -476,6 +476,10 @@ def _run_migrations():
     _add_col("assessment_responses", "override_reason", "TEXT")
     _add_col("assessment_responses", "override_by", "VARCHAR(100)")
     _add_col("assessment_responses", "override_at", "TIMESTAMP")
+    # A question voided on a paper after it was sat drops out of every score
+    # and figure for that paper (CR-005-Dec).
+    _add_col("assessment_responses", "voided",
+             "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
 
     _run(f"""CREATE TABLE IF NOT EXISTS assessment_results (
         id INTEGER PRIMARY KEY,

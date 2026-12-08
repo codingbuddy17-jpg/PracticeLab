@@ -87,7 +87,13 @@ def _questions_for_session(session: AssessmentSession, db: Session):
 # paper, and telling a coder mid-question that this one is "Hard" invites them
 # to second-guess an answer they had right — it grades their nerve rather than
 # their coding.
-_TRAINER_ONLY_FIELDS = {"correct_answer", "difficulty"}
+#
+# A key corrected after generation leaves its history on the frozen paper
+# (services/assessment_rekey): the old and new answers in words, and the
+# original letter. A coder still sitting the paper must receive none of it —
+# rekey_history names the right answer outright.
+_TRAINER_ONLY_FIELDS = {"correct_answer", "difficulty", "original_correct_answer",
+                        "rekey_history", "voided", "void_history"}
 
 
 def _strip_answers(questions: list) -> list:

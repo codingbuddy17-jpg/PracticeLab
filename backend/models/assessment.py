@@ -224,6 +224,11 @@ class AssessmentResponse(Base):
     override_by = Column(String(100), nullable=True)
     override_at = Column(DateTime(timezone=True), nullable=True)
     answered_at = Column(DateTime(timezone=True), nullable=True)
+    # The question was voided for this paper after the fact (a broken or
+    # ambiguous question): it no longer counts for anyone, right or wrong, so
+    # it leaves both the score and every accuracy figure. The answer itself is
+    # kept, and un-voiding restores it exactly. Set by services/assessment_rekey.
+    voided = Column(Boolean, nullable=False, default=False)
 
     session = relationship("AssessmentSession", back_populates="responses")
 

@@ -25,9 +25,7 @@ router = APIRouter()
 # rescore_session rewrites) while every breakdown recomputed from responses stayed
 # stale. The tab did not lag corrections uniformly; it disagreed with ITSELF,
 # headline against breakdown, which is the version that destroys trust in a number.
-from services.assessment_scoring import answered, effective_correct
-
-DEFAULT_PASS_THRESHOLD = 90.0
+from services.assessment_scoring import answered, effective_correct, is_voided, DEFAULT_PASS_THRESHOLD
 # A pass RATE is the share of a cohort who passed; a pass THRESHOLD is the score
 # one paper must reach. Judging a 78% pass rate against the 90 score bar reads
 # the cohort as failing when it is doing fine. Mirrors PASS_RATE_TARGET in the
@@ -404,6 +402,8 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
                     "question_text": q.get("question_text", ""),
                     "topic": q.get("topic", "Unknown"),
                     "difficulty": q.get("difficulty", "Unknown"),
+                    "voided": is_voided(q),
+                    "key_corrected": bool(q.get("rekey_history")),
                     "correct": 0,
                     "total": 0,
                 }
@@ -443,13 +443,18 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
             "accuracy_pct": acc,
             "correct": d["correct"],
             "total": d["total"],
+            "voided": d.get("voided", False),
+            "key_corrected": d.get("key_corrected", False),
         })
-    # Sort most-missed first (None accuracy = no responses = put last)
-    question_accuracy.sort(key=lambda x: (x["accuracy_pct"] is None, x["accuracy_pct"] if x["accuracy_pct"] is not None else 999))
+    # Sort most-missed first (None accuracy = no responses = put last; voided last of all)
+    question_accuracy.sort(key=lambda x: (x["voided"], x["accuracy_pct"] is None, x["accuracy_pct"] if x["accuracy_pct"] is not None else 999))
+    # A voided question counts for no one, so it is listed but kept out of
+    # the topic and difficulty figures below.
+    scored_questions = [q for q in question_accuracy if not q["voided"]]
 
     # Topic breakdown
     topic_map: Dict[str, Dict] = {}
-    for q in question_accuracy:
+    for q in scored_questions:
         t = q["topic"]
         if t not in topic_map:
             topic_map[t] = {"accuracies": [], "count": 0, "correct": 0, "total": 0}
@@ -473,7 +478,7 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
     # Difficulty calibration
     difficulty_expected = {"Easy": 85.0, "Medium": 70.0, "Hard": 55.0}
     diff_map: Dict[str, Dict] = {}
-    for q in question_accuracy:
+    for q in scored_questions:
         d = q["difficulty"]
         diff_map.setdefault(d, {"accuracies": [], "count": 0, "correct": 0, "total": 0})
         diff_map[d]["count"] += 1
@@ -1499,6 +1504,8 @@ def analytics_question_signals(
 
     stats: Dict[tuple, Dict] = {}
     for r in responses:
+        if r.voided:
+            continue
         qid = r.question_id
         key = _question_signal_key(session_assessment.get(r.session_id), qid)
         d = stats.setdefault(key, {"question_id": qid, "attempts": 0, "correct": 0, "blank": 0,

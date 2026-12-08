@@ -22,6 +22,11 @@ from models import (
 )
 from services.timeutil import as_utc, utc_now
 
+# The bar a paper with no pass_threshold of its own is judged against. One
+# home, because the drill-down, the exports and a re-key's pass/fail count must
+# all judge the same paper the same way.
+DEFAULT_PASS_THRESHOLD = 90.0
+
 
 def questions_for_session(session: AssessmentSession, db: Session) -> list:
     """This coder's dedicated question set, as served."""
@@ -49,7 +54,22 @@ def answered(response: AssessmentResponse) -> bool:
     accuracy denominator. A trainer can still correct such a response, so an
     override makes it count.
     """
+    if getattr(response, "voided", False):
+        # A voided question counts for no one, so it is not "attempted" for any
+        # figure — every accuracy reader gates on this function, which is how a
+        # void reaches them all at once rather than reader by reader.
+        return False
     return response.is_correct is not None or response.override_is_correct is not None
+
+
+def is_voided(question: dict) -> bool:
+    """Whether a frozen paper question has been voided for its assessment."""
+    return bool(question.get("voided"))
+
+
+def scored_total(questions: list) -> int:
+    """How many questions on a paper count towards its score."""
+    return sum(1 for q in questions if not is_voided(q))
 
 
 def effective_correct(response: AssessmentResponse) -> bool:
@@ -82,14 +102,25 @@ def rescore_session(session: AssessmentSession, db: Session) -> Optional[Assessm
     responses = db.query(AssessmentResponse).filter(
         AssessmentResponse.session_id == session.id
     ).all()
-    correct = sum(1 for r in responses if effective_correct(r))
+    apply_score(result, responses, questions_for_session(session, db))
+    return result
 
+
+def apply_score(result: AssessmentResult, responses: list, questions: list) -> None:
+    """
+    Write a result's correct count, total and score from responses already in
+    hand. Split out so a change touching every coder at once (a key corrected
+    for a whole assessment) can load everything in a few queries and score in
+    memory, rather than paying three round trips per coder.
+    """
+    correct = sum(1 for r in responses if not r.voided and effective_correct(r))
     result.correct_count = correct
     # total_questions comes from the paper, not the answer count: a question the
-    # coder never reached still counts against them.
-    total = result.total_questions or len(responses)
+    # coder never reached still counts against them. A voided question counts
+    # for nobody, answered or not, so it leaves the total too.
+    total = scored_total(questions) if questions else (result.total_questions or len(responses))
+    result.total_questions = total
     result.score_pct = round((correct / total) * 100, 1) if total else 0.0
-    return result
 
 
 def score_session(session: AssessmentSession, db: Session, questions: Optional[list] = None):
@@ -101,6 +132,7 @@ def score_session(session: AssessmentSession, db: Session, questions: Optional[l
         questions = questions_for_session(session, db)
 
     q_map = {q["question_id"]: q["correct_answer"] for q in questions}
+    voided = {q["question_id"] for q in questions if is_voided(q)}
 
     responses = db.query(AssessmentResponse).filter(
         AssessmentResponse.session_id == session.id
@@ -110,10 +142,12 @@ def score_session(session: AssessmentSession, db: Session, questions: Optional[l
     for r in responses:
         expected = q_map.get(r.question_id)
         r.is_correct = (r.selected_answer == expected) if r.selected_answer and expected else False
-        if r.is_correct:
+        # Voided while this coder was still sitting the paper.
+        r.voided = r.question_id in voided
+        if r.is_correct and not r.voided:
             correct += 1
 
-    total = len(questions)
+    total = scored_total(questions)
     now = utc_now()
     started = as_utc(session.started_at)
 

@@ -405,6 +405,17 @@ extra tick shows as `extra`, "Not penalised". A new MDM element needs a label in
 
 ---
 
+**An assessment question is corrected once, for the whole paper.**
+`services/assessment_rekey.change_question` re-keys (by option TEXT — order is
+shuffled per coder) or voids a question on every frozen paper of one
+assessment and re-grades what was submitted; a coder still sitting is graded
+on the new key at submit. A voided answer has `assessment_responses.voided`
+set, and `answered()` returns False for it, which is how every accuracy figure
+drops it at once — a new reader must go through `answered()`. A trainer's
+per-answer override still wins over a re-key. `services/assessment_question_summary`
+is the one source for "who got this question right or wrong", used by the
+drill-down and the responses export.
+
 ## Reference code sets are loaded by hand
 
 `scripts/ingest_code_sets.py --write` loads ICD-10-CM, ICD-10-PCS, HCPCS

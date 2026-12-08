@@ -375,6 +375,47 @@ export async function getAssessmentAnalyticsByAssessment(assessmentId: number) {
   return data
 }
 
+export interface QuestionPerson {
+  session_id: number; coder_name: string; employee_id: string | null
+  chose?: string; corrected?: boolean
+}
+export interface QuestionSummaryRow {
+  question_id: string; question_text: string; topic: string; specialty: string; difficulty: string
+  correct_text: string; voided: boolean; rekey_history: { from: string; to: string; by: string; at: string; reason: string }[]
+  options: { text: string; count: number; is_key: boolean }[]
+  correct: number; total: number; papers: number; accuracy_pct: number | null
+  correct_by: QuestionPerson[]; wrong_by: QuestionPerson[]; skipped_by: QuestionPerson[]
+}
+
+/**
+ * Per question: the key, the option tally, and who answered right, wrong
+ * (with their choice) or not at all. Open to view; changing a question is gated.
+ */
+export async function getAssessmentQuestionSummary(assessmentId: number) {
+  const { data } = await api.get(`/assessment/${assessmentId}/question-summary`)
+  return data.questions as QuestionSummaryRow[]
+}
+
+/**
+ * Correct a question's key (by option TEXT), void it, or restore it, across
+ * every paper of one assessment. Re-grades submitted papers; audit-logged.
+ */
+export async function changeAssessmentQuestion(
+  assessmentId: number, questionId: string,
+  body: { action: 'rekey' | 'void' | 'unvoid'; reason: string; trainer_name: string
+          correct_text?: string; update_bank?: boolean },
+  passphrase?: string,
+) {
+  const { data } = await api.post(
+    `/assessment/${assessmentId}/question/${encodeURIComponent(questionId)}/change`,
+    body, adminAuth(passphrase ?? getPassphrase()))
+  return data as {
+    old_key: string; new_key: string | null; papers_changed: number
+    scores_changed: number; pass_fail_changed: number
+    answers_now_correct: number; answers_now_wrong: number; bank: string | null
+  }
+}
+
 export async function getAssessmentAnalyticsCoder(
   coderName: string,
   employeeId?: string,

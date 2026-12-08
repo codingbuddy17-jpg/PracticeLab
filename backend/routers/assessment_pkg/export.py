@@ -3,7 +3,7 @@ Assessment export router — PDF test papers, answer keys, summary.
 """
 import io
 import zipfile
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -26,7 +26,12 @@ from openpyxl.utils import get_column_letter
 
 from database import get_db
 from routers.assessment_pkg.security import require_passphrase
-from services.assessment_scoring import effective_correct, rescore_session
+from services.assessment_scoring import (
+    DEFAULT_PASS_THRESHOLD, effective_correct, is_voided, rescore_session,
+)
+from services.assessment_question_summary import question_summary
+from services.assessment_rekey import change_question
+from services.excel_style import standard_sheet, PASS_FILL, FAIL_FILL, PASS_FONT, FAIL_FONT
 from services.timeutil import utc_now
 from models import (
     GeneratedAssessment, GeneratedAssessmentStudent,
@@ -301,6 +306,7 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
 
     # Find max question count across all coders
     max_q = max((len(questions_for(s)) for s in sessions), default=0)
+    pass_mark = float(assessment.pass_threshold) if assessment.pass_threshold else DEFAULT_PASS_THRESHOLD
 
     # ── Build workbook ────────────────────────────────────────────────────────
     wb = openpyxl.Workbook()
@@ -360,7 +366,9 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
         total_q   = result.total_questions if result else len(questions)
         status    = sess.status.capitalize() if sess.status else "—"
 
-        row_fill = pass_fill if (score_pct is not None and score_pct >= 80) else (fail_fill if score_pct is not None else None)
+        # Judged against THIS paper's pass mark. It was a fixed 80, so a coder
+        # could read green in the file and FAIL on the screen.
+        row_fill = pass_fill if (score_pct is not None and score_pct >= pass_mark) else (fail_fill if score_pct is not None else None)
 
         def cell(col, val, fill=None, align=None):
             c = ws.cell(row=row_i, column=col, value=val)
@@ -401,6 +409,10 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
             result_symbol  = "✓ Correct" if is_correct else ("✗ Wrong" if is_correct is False else "—")
             if corrected:
                 result_symbol += " (corrected)"
+            if is_voided(q):
+                # Counts for no one, so it must not read as right or wrong.
+                is_correct = None
+                result_symbol = "Voided, not scored"
             q_fill = correct_fill if is_correct else (wrong_fill if is_correct is False else None)
 
             c1 = ws.cell(row=row_i, column=base, value=q.get("question_text", ""))
@@ -431,6 +443,8 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
 
     ws.freeze_panes = "A2"
 
+    _question_sheets(wb, assessment_id, db, assessment.assessment_name)
+
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -440,6 +454,123 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=content_disposition(f"{safe}_responses.xlsx", "responses.xlsx"),
     )
+
+
+def _names(people: list, with_choice: bool = False) -> str:
+    out = []
+    for p in people:
+        label = p["coder_name"] + (f" ({p['employee_id']})" if p.get("employee_id") else "")
+        if with_choice:
+            label += f" chose: {p.get('chose') or '(no answer)'}"
+        if p.get("corrected"):
+            label += " [corrected]"
+        out.append(label)
+    # One line, never wrapped: with a few hundred coders a name-per-line cell
+    # made its row hundreds of lines tall. Answers by Person is the sheet for
+    # reading names one at a time.
+    return "; ".join(out)
+
+
+def _question_sheets(wb, assessment_id: int, db: Session, name: str) -> None:
+    """
+    The two views keyed by QUESTION rather than by coder.
+
+    The Responses sheet cannot answer "who missed this question": every coder
+    sat a different set in a different order, so its Q3 column is a different
+    question on every row. Question Summary gives one row per question with
+    the people in each outcome; Answers by Person gives one row per coder per
+    question, which filters and pivots by question, topic or person.
+    """
+    rows = question_summary(db, assessment_id)
+    summary = []
+    for q in rows:
+        if q["voided"]:
+            status = "Voided, not scored"
+        else:
+            status = "Key corrected" if q["rekey_history"] else ""
+        summary.append([
+            q["question_id"], q["topic"], q["specialty"], q["difficulty"], q["question_text"],
+            q["correct_text"], status, q["papers"], q["total"], q["correct"],
+            q["accuracy_pct"] if q["accuracy_pct"] is not None else "NA",
+            len(q["skipped_by"]),
+            "; ".join(f"{o['text']}: {o['count']}" for o in q["options"] if o["count"]),
+            _names(q["correct_by"]), _names(q["wrong_by"], with_choice=True), _names(q["skipped_by"]),
+        ])
+    ws = standard_sheet(
+        wb, "Question Summary", f"{name}: who answered each question",
+        "One row per question, most-missed first. % correct is correct ÷ answered (submitted papers only); "
+        "a trainer's correction counts; a voided question counts for no one. Options are matched by text, "
+        "because every coder saw them in a different order.",
+        ["Question ID", "Topic", "Specialty", "Difficulty", "Question", "Correct answer", "Status",
+         "On papers", "Answered", "Correct", "% correct", "Not answered", "Answers chosen",
+         "Answered correctly", "Answered wrong (and what they chose)", "Not answered (who)"],
+        summary)
+    # Wrap the question text only. The name and tally columns (13 onward) stay
+    # on one line, so a row's height does not grow with the size of the batch.
+    for row in ws.iter_rows(min_row=4):
+        for c in row:
+            c.alignment = Alignment(vertical="top", wrap_text=c.column < 13)
+
+    people = []
+    for q in rows:
+        for outcome, group in (("Correct", q["correct_by"]), ("Wrong", q["wrong_by"]),
+                               ("Not answered", q["skipped_by"])):
+            for p in group:
+                people.append([
+                    p["coder_name"], p.get("employee_id") or "NA", q["question_id"], q["topic"],
+                    q["difficulty"], q["question_text"],
+                    p.get("chose") if outcome == "Wrong" else (q["correct_text"] if outcome == "Correct" else "NA"),
+                    q["correct_text"], outcome + (" (corrected)" if p.get("corrected") else ""),
+                ])
+    people.sort(key=lambda r: (str(r[0]).lower(), str(r[2])))
+    ws2 = standard_sheet(
+        wb, "Answers by Person", f"{name}: every answer, one row per coder per question",
+        "Filter by question to see who got it wrong, or by coder to see their misses. "
+        "Voided questions are left out. Submitted papers only.",
+        ["Coder", "Employee ID", "Question ID", "Topic", "Difficulty", "Question", "Their answer",
+         "Correct answer", "Result"],
+        people)
+    for row in ws2.iter_rows(min_row=4, min_col=9, max_col=9):
+        for c in row:
+            ok = str(c.value or "").startswith("Correct")
+            if str(c.value or "").startswith(("Correct", "Wrong")):
+                c.fill = PASS_FILL if ok else FAIL_FILL
+                c.font = PASS_FONT if ok else FAIL_FONT
+
+
+@router.get("/{assessment_id}/question-summary")
+def get_question_summary(assessment_id: int, db: Session = Depends(get_db)):
+    """
+    Per question: the correct answer, the option tally, and who answered it
+    right, wrong (with their choice) or not at all. Open, like the rest of the
+    trainer analytics, at the user's decision (2026-12); changing a question
+    (below) stays passphrase-gated because it moves scores.
+    """
+    _get_assessment_or_404(assessment_id, db)
+    return {"assessment_id": assessment_id, "questions": question_summary(db, assessment_id)}
+
+
+class QuestionChange(BaseModel):
+    action: str                       # rekey | void | unvoid
+    reason: str
+    trainer_name: str
+    correct_text: Optional[str] = None   # rekey: the right option, by its text
+    update_bank: bool = False
+
+
+@router.post("/{assessment_id}/question/{question_id}/change")
+def change_assessment_question(
+    assessment_id: int, question_id: str, payload: QuestionChange,
+    db: Session = Depends(get_db), _: None = Depends(require_passphrase),
+):
+    """
+    Correct a question's key, or void it, across every paper of one assessment,
+    re-grading what was already submitted. See services/assessment_rekey.
+    """
+    return change_question(
+        db, assessment_id, question_id, action=payload.action,
+        trainer=payload.trainer_name, reason=payload.reason,
+        correct_text=payload.correct_text, update_bank=payload.update_bank)
 
 
 @router.get("/{assessment_id}/session/{session_id}/review")
@@ -505,7 +636,7 @@ def get_session_review(assessment_id: int, session_id: int, db: Session = Depend
             "selected_answer": selected,
             "correct_answer": correct,
             # What it counts as NOW — the trainer's verdict where one exists.
-            "is_correct": effective_correct(resp) if resp else False,
+            "is_correct": (effective_correct(resp) if resp else False) and not is_voided(q),
             # What the grader decided, kept alongside so a correction reads as
             # a correction rather than as the original truth.
             "auto_is_correct": bool(resp.is_correct) if resp else False,
@@ -515,6 +646,9 @@ def get_session_review(assessment_id: int, session_id: int, db: Session = Depend
             "override_at": (resp.override_at.isoformat()
                             if resp and resp.override_at else None),
             "answered": selected is not None,
+            # Voided after the sitting: shown, never counted.
+            "voided": is_voided(q),
+            "key_corrected": bool(q.get("rekey_history")),
         })
 
     return {
@@ -588,6 +722,11 @@ def override_response(
     ).first()
     if not resp:
         raise HTTPException(status_code=404, detail="No answer recorded for that question")
+    if resp.voided:
+        # Counts for no one, so a verdict on it would change nothing and read
+        # as if it did. Restore the question first if it should count again.
+        raise HTTPException(status_code=400,
+                            detail="This question is voided for the assessment, so it is not scored.")
 
     was = effective_correct(resp)
     resp.override_is_correct = payload.is_correct
