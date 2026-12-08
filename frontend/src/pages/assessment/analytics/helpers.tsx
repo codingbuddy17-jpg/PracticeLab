@@ -34,6 +34,29 @@ export function scoreColor(v: number | null | undefined, threshold?: number | nu
  * scales, and running a share through the 90 score bar painted a cohort red at
  * 85% of coders passing — a good result — purely because 85 < 90.
  */
+/**
+ * RAG bands for TOPIC accuracy — 85+ green, 75 to 85 amber, under 75 red (the
+ * user's bands, 2026-12). A training judgement, not any paper's pass mark, so
+ * batches stay comparable. The backend publishes the same numbers with the
+ * TNI (services/assessment_tni.py); keep the two in step.
+ */
+export const TOPIC_GREEN = 85
+export const TOPIC_AMBER = 75
+
+export function topicRagColor(v: number | null | undefined): string {
+  if (v == null) return '#9ca3af'
+  if (v >= TOPIC_GREEN) return '#16a34a'
+  if (v >= TOPIC_AMBER) return '#d97706'
+  return '#dc2626'
+}
+
+export function topicRagBg(v: number | null | undefined): string {
+  if (v == null) return '#f9fafb'
+  if (v >= TOPIC_GREEN) return 'rgba(22,163,74,0.14)'
+  if (v >= TOPIC_AMBER) return 'rgba(217,119,6,0.12)'
+  return 'rgba(220,38,38,0.1)'
+}
+
 export function rateColor(v: number | null | undefined): string {
   if (v == null) return '#9ca3af'
   if (v >= PASS_RATE_TARGET) return '#16a34a'

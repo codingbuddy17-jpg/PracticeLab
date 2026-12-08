@@ -5,7 +5,7 @@ import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tool
 import { getAssessmentAnalyticsCoder, downloadAssessmentCoderReport } from '../../../api'
 import { usePagination } from '../../../components/Paginator'
 import { recent, tickInterval, TREND_WINDOWS } from '../../practicelab/chartScale'
-import { rateColor, DEFAULT_PASS, scoreColor, fmt, fmtTime, Panel, PassBadge, DiffBadge, LoadingSpinner, EmptyState, inputStyle, searchBtnStyle, ReportButton } from './helpers'
+import { rateColor, DEFAULT_PASS, scoreColor, fmt, fmtTime, Panel, PassBadge, DiffBadge, LoadingSpinner, EmptyState, inputStyle, searchBtnStyle, ReportButton, topicRagColor } from './helpers'
 
 export function CoderHistoryTab() {
   const [coderName, setCoderName] = useState('')
@@ -247,10 +247,10 @@ function CoderHistoryContent({ data, dateFrom, dateTo }: { data: any; dateFrom?:
                 <div key={i}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
                     <span style={{ fontWeight: 600, color: '#374151' }}>{t.topic}</span>
-                    <span style={{ color: scoreColor(t.accuracy_pct), fontWeight: 700 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</span>
+                    <span style={{ color: topicRagColor(t.accuracy_pct), fontWeight: 700 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</span>
                   </div>
                   <div style={{ height: 7, background: '#f3f4f6', borderRadius: 4 }}>
-                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: scoreColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
+                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: topicRagColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
                   </div>
                 </div>
               ))}

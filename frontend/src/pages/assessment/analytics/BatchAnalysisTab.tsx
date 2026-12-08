@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react'
 import { Loader, ChevronDown, ChevronRight, FileDown } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBatchDrill, downloadAssessmentBatchReport, downloadAssessmentBatchCoderReportsZip } from '../../../api'
-import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton } from './helpers'
+import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBatchDrill, downloadAssessmentBatchReport, downloadAssessmentBatchCoderReportsZip, downloadAssessmentBatchTni } from '../../../api'
+import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton, topicRagBg, topicRagColor } from './helpers'
 import { usePagination } from '../../../components/Paginator'
+import { TniPanel } from './TniPanel'
 
 export function BatchAnalysisTab() {
   const [batches, setBatches] = useState<any[]>([])
@@ -169,6 +170,14 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
                   />
                   <ReportButton
                     tone="secondary"
+                    label="TNI (.xlsx)"
+                    icon={<FileDown size={12} />}
+                    busy={dlBusy === `tni:${key}`}
+                    title="Every topic, the missed questions, a per-coder action list and progress by paper"
+                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key))}
+                  />
+                  <ReportButton
+                    tone="secondary"
                     label="All Coder Reports (.zip)"
                     icon={<FileDown size={12} />}
                     busy={dlBusy === `zip:${key}`}
@@ -185,42 +194,7 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
 
                 {drill && !isDrillLoading && (
                   <div>
-                    <div style={{ marginTop: 20, marginBottom: 20 }}>
-                      <div style={{ fontSize: 13, fontWeight: 800, color: '#111', marginBottom: 4 }}>Training Need Identification (TNI)</div>
-                      {/* Coaching bands, deliberately not the paper's pass mark —
-                          a paper can be set at 70 or 90, but "needs work" and
-                          "solid" are a training judgement and stay put so
-                          batches stay comparable. Said out loud rather than
-                          left to be inferred from the colours. */}
-                      <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10 }}>
-                        Weak below {drill.weak_below ?? 80}% · strong at {drill.strong_at ?? 90}% and above.
-                        These are coaching bands, not the pass mark each paper was graded against.
-                      </div>
-                      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' as const }}>
-                        <div style={{ flex: 1, minWidth: 200 }}>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: '#dc2626', textTransform: 'uppercase' as const, letterSpacing: 0.4, marginBottom: 6 }}>✗ Weak Topics (need training)</div>
-                          {drill.weak_topics.length === 0
-                            ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every topic at or above {drill.weak_below ?? 80}%</div>
-                            : drill.weak_topics.map((t: any, i: number) => (
-                              <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#fee2e2', color: '#991b1b', borderRadius: 20, padding: '4px 12px', margin: '3px 4px 3px 0', fontSize: 12, fontWeight: 700 }}>
-                                {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct}%</span>
-                              </div>
-                            ))
-                          }
-                        </div>
-                        <div style={{ flex: 1, minWidth: 200 }}>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', textTransform: 'uppercase' as const, letterSpacing: 0.4, marginBottom: 6 }}>✓ Strong Topics (well performed)</div>
-                          {drill.strong_topics.length === 0
-                            ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None at {drill.strong_at ?? 90}% yet</div>
-                            : drill.strong_topics.map((t: any, i: number) => (
-                              <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#dcfce7', color: '#166534', borderRadius: 20, padding: '4px 12px', margin: '3px 4px 3px 0', fontSize: 12, fontWeight: 700 }}>
-                                {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct}%</span>
-                              </div>
-                            ))
-                          }
-                        </div>
-                      </div>
-                    </div>
+                    {drill.tni && <TniPanel tni={drill.tni} />}
 
                     {drill.all_topics && drill.all_topics.length > 0 && drill.coder_rows && drill.coder_rows.length > 0 && (
                       <CoderTopicMatrix drill={drill} />
@@ -367,11 +341,11 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
                     {topics.map((tp: string) => {
                       const acc = row.topics[tp]
                       const n = row.topic_counts?.[tp]
-                      const bg = acc == null ? '#f9fafb' : acc >= 90 ? 'rgba(22,163,74,0.14)' : acc >= 80 ? 'rgba(217,119,6,0.12)' : 'rgba(220,38,38,0.1)'
+                      const bg = topicRagBg(acc)
                       return (
                         <td key={tp}
                           title={n ? `${n.correct} of ${n.total} correct` : 'No questions on this topic'}
-                          style={{ padding: '7px 10px', textAlign: 'center', background: bg, fontWeight: 700, fontSize: 12, color: scoreColor(acc) }}>
+                          style={{ padding: '7px 10px', textAlign: 'center', background: bg, fontWeight: 700, fontSize: 12, color: topicRagColor(acc) }}>
                           {acc != null ? `${acc}%` : '—'}
                           {/* 100% off one question is not 100% off twenty, and
                               the cell showed them identically. */}

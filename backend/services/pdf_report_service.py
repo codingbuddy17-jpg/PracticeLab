@@ -1187,7 +1187,7 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
         topic_rows = [
             [
                 Paragraph(t["topic"], NORMAL),
-                _score_cell(t.get("accuracy_pct"), pass_threshold=pass_threshold),
+                _rag_cell(t.get("accuracy_pct")),
                 Paragraph(f"{t.get('correct', 0)}/{t.get('total', 0)}", NORMAL),
             ]
             for t in topic_strength
@@ -1210,16 +1210,18 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
         elements.append(Spacer(1, 12))
 
     if topic_strength:
-        strong_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) >= pass_threshold]
-        weak_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) < 80]
+        from services.assessment_tni import GREEN_AT, AMBER_AT
+        strong_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) >= GREEN_AT]
+        weak_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) < AMBER_AT]
         left = _ranked_box(
-            "Strong Topics (>=90%)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER, "None at 90%+ yet",
+            f"Strong Topics (>={GREEN_AT:g}%)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER,
+            f"None at {GREEN_AT:g}%+ yet",
             lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
         )
         right = _ranked_box(
-            "Weak Topics (<80%)", weak_topics, RED if weak_topics else GREEN,
+            f"Weak Topics (<{AMBER_AT:g}%)", weak_topics, RED if weak_topics else GREEN,
             RED_BG if weak_topics else GREEN_BG, RED_BORDER if weak_topics else GREEN_BORDER,
-            "None — all topics above 80%",
+            f"None — all topics at {AMBER_AT:g}% or above",
             lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
         )
         elements.append(_two_col(left, right))
@@ -1252,6 +1254,111 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
     doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
     return buf.getvalue()
 
+
+
+def _rag_cell(pct, suffix="%"):
+    """Topic accuracy on the TNI's RAG bands (85 / 75), not a paper's pass mark."""
+    from services.assessment_tni import rag
+    if pct is None:
+        return Paragraph("NA", NORMAL)
+    col = {"green": GREEN, "amber": AMBER, "red": RED}[rag(pct)]
+    return Paragraph(f"{pct}{suffix}", ParagraphStyle("rag", parent=NORMAL, textColor=col, fontName="Helvetica-Bold"))
+
+
+def _batch_tni_section(elements, tni: dict):
+    """
+    The batch TNI, read from the same build as the screen and the workbook
+    (services/assessment_tni). Topics needing training in full; strong and
+    thin topics as a line each; progress when the batch has several papers.
+    The per-coder action list is left to the workbook — at batch size it is
+    hundreds of rows, which is a sheet, not pages of a PDF.
+    """
+    from services.assessment_tni import GREEN_AT, AMBER_AT
+    from xml.sax.saxutils import escape
+    topics = tni.get("topics") or []
+    ev = tni.get("evidence") or {}
+    _section_heading(elements, "Training Need Identification")
+    elements.append(Paragraph(
+        f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
+        f"{AMBER_AT:g}%. A topic is judged only with {ev.get('min_answers', 5)}+ answers across "
+        f"{ev.get('min_questions', 2)}+ questions. These are coaching bands, not the pass mark.", SMALL_GRAY))
+    elements.append(Spacer(1, 6))
+    sm = tni.get("summary") or {}
+    elements.append(_stat_row([
+        (str(sm.get("red", 0)), "Red topics"), (str(sm.get("amber", 0)), "Amber topics"),
+        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("low_evidence", 0)), "Not enough evidence"),
+        (str(sm.get("check_questions", 0)), "Check questions first"),
+    ]))
+    elements.append(Spacer(1, 10))
+
+    needs = [t for t in topics if t.get("band") in ("red", "amber")]
+    if not needs:
+        elements.append(Paragraph(f"No topic with enough evidence is below {GREEN_AT:g}%.", NORMAL))
+    else:
+        rows = [[
+            Paragraph(escape(t["topic"]), NORMAL), _rag_cell(t["accuracy_pct"]),
+            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs", NORMAL),
+            Paragraph(escape(t.get("gap_text") or "—"), NORMAL),
+            Paragraph(str((t.get("chart_matches") or {}).get("total", 0)), NORMAL),
+        ] for t in needs]
+        elements.append(_data_table(["Topic needing training", "% correct", "Evidence", "Action",
+                                     "Library charts"], rows, [3, 1, 1.4, 1.8, 0.9]))
+        elements.append(Spacer(1, 10))
+        for t in needs[:10]:
+            elements.append(Paragraph(
+                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})", NORMAL))
+            for line in t.get("insights") or []:
+                elements.append(Paragraph(f"• {escape(line)}", NORMAL))
+            mq = t.get("missed_questions") or []
+            if mq:
+                qrows = [[
+                    Paragraph(escape(q["question_text"]), SMALL_GRAY), _rag_cell(q["accuracy_pct"]),
+                    Paragraph(escape(q["top_wrong"]["text"]) + f" ({q['top_wrong']['count']}/{q['wrong_count']})"
+                              if q.get("top_wrong") else "—", SMALL_GRAY),
+                    Paragraph(escape(q["key_text"]), SMALL_GRAY),
+                ] for q in mq]
+                elements.append(Spacer(1, 3))
+                elements.append(_data_table(["Most-missed question", "% correct", "Wrong answer most chosen",
+                                             "Correct answer"], qrows, [3.2, 0.9, 2, 2]))
+            elements.append(Spacer(1, 8))
+        if len(needs) > 10:
+            elements.append(Paragraph(f"{len(needs) - 10} more topics need training; all are in the TNI workbook.",
+                                      SMALL_GRAY))
+
+    strong = [t for t in topics if t.get("band") == "green"]
+    thin = [t for t in topics if t.get("band") == "low_evidence"]
+    if strong:
+        elements.append(Paragraph("<b>Strong:</b> " + ", ".join(
+            f"{escape(t['topic'])} {t['accuracy_pct']}%" for t in strong), NORMAL))
+    if thin:
+        elements.append(Paragraph("<b>Not enough evidence yet:</b> " + ", ".join(
+            f"{escape(t['topic'])} ({t['total']} answers)" for t in thin), NORMAL))
+    elements.append(Spacer(1, 10))
+
+    papers = tni.get("papers") or []
+    prog = [t for t in topics if sum(1 for c in (t.get("progress") or []) if c["total"]) >= 2]
+    if len(papers) > 1 and prog:
+        _section_heading(elements, "Topic Progress Across Papers")
+        shown = papers[-6:]
+        off = len(papers) - len(shown)
+        if off:
+            elements.append(Paragraph(f"The latest {len(shown)} of {len(papers)} papers; all are in the workbook.",
+                                      SMALL_GRAY))
+        rows = []
+        for t in prog[:25]:
+            r = [Paragraph(escape(t["topic"]), NORMAL)]
+            for c in t["progress"][off:]:
+                if not c["total"]:
+                    r.append(Paragraph("—", SMALL_GRAY))
+                elif c["band"] in (None, "low_evidence"):
+                    r.append(Paragraph(f"{c['accuracy_pct']}% (n={c['total']})", SMALL_GRAY))
+                else:
+                    ch = c.get("change")
+                    r.append(_rag_cell(c["accuracy_pct"], suffix="%" + (f" ({ch:+g})" if ch else "")))
+            rows.append(r)
+        elements.append(_data_table(["Topic"] + [escape(p["name"]) for p in shown], rows,
+                                    [2.2] + [1] * len(shown)))
+        elements.append(Spacer(1, 12))
 
 def generate_assessment_batch_report_pdf(data: dict) -> bytes:
     """PDF report for a batch of assessments."""
@@ -1301,41 +1408,7 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
     elements.append(_stat_row(stats))
     elements.append(Spacer(1, 12))
 
-    weak_topics = data.get("weak_topics") or []
-    strong_topics = data.get("strong_topics") or []
-    _section_heading(elements, "Training Need Identification")
-    left = _ranked_box(
-        "Weak Topics (Need Training)", weak_topics,
-        AMBER if weak_topics else GREEN,
-        AMBER_BG if weak_topics else GREEN_BG,
-        AMBER_BORDER if weak_topics else GREEN_BORDER,
-        "None — all topics above 80%",
-        lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
-    )
-    right = _ranked_box(
-        "Strong Topics (Well Performed)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER,
-        "None above 90% yet",
-        lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
-    )
-    elements.append(_two_col(left, right))
-    elements.append(Spacer(1, 12))
-
-    topic_summary = data.get("topic_summary") or []
-    if topic_summary:
-        _section_heading(elements, "Topic Accuracy")
-        sorted_ts = sorted(topic_summary, key=lambda t: (t.get("accuracy_pct") or 0))
-        elements.append(_category_bar_chart(sorted_ts, label_key="topic", score_key="accuracy_pct"))
-        elements.append(Spacer(1, 6))
-        ts_rows = [
-            [
-                Paragraph(t["topic"], NORMAL),
-                _score_cell(t.get("accuracy_pct"), pass_threshold=pass_threshold),
-                Paragraph(f"{t.get('correct', 0)}/{t.get('total', 0)}", NORMAL),
-            ]
-            for t in topic_summary
-        ]
-        elements.append(_data_table(["Topic", "Accuracy", "Correct/Total"], ts_rows, [3, 1, 1]))
-        elements.append(Spacer(1, 12))
+    _batch_tni_section(elements, data.get("tni") or {})
 
     coder_rows = data.get("coder_rows") or []
     if coder_rows:

@@ -6,7 +6,7 @@ import { getAssessmentAnalyticsByTopic } from '../../../api'
 import type { AFilters } from '../../../api'
 
 const NO_FILTERS: AFilters = {}
-import { scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, inputStyle } from './helpers'
+import { fmt, KpiCard, Panel, LoadingSpinner, EmptyState, inputStyle, topicRagColor, TOPIC_GREEN, TOPIC_AMBER } from './helpers'
 import { usePagination } from '../../../components/Paginator'
 
 const PAGE_SIZE = 20
@@ -33,9 +33,9 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
     ? allTopics.filter((t: any) => t.topic.toLowerCase().includes(filter.toLowerCase()) || t.specialties.some((s: string) => s.toLowerCase().includes(filter.toLowerCase())))
     : allTopics
 
-  const strong = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= 90).length
-  const mid = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= 80 && (t.accuracy_pct ?? 0) < 90).length
-  const weak = filtered.filter((t: any) => (t.accuracy_pct ?? 0) < 80).length
+  const strong = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= TOPIC_GREEN).length
+  const mid = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= TOPIC_AMBER && (t.accuracy_pct ?? 0) < TOPIC_GREEN).length
+  const weak = filtered.filter((t: any) => (t.accuracy_pct ?? 0) < TOPIC_AMBER).length
   const weakest = [...filtered].sort((a, b) => (a.accuracy_pct ?? 101) - (b.accuracy_pct ?? 101))[0]
   const overallAccuracy = data.overall_accuracy ?? (
     data.total_responses ? Math.round((data.total_correct / data.total_responses) * 1000) / 10 : null
@@ -45,10 +45,10 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
   return (
     <div>
       <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
-        <KpiCard label="Overall Topic Accuracy" value={fmt(overallAccuracy)} color={scoreColor(overallAccuracy)} icon={<TrendingUp size={14} />} sub={`${data.total_correct ?? 0}/${data.total_responses ?? 0} responses`} />
-        <KpiCard label="Weakest Topic" value={fmt(weakest?.accuracy_pct)} color={scoreColor(weakest?.accuracy_pct)} icon={<AlertCircle size={14} />} sub={`${weakest?.topic || '—'} · ${weakest?.correct ?? 0}/${weakest?.total_responses ?? 0}`} />
-        <KpiCard label="Strong Topics" value={String(strong)} color="#16a34a" icon={<CheckCircle size={14} />} sub="90% and above" />
-        <KpiCard label="Needs Review" value={String(weak)} color="#dc2626" icon={<AlertCircle size={14} />} sub={`${mid} mid topics`} />
+        <KpiCard label="Overall Topic Accuracy" value={fmt(overallAccuracy)} color={topicRagColor(overallAccuracy)} icon={<TrendingUp size={14} />} sub={`${data.total_correct ?? 0}/${data.total_responses ?? 0} responses`} />
+        <KpiCard label="Weakest Topic" value={fmt(weakest?.accuracy_pct)} color={topicRagColor(weakest?.accuracy_pct)} icon={<AlertCircle size={14} />} sub={`${weakest?.topic || '—'} · ${weakest?.correct ?? 0}/${weakest?.total_responses ?? 0}`} />
+        <KpiCard label="Strong Topics" value={String(strong)} color="#16a34a" icon={<CheckCircle size={14} />} sub={`${TOPIC_GREEN}% and above`} />
+        <KpiCard label="Needs Review" value={String(weak)} color="#dc2626" icon={<AlertCircle size={14} />} sub={`below ${TOPIC_AMBER}% · ${mid} amber (${TOPIC_AMBER}–${TOPIC_GREEN}%)`} />
       </div>
 
       <Panel>
@@ -70,7 +70,7 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
               <Tooltip formatter={(v: any) => [`${v}%`, 'Accuracy']} />
               <Bar dataKey="accuracy_pct" radius={[0, 4, 4, 0]}>
                 {(chartData as any[]).map((entry: any, i: number) => (
-                  <Cell key={i} fill={scoreColor(entry.accuracy_pct)} />
+                  <Cell key={i} fill={topicRagColor(entry.accuracy_pct)} />
                 ))}
               </Bar>
             </BarChart>
@@ -110,12 +110,12 @@ function TopicTable({ rows }: { rows: any[] }) {
                     ))}
                   </div>
                 </td>
-                <td style={{ padding: '10px 14px', fontWeight: 800, color: scoreColor(t.accuracy_pct), fontSize: 14 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</td>
+                <td style={{ padding: '10px 14px', fontWeight: 800, color: topicRagColor(t.accuracy_pct), fontSize: 14 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</td>
                 <td style={{ padding: '10px 14px', color: '#6b7280' }}>{t.correct} / {t.total_responses}</td>
                 <td style={{ padding: '10px 14px', color: '#374151' }}>{t.coder_count}</td>
                 <td style={{ padding: '10px 14px', minWidth: 100 }}>
                   <div style={{ width: 90, height: 8, background: '#f3f4f6', borderRadius: 4 }}>
-                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: scoreColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
+                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: topicRagColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
                   </div>
                 </td>
               </tr>

@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react'
 import { getAssessmentAnalyticsByAssessment, getAssessmentQuestionSummary, listAssessmentHistory, QuestionSummaryRow } from '../../../api'
 import { errorMessage } from '../../../api/errors'
 import { QuestionDetail, VOIDED_BADGE, REKEY_BADGE } from './QuestionDetail'
-import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle } from './helpers'
+import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle, topicRagColor } from './helpers'
 import { usePagination } from '../../../components/Paginator'
 
 export function AssessmentDrillTab() {
@@ -360,13 +360,13 @@ function AssessmentDrillContent({ data, onChanged }: { data: any; onChanged: () 
                 <div key={i}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
                     <span style={{ fontWeight: 600, color: '#374151' }}>{t.topic}</span>
-                    <span style={{ color: scoreColor(t.avg_accuracy), fontWeight: 700 }}>
+                    <span style={{ color: topicRagColor(t.avg_accuracy), fontWeight: 700 }}>
                       {t.avg_accuracy != null ? `${t.avg_accuracy}%` : '—'} ({t.correct ?? 0}/{t.total ?? 0})
                     </span>
                   </div>
                   <div style={{ height: 7, background: '#f3f4f6', borderRadius: 4 }}>
                     {t.avg_accuracy != null && (
-                      <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.avg_accuracy, 100)}%`, background: scoreColor(t.avg_accuracy), transition: 'width 0.5s' }} />
+                      <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.avg_accuracy, 100)}%`, background: topicRagColor(t.avg_accuracy), transition: 'width 0.5s' }} />
                     )}
                   </div>
                 </div>

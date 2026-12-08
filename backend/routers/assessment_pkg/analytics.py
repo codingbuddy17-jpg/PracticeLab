@@ -26,6 +26,9 @@ router = APIRouter()
 # stale. The tab did not lag corrections uniformly; it disagreed with ITSELF,
 # headline against breakdown, which is the version that destroys trust in a number.
 from services.assessment_scoring import answered, effective_correct, is_voided, DEFAULT_PASS_THRESHOLD
+from services.assessment_tni import (
+    build_tni, canonical_topics, question_signal, signal_key, topic_key, GREEN_AT, AMBER_AT,
+)
 # A pass RATE is the share of a cohort who passed; a pass THRESHOLD is the score
 # one paper must reach. Judging a 78% pass rate against the 90 score bar reads
 # the cohort as failing when it is doing fine. Mirrors PASS_RATE_TARGET in the
@@ -453,6 +456,9 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
     scored_questions = [q for q in question_accuracy if not q["voided"]]
 
     # Topic breakdown
+    canon = canonical_topics(q.get("topic") for q in question_accuracy)
+    for q in question_accuracy:
+        q["topic"] = canon.get(q.get("topic") or "", q.get("topic"))
     topic_map: Dict[str, Dict] = {}
     for q in scored_questions:
         t = q["topic"]
@@ -664,6 +670,9 @@ def analytics_coder(
                     q_topic[key] = q_item.get("topic", "Unknown")
                     q_difficulty[key] = q_item.get("difficulty", "Unknown")
 
+    canon = canonical_topics(q_topic.values())
+    q_topic = {k: canon.get(v, v) for k, v in q_topic.items()}
+
     topic_acc: Dict[str, Dict] = {}
     diff_acc: Dict[str, Dict] = {}
     for resp in responses:
@@ -820,6 +829,10 @@ def _build_response_meta(db: Session, f: Optional[AFilters] = None) -> tuple:
                 if qid and key not in qid_specialty:
                     qid_specialty[key] = q.get("specialty", "") or "Unknown"
                     qid_topic[key] = q.get("topic", "") or "Unknown"
+
+    # Topics are free text: "Sepsis" and "sepsis " are one topic, not two.
+    canon = canonical_topics(qid_topic.values())
+    qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
 
     def _lookup(table):
         def resolve(resp) -> str:
@@ -1122,6 +1135,9 @@ def analytics_batch_drill(
                 qid_topic[key] = q.get("topic", "") or "Unknown"
                 qid_specialty[key] = q.get("specialty", "") or "Unknown"
 
+    canon = canonical_topics(qid_topic.values())
+    qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
+
     # coder → topic accuracy
     coder_topic: Dict[str, Dict[str, Dict]] = {}
     coder_label: Dict[str, Dict[str, Any]] = {}
@@ -1210,15 +1226,17 @@ def analytics_batch_drill(
             "total": totals,
         })
 
-    # Coaching bands, deliberately not the assessment's pass mark: a paper can
-    # be set at 70 or 90, but "needs work" and "solid" are a training judgement
-    # and stay put so batches remain comparable. Published so the screen can
-    # say which numbers it used rather than leaving them to be guessed.
-    WEAK_BELOW, STRONG_AT = 80, 90
-    weak_topics = [t for t in topic_summary if t["accuracy_pct"] is not None and t["accuracy_pct"] < WEAK_BELOW]
-    strong_topics = [t for t in topic_summary if t["accuracy_pct"] is not None and t["accuracy_pct"] >= STRONG_AT]
-    weak_topics.sort(key=lambda x: x["accuracy_pct"])
-    strong_topics.sort(key=lambda x: -(x["accuracy_pct"] or 0))
+    # The TNI judges topics on the RAG bands (85 / 75), and only with enough
+    # evidence — a topic at 50% off one question is "not enough evidence", not
+    # red. weak/strong come from it so the boxes, the PDF and the TNI agree.
+    tni = build_tni(db, assessments)
+    tni_band = {t["topic_key"]: t["band"] for t in tni["topics"]}
+    for t in topic_summary:
+        t["band"] = tni_band.get(topic_key(t["topic"]))
+    weak_topics = sorted([t for t in topic_summary if t["band"] in ("red", "amber")],
+                         key=lambda x: x["accuracy_pct"])
+    strong_topics = sorted([t for t in topic_summary if t["band"] == "green"],
+                           key=lambda x: -(x["accuracy_pct"] or 0))
 
     all_scores = [result_map[s.id].score_pct for s in sessions if s.id in result_map]
     # This view spans assessments, so each score keeps the bar it was judged on.
@@ -1242,8 +1260,10 @@ def analytics_batch_drill(
         "topic_summary": topic_summary,
         "weak_topics": weak_topics,
         "strong_topics": strong_topics,
-        "weak_below": WEAK_BELOW,
-        "strong_at": STRONG_AT,
+        "weak_below": GREEN_AT,
+        "strong_at": GREEN_AT,
+        "amber_at": AMBER_AT,
+        "tni": tni,
         "assessments": [{"id": a.id, "name": a.assessment_name, "generated_at": a.generated_at.isoformat() if a.generated_at else None} for a in assessments],
     }
 
@@ -1341,6 +1361,26 @@ def assessment_batch_report_pdf(
     )
 
 
+@router.get("/analytics/batch-tni.xlsx")
+def assessment_batch_tni_xlsx(
+    batch_name: str,
+    batch_key: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """The batch TNI as a workbook: topics, questions, per-coder actions and progress."""
+    from fastapi.responses import StreamingResponse
+    import io
+    from services.assessment_tni_export import tni_workbook
+    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
+    payload = tni_workbook(data)
+    safe_name = batch_name.replace(" ", "_")
+    return StreamingResponse(
+        io.BytesIO(payload),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=content_disposition(f"{safe_name}_TNI.xlsx", "Assessment_Batch_TNI.xlsx"),
+    )
+
+
 @router.get("/analytics/batch-coder-reports.zip")
 def assessment_batch_coder_reports_zip(
     batch_name: str,
@@ -1414,36 +1454,10 @@ def assessment_batch_coder_reports_zip(
     )
 
 
-def _question_signal(acc: Optional[float], misleading: bool, blank: int, attempts: int) -> str:
-    """
-    One label per question, describing what to DO about it.
-
-    Ordered by what overrides what: a question people cannot answer at all is a
-    different problem from one they answer wrongly, and a misleading question
-    has to be named before it is filed under "hard" and taught harder.
-    """
-    if attempts and blank / attempts >= 0.25:
-        return "skipped"          # a quarter walked past it — unclear or too long
-    if misleading:
-        return "misleading"       # a wrong option outdrew the right one
-    if acc is None:
-        return "unscored"
-    if acc <= 30:
-        return "very_hard"        # teach it, or check the key
-    if acc >= 95:
-        return "too_easy"         # it is no longer measuring anything
-    return "healthy"
-
-
-def _question_signal_key(assessment_id: int, question_id: str) -> tuple:
-    """
-    Bank questions aggregate by their global id; standalone paper questions do
-    not. Standalone generation deliberately assigns SA-0001, SA-0002, etc. per
-    assessment, so those ids only mean anything inside one generated paper.
-    """
-    if question_id.startswith("SA-"):
-        return ("standalone", assessment_id, question_id)
-    return ("bank", question_id)
+# Shared with the batch TNI, so a question flagged on the Question Signals tab is
+# the same question the TNI says to check before teaching.
+_question_signal = question_signal
+_question_signal_key = signal_key
 
 
 @router.get("/analytics/question-signals")
@@ -1564,6 +1578,9 @@ def analytics_question_signals(
             "signal": _question_signal(acc, misleading, d["blank"], d["attempts"]),
         })
 
+    canon = canonical_topics(q["topic"] for q in questions)
+    for q in questions:
+        q["topic"] = canon.get(q["topic"], q["topic"])
     questions.sort(key=lambda q: (q["accuracy_pct"] if q["accuracy_pct"] is not None else 999))
 
     thin = sum(1 for d in stats.values() if d["attempts"] < min_attempts)

@@ -416,6 +416,21 @@ per-answer override still wins over a re-key. `services/assessment_question_summ
 is the one source for "who got this question right or wrong", used by the
 drill-down and the responses export.
 
+**The assessment TNI is built once, server-side.** `services/assessment_tni.build_tni`
+feeds the batch drill-down, the batch PDF and the batch TNI workbook
+(`/assessment/analytics/batch-tni.xlsx`), so the three cannot disagree. Rules
+(user, 2026-12): topic RAG 85 / 75 (`GREEN_AT`/`AMBER_AT`, mirrored as
+`TOPIC_GREEN`/`TOPIC_AMBER` in the analytics helpers — every topic colour uses
+them, never a paper's pass mark); a topic is judged only with 5+ answers across
+2+ questions, otherwise "not enough evidence", never red; topic spellings merge
+on case and spacing (`topic_key`/`canonical_topics`, applied in every topic
+reader); a topic whose answers rest mostly on flagged questions (Question
+Signals' rules plus "strong coders miss it") says check the questions FIRST and
+offers no type/difficulty split, because that split would be measured off the
+suspect question. It uses only existing fields — no new question layers, at the
+user's request. The per-coder action list is trainer only; nothing from it is
+sent to a coder. Insight sentences must state the count they rest on.
+
 ## Reference code sets are loaded by hand
 
 `scripts/ingest_code_sets.py --write` loads ICD-10-CM, ICD-10-PCS, HCPCS

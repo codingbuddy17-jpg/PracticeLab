@@ -547,6 +547,14 @@ export function downloadAssessmentBatchReport(batchName: string, batchKey?: stri
   )
 }
 
+export function downloadAssessmentBatchTni(batchName: string, batchKey?: string) {
+  return downloadFile(
+    '/assessment/analytics/batch-tni.xlsx',
+    `${batchName.replace(/\s+/g, '_')}_TNI.xlsx`,
+    { batch_name: batchName, batch_key: batchKey || undefined },
+  )
+}
+
 export function downloadAssessmentBatchCoderReportsZip(batchName: string, batchKey?: string) {
   return downloadFile(
     '/assessment/analytics/batch-coder-reports.zip',
