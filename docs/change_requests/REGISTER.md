@@ -44,6 +44,9 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [007-Dec](CR-007-Dec/CR-007-Dec.md) | Dec 2026 | Access management in all three modules | C | No | session_events (new table); assessment_sessions.active_device, last_seen_at | `66b11cd` | After CR-005-Dec; backend first |
 | [008-Dec](CR-008-Dec/CR-008-Dec.md) | Dec 2026 | Join link with Employee ID and PIN | C | No | join_windows (new table) | `f35d8eb` | After CR-007-Dec; backend first; route /join/* to index.html |
 | [009-Dec](CR-009-Dec/CR-009-Dec.md) | Dec 2026 | Assessment batch TNI revamp, and the batch TNI workbook | C | No | None | `ae97e6b` | After CR-005-Dec; backend first |
+| [010-Dec](CR-010-Dec/CR-010-Dec.md) | Dec 2026 | Access codes for large batches, and the auditor code clash | A | No | None | `22eb139` | Independent; backend only |
+| [011-Dec](CR-011-Dec/CR-011-Dec.md) | Dec 2026 | Batch TNI bands every topic, tagging limited data | C | No | None | `273ece2` | After CR-009-Dec; backend first |
+| [012-Dec](CR-012-Dec/CR-012-Dec.md) | Dec 2026 | Specialty filter in Assessment analytics | C | No | None | `1804ec0` | After CR-011-Dec; backend first |
 
 Built 08 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 

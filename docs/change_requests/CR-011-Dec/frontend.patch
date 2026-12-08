@@ -1,0 +1,163 @@
+diff --git a/frontend/src/pages/assessment/analytics/TniPanel.tsx b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+index a12144d..fa60408 100644
+--- a/frontend/src/pages/assessment/analytics/TniPanel.tsx
++++ b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+@@ -26,19 +26,20 @@ const s: Record<string, React.CSSProperties> = {
+ }
+ 
+ const BAND_LABEL: Record<string, string> = {
+-  red: 'Red', amber: 'Amber', green: 'Green', low_evidence: 'Not enough evidence',
++  red: 'Red', amber: 'Amber', green: 'Green',
+ }
+ const BAND_STYLE: Record<string, React.CSSProperties> = {
+   red: { background: '#fee2e2', color: '#991b1b' },
+   amber: { background: '#fef3c7', color: '#92400e' },
+   green: { background: '#dcfce7', color: '#166534' },
+-  low_evidence: { background: '#f3f4f6', color: '#6b7280' },
+ }
++const LIMITED_STYLE: React.CSSProperties = { background: '#f3f4f6', color: '#6b7280' }
+ const GAP_STYLE: Record<string, React.CSSProperties> = {
+   check_questions: { background: '#ede9fe', color: '#5b21b6' },
+   group: { background: '#fee2e2', color: '#991b1b' },
+   individual: { background: '#e0f2fe', color: '#075985' },
+   watch: { background: '#f3f4f6', color: '#374151' },
++  recheck: { background: '#f3f4f6', color: '#374151' },
+ }
+ const FLAG_LABEL: Record<string, string> = {
+   misleading: 'Misleading', skipped: 'Often skipped', very_hard: 'Very hard', strong_miss: 'Strong coders miss it',
+@@ -52,6 +53,12 @@ function BandPill({ band }: { band: string | null }) {
+   return <span style={{ ...s.pill, ...BAND_STYLE[band] }}>{BAND_LABEL[band]}</span>
+ }
+ 
++/** Thin evidence is a tag beside the band, never a band of its own. */
++function LimitedTag({ t }: { t: any }) {
++  if (!t.limited) return null
++  return <span style={{ ...s.pill, ...LIMITED_STYLE, fontWeight: 600 }}>Limited data · {t.limited_text}</span>
++}
++
+ export function TniPanel({ tni }: { tni: any }) {
+   const [showAllCards, setShowAllCards] = useState(false)
+   const [open, setOpen] = useState<string | null>(null)
+@@ -59,7 +66,6 @@ export function TniPanel({ tni }: { tni: any }) {
+   const topics: any[] = tni?.topics || []
+   const needs = useMemo(() => topics.filter(t => t.band === 'red' || t.band === 'amber'), [topics])
+   const green = useMemo(() => topics.filter(t => t.band === 'green'), [topics])
+-  const thin = useMemo(() => topics.filter(t => t.band === 'low_evidence'), [topics])
+   const cards = showAllCards ? needs : needs.slice(0, TOPIC_CARDS)
+   const sum = tni?.summary || {}
+   const ev = tni?.evidence || {}
+@@ -69,7 +75,8 @@ export function TniPanel({ tni }: { tni: any }) {
+       <div style={s.h}>Training Need Identification (TNI)</div>
+       <div style={s.sub}>
+         Topic accuracy in RAG bands: green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
+-        A topic is judged only with {ev.min_answers ?? 5}+ answers across {ev.min_questions ?? 2}+ questions; below that it shows grey.
++        Every answered topic is banded from this batch's answers; one with fewer than {ev.min_answers ?? 5} answers
++        or {ev.min_questions ?? 2} questions is tagged limited data — re-check it on the next paper before planning training.
+         These are coaching bands, not the pass mark each paper was graded against.
+       </div>
+ 
+@@ -77,7 +84,7 @@ export function TniPanel({ tni }: { tni: any }) {
+         <span style={{ ...s.pill, ...BAND_STYLE.red }}>{sum.red ?? 0} red</span>
+         <span style={{ ...s.pill, ...BAND_STYLE.amber }}>{sum.amber ?? 0} amber</span>
+         <span style={{ ...s.pill, ...BAND_STYLE.green }}>{sum.green ?? 0} green</span>
+-        <span style={{ ...s.pill, ...BAND_STYLE.low_evidence }}>{sum.low_evidence ?? 0} not enough evidence</span>
++        {sum.limited > 0 && <span style={{ ...s.pill, ...LIMITED_STYLE }}>{sum.limited} on limited data</span>}
+         {sum.check_questions > 0 && (
+           <span style={{ ...s.pill, ...GAP_STYLE.check_questions }}>{sum.check_questions} to check before teaching</span>
+         )}
+@@ -85,7 +92,7 @@ export function TniPanel({ tni }: { tni: any }) {
+ 
+       <div style={s.section}>Topics needing training</div>
+       {needs.length === 0
+-        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every topic with enough evidence is at {TOPIC_GREEN}% or above.</div>
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every answered topic is at {TOPIC_GREEN}% or above.</div>
+         : cards.map(t => (
+           <TopicCard key={t.topic_key} t={t} open={open === t.topic_key}
+             onToggle={() => setOpen(open === t.topic_key ? null : t.topic_key)} />
+@@ -102,12 +109,6 @@ export function TniPanel({ tni }: { tni: any }) {
+           <ChipList items={green} band="green" />
+         </>
+       )}
+-      {thin.length > 0 && (
+-        <>
+-          <div style={s.section}>Not enough evidence yet</div>
+-          <ChipList items={thin} band="low_evidence" />
+-        </>
+-      )}
+ 
+       {(tni?.papers || []).length > 1 && <ProgressGrid tni={tni} />}
+ 
+@@ -120,9 +121,10 @@ function ChipList({ items, band }: { items: any[]; band: string }) {
+   return (
+     <div style={{ maxHeight: 120, overflowY: 'auto' }}>
+       {items.map(t => (
+-        <span key={t.topic_key} title={`${t.correct} of ${t.total} answers correct across ${t.questions} question(s)`}
++        <span key={t.topic_key}
++          title={`${t.correct} of ${t.total} answers correct across ${t.questions} question(s)${t.limited ? ' — limited data, re-check on the next paper' : ''}`}
+           style={{ ...s.pill, ...BAND_STYLE[band], margin: '3px 4px 3px 0' }}>
+-          {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : 'NA'} · {t.total}</span>
++          {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : 'NA'} · {t.total}{t.limited ? ' · limited data' : ''}</span>
+         </span>
+       ))}
+     </div>
+@@ -141,8 +143,9 @@ function TopicCard({ t, open, onToggle }: { t: any; open: boolean; onToggle: ()
+         <span style={{ color: '#7c3aed' }}>{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+         <span style={{ fontWeight: 800, fontSize: 13, color: '#111' }}>{t.topic}</span>
+         <BandPill band={t.band} />
++        <LimitedTag t={t} />
+         <span style={{ fontWeight: 800, fontSize: 13, color: topicRagColor(t.accuracy_pct) }}>{t.accuracy_pct}%</span>
+-        <span style={s.muted}>{t.correct}/{t.total} answers · {t.questions} questions</span>
++        <span style={s.muted}>{t.correct}/{t.total} answers · {t.questions} question{t.questions !== 1 ? 's' : ''}</span>
+         {t.gap && <span style={{ ...s.pill, ...GAP_STYLE[t.gap] }}>{t.gap_text}</span>}
+         {cm && <span style={{ ...s.muted, marginLeft: 'auto' }}>{cm.total} matching chart{cm.total !== 1 ? 's' : ''} in Chart Library</span>}
+       </button>
+@@ -266,14 +269,17 @@ function ProgressGrid({ tni }: { tni: any }) {
+     () => (tni.topics || []).filter((t: any) => (t.progress || []).filter((p: any) => p.total > 0).length >= 2),
+     [tni])
+   const shown = all ? rows : rows.slice(0, GRID_CAP)
++  // A line needs two papers with enough answers; a limited cell is in the
++  // grid below but measures no trend.
+   const lineTopics = useMemo(
+-    () => rows.filter((t: any) => t.band === 'red' || t.band === 'amber').slice(0, 5),
++    () => rows.filter((t: any) => (t.band === 'red' || t.band === 'amber')
++      && t.progress.filter((c: any) => c.total > 0 && !c.limited).length >= 2).slice(0, 5),
+     [rows])
+   const lineData = useMemo(() => papers.map((p: any, i: number) => {
+     const d: any = { paper: p.name }
+     for (const t of lineTopics) {
+       const c = t.progress[i]
+-      d[t.topic] = c && c.total >= (tni.evidence?.min_cell_answers ?? 3) ? c.accuracy_pct : null
++      d[t.topic] = c && c.total > 0 && !c.limited ? c.accuracy_pct : null
+     }
+     return d
+   }), [papers, lineTopics, tni])
+@@ -290,8 +296,8 @@ function ProgressGrid({ tni }: { tni: any }) {
+     <>
+       <div style={s.section}>Progress across this batch's papers</div>
+       <div style={s.sub}>
+-        Each paper in date order; the change is from the topic's previous judged paper. A cell with fewer than
+-        {' '}{tni.evidence?.min_cell_answers ?? 3} answers is shown but not judged.
++        Each paper in date order; the change is from the topic's previous paper with enough answers. A cell with
++        fewer than {tni.evidence?.min_cell_answers ?? 3} answers is coloured but marked limited, and no change is measured from it.
+       </div>
+       {lineTopics.length > 0 && (
+         <div style={{ height: 220, marginBottom: 12 }}>
+@@ -327,12 +333,14 @@ function ProgressGrid({ tni }: { tni: any }) {
+               <tr key={t.topic_key}>
+                 <td style={{ ...s.td, fontWeight: 700, whiteSpace: 'nowrap' }}>{t.topic}</td>
+                 {t.progress.map((c: any) => {
+-                  const judged = c.band && c.band !== 'low_evidence'
++                  const banded = !!c.band
+                   return (
+-                    <td key={c.paper} title={c.total ? `${c.correct} of ${c.total} correct` : 'Not on this paper'}
+-                      style={{ ...s.td, textAlign: 'center', background: judged ? topicRagBg(c.accuracy_pct) : '#f9fafb',
+-                        color: judged ? topicRagColor(c.accuracy_pct) : '#9ca3af', fontWeight: 700 }}>
++                    <td key={c.paper}
++                      title={c.total ? `${c.correct} of ${c.total} correct${c.limited ? ' — limited data' : ''}` : 'Not on this paper'}
++                      style={{ ...s.td, textAlign: 'center', background: banded ? topicRagBg(c.accuracy_pct) : '#f9fafb',
++                        color: banded ? topicRagColor(c.accuracy_pct) : '#9ca3af', fontWeight: 700 }}>
+                       {c.total ? `${c.accuracy_pct}%` : '—'}
++                      {c.limited && <div style={{ fontSize: 10, fontWeight: 600, color: '#6b7280' }}>limited · n={c.total}</div>}
+                       {c.change != null && c.change !== 0 && (
+                         <div style={{ fontSize: 10, color: c.change > 0 ? '#16a34a' : '#dc2626' }}>
+                           {c.change > 0 ? `↑${c.change}` : `↓${Math.abs(c.change)}`}

@@ -1,0 +1,1597 @@
+From 1804ec0ee99ffc91074c730a730eaf2568ca4bb2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:29:18 +0000
+Subject: [PATCH] CR-012-Dec: Specialty filter in Assessment analytics
+
+A specialty picker beside the period and batch filters. A paper carries a
+specialty mix, so it filters ANSWERS: only sessions whose paper carried
+the specialty, and only its answers in every accuracy. Pass rate, average
+score and a coder's paper score belong to the whole paper, so with a
+specialty picked the API returns them empty and the screens, batch PDF
+and matrix export show that specialty's accuracy instead.
+
+Overview, Topic, Questions and Matrix take it with the window; By
+Specialty keeps every row and highlights the pick; Batches takes it alone
+(list, drill, TNI, batch PDF, TNI workbook). Coder History, the
+single-paper drill-down and per-coder PDFs stay whole-paper. Question
+Signals' own specialty dropdown is removed in favour of the shared one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/analytics.py   | 232 +++++++++++++++---
+ backend/services/assessment_tni.py            |   9 +-
+ backend/services/assessment_tni_export.py     |   4 +
+ backend/services/excel_service.py             |  13 +-
+ backend/services/pdf_report_service.py        |  71 +++++-
+ .../tests/test_assessment_specialty_filter.py | 172 +++++++++++++
+ frontend/src/api/assessmentApi.ts             |  32 ++-
+ .../src/pages/assessment/AnalyticsView.tsx    |   7 +-
+ .../assessment/analytics/BatchAnalysisTab.tsx |  83 +++++--
+ .../assessment/analytics/BySpecialtyTab.tsx   |  14 +-
+ .../assessment/analytics/CoderMatrixTab.tsx   |  36 +--
+ .../pages/assessment/analytics/FilterBar.tsx  |  45 +++-
+ .../assessment/analytics/OverviewTab.tsx      |  54 +++-
+ .../analytics/QuestionSignalsTab.tsx          |   8 -
+ 14 files changed, 670 insertions(+), 110 deletions(-)
+ create mode 100644 backend/tests/test_assessment_specialty_filter.py
+
+diff --git a/backend/routers/assessment_pkg/analytics.py b/backend/routers/assessment_pkg/analytics.py
+index b614b4a..28bffe0 100644
+--- a/backend/routers/assessment_pkg/analytics.py
++++ b/backend/routers/assessment_pkg/analytics.py
+@@ -39,34 +39,96 @@ PASS_THRESHOLD = DEFAULT_PASS_THRESHOLD          # legacy alias
+ 
+ class AFilters:
+     """
+-    The window a trainer is looking through: a date range and a batch.
+-
+-    Deliberately NOT a specialty. A paper carries a specialty MIX — a 50/50
+-    IP-DRG and E&M assessment is not "an IP-DRG assessment", and specialty
+-    lives per-question inside questions_json rather than on the session, so a
+-    session-level specialty filter would be both unexpressible in SQL and
+-    wrong in meaning. The tabs that group BY specialty already answer that
+-    question at the level where it is well defined: the response.
++    The window a trainer is looking through: a date range, a batch and a
++    specialty.
++
++    A paper carries a specialty MIX — a 50/50 IP-DRG and E&M assessment is not
++    "an IP-DRG assessment" — so the specialty filter works at two levels and
++    never at the paper's score:
++      * sessions: only those whose own paper carried a question of it (so
++        completion and head counts describe the people who were tested on it);
++      * answers: only that specialty's answers count toward any accuracy.
++    Pass rate and paper score belong to the whole paper, so with a specialty
++    set they are withheld (None) rather than shown as if they were about it
++    (user, 2026-12).
+     """
+ 
+     def __init__(self, date_from: Optional[str] = None, date_to: Optional[str] = None,
+-                 batch_name: Optional[str] = None):
++                 batch_name: Optional[str] = None, specialty: Optional[str] = None):
+         self.date_from = date_from
+         self.date_to = date_to
+         self.batch_name = batch_name
++        self.specialty = (specialty or "").strip() or None
+ 
+     @property
+     def active(self) -> bool:
+-        return bool(self.date_from or self.date_to or self.batch_name)
++        return bool(self.date_from or self.date_to or self.batch_name or self.specialty)
++
++    def keeps(self, specialty: Optional[str]) -> bool:
++        """Does an answer/question of this specialty count in this window?"""
++        return not self.specialty or (specialty or "Unknown") == self.specialty
++
++    def without_specialty(self) -> "AFilters":
++        return AFilters(self.date_from, self.date_to, self.batch_name)
+ 
+ 
+ def filters(
+     date_from: Optional[str] = None,
+     date_to: Optional[str] = None,
+     batch_name: Optional[str] = None,
++    specialty: Optional[str] = None,
+ ) -> AFilters:
+     """FastAPI dependency — one filter contract for every analytics endpoint."""
+-    return AFilters(date_from, date_to, batch_name)
++    return AFilters(date_from, date_to, batch_name, specialty)
++
++
++def q_specialty(q: dict) -> str:
++    """A served question's specialty, the way every reader here spells a blank."""
++    return q.get("specialty", "") or "Unknown"
++
++
++def assessments_carrying(db: Session, specialty: str) -> set:
++    """
++    Ids of the assessments where at least one paper carried the specialty.
++    The text match only narrows which papers are read; each candidate is then
++    confirmed by parsing, stopping at its first paper that carries it.
++    """
++    from sqlalchemy import Text, cast
++    like = "%" + specialty.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
++    rows = (db.query(GeneratedAssessmentStudent.assessment_id, GeneratedAssessmentStudent.questions_json)
++            .filter(cast(GeneratedAssessmentStudent.questions_json, Text).like(like, escape="\\"))
++            .yield_per(200))
++    out: set = set()
++    for aid, raw in rows:
++        if aid not in out and any(q_specialty(q) == specialty for q in _parse_questions(raw)):
++            out.add(aid)
++    return out
++
++
++def sessions_carrying(db: Session, session_rows, specialty: str) -> List[int]:
++    """
++    Ids of the sessions whose own paper carried at least one question of the
++    specialty. `session_rows` are (id, student_slot_id, assessment_id). A
++    session with no slot falls back to its assessment's papers, as the
++    response meta does.
++    """
++    rows = list(session_rows)
++    slot_ids = {r[1] for r in rows if r[1]}
++    no_slot_aids = {r[2] for r in rows if not r[1]}
++    has_slot: set = set()
++    has_aid: set = set()
++    if slot_ids:
++        for sid, raw in (db.query(GeneratedAssessmentStudent.id, GeneratedAssessmentStudent.questions_json)
++                         .filter(GeneratedAssessmentStudent.id.in_(slot_ids)).all()):
++            if any(q_specialty(q) == specialty for q in _parse_questions(raw)):
++                has_slot.add(sid)
++    if no_slot_aids:
++        for aid, raw in (db.query(GeneratedAssessmentStudent.assessment_id,
++                                  GeneratedAssessmentStudent.questions_json)
++                         .filter(GeneratedAssessmentStudent.assessment_id.in_(no_slot_aids)).all()):
++            if aid not in has_aid and any(q_specialty(q) == specialty for q in _parse_questions(raw)):
++                has_aid.add(aid)
++    return [r[0] for r in rows if (r[1] in has_slot if r[1] else r[2] in has_aid)]
+ 
+ 
+ def _session_q(db: Session, f: AFilters):
+@@ -112,6 +174,11 @@ def _session_q(db: Session, f: AFilters):
+             q = q.filter(when < dt_cls(d.year, d.month, d.day, tzinfo=timezone.utc) + timedelta(days=1))
+         except ValueError:
+             pass
++    if f.specialty:
++        ids = sessions_carrying(db, q.with_entities(
++            AssessmentSession.id, AssessmentSession.student_slot_id, AssessmentSession.assessment_id).all(),
++            f.specialty)
++        q = q.filter(AssessmentSession.id.in_(ids or [-1]))
+     return q
+ 
+ 
+@@ -219,6 +286,26 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
+     overall_pass_rate = round(passed / len(results) * 100, 1) if results else 0.0
+     avg_score = round(sum(r.score_pct for r in results) / len(results), 1) if results else 0.0
+ 
++    # With a specialty set, a paper's score and pass are about the whole mixed
++    # paper, not this specialty: withheld, and accuracy on its answers stands
++    # in their place — overall and per assessment.
++    spec_acc = None
++    spec_by_assessment: Dict[int, List[int]] = {}
++    if f.specialty:
++        overall_pass_rate = avg_score = None
++        spec_of, _t, sub_ids = _build_response_meta(db, f)
++        c = t = 0
++        for resp in (db.query(AssessmentResponse)
++                     .filter(AssessmentResponse.session_id.in_(sub_ids or [-1])).all()):
++            if not answered(resp) or not f.keeps(spec_of(resp)):
++                continue
++            ok = int(bool(effective_correct(resp)))
++            c, t = c + ok, t + 1
++            pa = spec_by_assessment.setdefault(sess_assessment.get(resp.session_id), [0, 0])
++            pa[0] += ok
++            pa[1] += 1
++        spec_acc = {"correct": c, "total": t, "accuracy_pct": round(c / t * 100, 1) if t else None}
++
+     # Completion rate — submitted out of every session issued in this window,
+     # which now includes the lapsed ones as their own status rather than as
+     # perpetual "pending".
+@@ -248,6 +335,8 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
+                     specialty_counts[sp] = specialty_counts.get(sp, 0) + 1
+ 
+     top_specialties = sorted(specialty_counts.items(), key=lambda x: -x[1])[:3]
++    if f.specialty:
++        top_specialties = []     # one specialty is selected; nothing to rank
+ 
+     # Per-assessment pass rates for bar chart (last 10 assessments with results
+     # IN THIS WINDOW — an unscoped list would chart papers the rest of the page
+@@ -281,12 +370,18 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
+         if not a_results:      # belt and braces; the query already excludes these
+             continue
+         a_passed = sum(1 for r in a_results if r.score_pct >= marks.get(a.id, DEFAULT_PASS_THRESHOLD))
+-        per_assessment.append({
++        row = {
+             "assessment_id": a.id,
+             "assessment_name": a.assessment_name,
+             "pass_rate": round(a_passed / len(a_results) * 100, 1),
+             "submitted_count": len(a_results),
+-        })
++        }
++        if f.specialty:
++            c, t = spec_by_assessment.get(a.id, [0, 0])
++            if not t:
++                continue
++            row.update(pass_rate=None, correct=c, total=t, accuracy_pct=round(c / t * 100, 1))
++        per_assessment.append(row)
+ 
+     # Unique coders assessed
+     unique_coders = len({coder_key(s) for s in submitted_sessions})
+@@ -310,6 +405,8 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
+         "auto_submit_rate": auto_submit_rate,
+         "top_specialties": [{"specialty": s, "count": c} for s, c in top_specialties],
+         "per_assessment_pass_rates": per_assessment,
++        "specialty": f.specialty,
++        "specialty_accuracy": spec_acc,
+     }
+ 
+ 
+@@ -845,8 +942,12 @@ def _build_response_meta(db: Session, f: Optional[AFilters] = None) -> tuple:
+ 
+ @router.get("/analytics/by-specialty")
+ def analytics_by_specialty(db: Session = Depends(get_db), f: AFilters = Depends(filters)):
+-    """Aggregate accuracy and volume metrics grouped by specialty across all assessments."""
+-    spec_of, _topic_of, submitted_session_ids = _build_response_meta(db, f)
++    """Aggregate accuracy and volume metrics grouped by specialty across all assessments.
++
++    The specialty filter does not narrow this tab: it IS the per-specialty
++    view, so every specialty stays listed and the screen marks the selected
++    one. It also feeds the filter's own list of specialties."""
++    spec_of, _topic_of, submitted_session_ids = _build_response_meta(db, f.without_specialty())
+ 
+     if not submitted_session_ids:
+         return {"specialties": []}
+@@ -927,8 +1028,10 @@ def analytics_by_topic(db: Session = Depends(get_db), f: AFilters = Depends(filt
+     for resp in responses:
+         if not answered(resp):
+             continue
+-        tp = topic_of(resp)
+         sp = spec_of(resp)
++        if not f.keeps(sp):
++            continue
++        tp = topic_of(resp)
+         if tp not in topic_map:
+             topic_map[tp] = {"correct": 0, "total": 0, "coders": set(), "specialties": set()}
+         topic_map[tp]["total"] += 1
+@@ -965,7 +1068,7 @@ def analytics_by_topic(db: Session = Depends(get_db), f: AFilters = Depends(filt
+ 
+ 
+ @router.get("/analytics/by-batch")
+-def analytics_by_batch(db: Session = Depends(get_db)):
++def analytics_by_batch(db: Session = Depends(get_db), specialty: Optional[str] = None):
+     """
+     Every batch, with its assessments and their scores.
+ 
+@@ -975,8 +1078,16 @@ def analytics_by_batch(db: Session = Depends(get_db)):
+     from, and the comment there still explains why: fine on a few hundred rows
+     and fatal on a year of them. Only SUBMITTED sessions with a result can
+     contribute a score, so only those are fetched.
++
++    With `specialty`, only batches and assessments whose papers carried it are
++    listed, and score and pass rate are withheld — they belong to the whole
++    mixed paper. Its accuracy is in the batch's own drill-down.
+     """
++    specialty = (specialty or "").strip() or None
+     assessments = db.query(GeneratedAssessment).order_by(GeneratedAssessment.generated_at.desc()).all()
++    if specialty:
++        carrying = assessments_carrying(db, specialty)
++        assessments = [a for a in assessments if a.id in carrying]
+ 
+     # One pass over the rows that can actually contribute, keyed by assessment.
+     rows = (db.query(AssessmentSession, AssessmentResult)
+@@ -1040,6 +1151,8 @@ def analytics_by_batch(db: Session = Depends(get_db)):
+ 
+         a_pass_rate = round(sum(a_passes) / len(a_passes) * 100, 1) if a_passes else None
+         a_avg = round(sum(a_scores) / len(a_scores), 1) if a_scores else None
++        if specialty:
++            a_pass_rate = a_avg = None
+         batch_map[bkey]["all_scores"].extend(a_scores)
+         batch_map[bkey].setdefault("all_passes", []).extend(a_passes)
+         batch_map[bkey]["assessments"].append({
+@@ -1072,22 +1185,32 @@ def analytics_by_batch(db: Session = Depends(get_db)):
+             "expired_count": d["expired"],
+             "completion_rate": round(submitted / issued_count * 100, 1)
+             if issued_count else None,
+-            "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
++            "avg_score": (round(sum(scores) / len(scores), 1) if scores else None) if not specialty else None,
+             "pass_rate": (round(sum(d.get("all_passes", [])) / len(d["all_passes"]) * 100, 1)
+-                          if d.get("all_passes") else None),
++                          if d.get("all_passes") and not specialty else None),
+             "assessments": d["assessments"],
+         })
+ 
+     batches.sort(key=lambda b: b["batch_key"] == "__ungrouped__")  # null batch last
+-    return {"batches": batches}
++    return {"batches": batches, "specialty": specialty}
+ 
+ 
+ @router.get("/analytics/batch-drill")
+ def analytics_batch_drill(
+     batch_name: Optional[str] = Query(default=None),
+     batch_key: Optional[str] = Query(default=None),
++    specialty: Optional[str] = Query(default=None),
+     db: Session = Depends(get_db),
+ ):
++    """
++    One batch: TNI, coder x topic matrix, scores.
++
++    With `specialty`, only the papers carrying it and only its answers count;
++    a paper's score and pass belong to the whole mixed paper, so pass rate and
++    average score are withheld and each coder's figures become their accuracy
++    on that specialty's answers, first paper to latest (`score_basis`).
++    """
++    specialty = (specialty or "").strip() or None
+     if batch_key == "__ungrouped__" or (batch_key is None and batch_name == "Ungrouped"):
+         assessments = db.query(GeneratedAssessment).filter(
+             GeneratedAssessment.batch_name.is_(None)).all()
+@@ -1110,6 +1233,10 @@ def analytics_batch_drill(
+         AssessmentSession.assessment_id.in_(assessment_ids),
+         AssessmentSession.status == "submitted"
+     ).order_by(AssessmentSession.submitted_at.asc()).all()
++    if specialty:
++        keep = set(sessions_carrying(
++            db, [(s.id, s.student_slot_id, s.assessment_id) for s in sessions], specialty))
++        sessions = [s for s in sessions if s.id in keep]
+ 
+     session_ids = [s.id for s in sessions]
+     responses = db.query(AssessmentResponse).filter(AssessmentResponse.session_id.in_(session_ids)).all()
+@@ -1134,6 +1261,9 @@ def analytics_batch_drill(
+             if qid and key not in qid_topic:
+                 qid_topic[key] = q.get("topic", "") or "Unknown"
+                 qid_specialty[key] = q.get("specialty", "") or "Unknown"
++    if specialty:
++        # Only this specialty's questions: its topics, its answers.
++        qid_topic = {k: v for k, v in qid_topic.items() if qid_specialty.get(k) == specialty}
+ 
+     canon = canonical_topics(qid_topic.values())
+     qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
+@@ -1144,6 +1274,9 @@ def analytics_batch_drill(
+     coder_sessions: Dict[str, List] = {}
+ 
+     session_map = {s.id: s for s in sessions}
++    # Per session, correct/total on the answers counted — under a specialty,
++    # that specialty's accuracy is what stands in for the paper's score.
++    spec_by_session: Dict[int, List[int]] = {}
+     for resp in responses:
+         if not answered(resp):
+             continue
+@@ -1154,20 +1287,34 @@ def analytics_batch_drill(
+         # coder_key is the employee id where there is one, so it identifies but
+         # does not NAME. Carry the readable label alongside, or the matrix shows
+         # a column of bare ids nobody can match to a person.
++        qk = _qkey(s.assessment_id, resp.question_id)
++        if specialty and qk not in qid_topic:
++            continue
+         coder_label.setdefault(coder, {"coder_name": s.coder_name, "employee_id": s.employee_id})
+-        topic = qid_topic.get(_qkey(s.assessment_id, resp.question_id), "Unknown")
++        topic = qid_topic.get(qk, "Unknown")
+         coder_topic.setdefault(coder, {}).setdefault(topic, {"correct": 0, "total": 0})
+         coder_topic[coder][topic]["total"] += 1
+-        if effective_correct(resp):
++        ok = bool(effective_correct(resp))
++        if ok:
+             coder_topic[coder][topic]["correct"] += 1
++        sa = spec_by_session.setdefault(s.id, [0, 0])
++        sa[0] += int(ok)
++        sa[1] += 1
+ 
+     for s in sessions:
+         r = result_map.get(s.id)
++        if specialty:
++            c, t = spec_by_session.get(s.id, [0, 0])
++            if not (r and t):
++                continue
++            pct = c / t * 100
++        else:
++            pct = r.score_pct if r else None
+         if r:
+             coder_label.setdefault(coder_key(s),
+                                    {"coder_name": s.coder_name, "employee_id": s.employee_id})
+             coder_sessions.setdefault(coder_key(s), []).append({
+-                "score_pct": r.score_pct,
++                "score_pct": pct,
+                 "submitted_at": r.submitted_at,
+                 "assessment_name": next((a.assessment_name for a in assessments if a.id == s.assessment_id), ""),
+             })
+@@ -1229,7 +1376,7 @@ def analytics_batch_drill(
+     # The TNI bands topics on the RAG bands (85 / 75) and tags those resting on
+     # too few answers as limited. weak/strong come from it so the boxes, the
+     # PDF and the TNI agree; limited topics sort after the ones to act on.
+-    tni = build_tni(db, assessments)
++    tni = build_tni(db, assessments, specialty=specialty)
+     tni_by_key = {t["topic_key"]: t for t in tni["topics"]}
+     for t in topic_summary:
+         bt = tni_by_key.get(topic_key(t["topic"])) or {}
+@@ -1245,6 +1392,13 @@ def analytics_batch_drill(
+     topic_marks = _thresholds(db)
+     all_passes = [result_map[s.id].score_pct >= topic_marks.get(s.assessment_id, DEFAULT_PASS_THRESHOLD)
+                   for s in sessions if s.id in result_map]
++    spec_acc = None
++    if specialty:
++        # Whole-paper figures say nothing about one specialty: withheld.
++        all_scores, all_passes = [], []
++        c = sum(v[0] for v in spec_by_session.values())
++        t = sum(v[1] for v in spec_by_session.values())
++        spec_acc = {"correct": c, "total": t, "accuracy_pct": round(c / t * 100, 1) if t else None}
+ 
+     return {
+         "batch_name": out_name,
+@@ -1267,12 +1421,16 @@ def analytics_batch_drill(
+         "amber_at": AMBER_AT,
+         "tni": tni,
+         "assessments": [{"id": a.id, "name": a.assessment_name, "generated_at": a.generated_at.isoformat() if a.generated_at else None} for a in assessments],
++        "specialty": specialty,
++        "specialty_accuracy": spec_acc,
++        # What a coder row's latest/first/delta are measured in.
++        "score_basis": "specialty_accuracy" if specialty else "paper_score",
+     }
+ 
+ 
+ @router.get("/analytics/batch-drill/{batch_name}")
+ def analytics_batch_drill_legacy(batch_name: str, db: Session = Depends(get_db)):
+-    return analytics_batch_drill(batch_name=batch_name, batch_key=None, db=db)
++    return analytics_batch_drill(batch_name=batch_name, batch_key=None, specialty=None, db=db)
+ 
+ 
+ @router.get("/analytics/coder-matrix.xlsx")
+@@ -1302,6 +1460,7 @@ def coder_matrix_export(db: Session = Depends(get_db), f: AFilters = Depends(fil
+         "Coder Matrix", "Coder",
+         [{"key": sp, "label": sp, "sub": None} for sp in specialties],
+         rows,
++        overall=not f.specialty,
+     )
+     return StreamingResponse(
+         io.BytesIO(payload),
+@@ -1348,11 +1507,12 @@ def assessment_coder_report_pdf(
+ def assessment_batch_report_pdf(
+     batch_name: str,
+     batch_key: Optional[str] = None,
++    specialty: Optional[str] = None,
+     db: Session = Depends(get_db),
+ ):
+     from fastapi.responses import StreamingResponse
+     import io
+-    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
++    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, specialty=specialty, db=db)
+     from services.pdf_report_service import generate_assessment_batch_report_pdf
+     pdf_bytes = generate_assessment_batch_report_pdf(data)
+     safe_name = batch_name.replace(" ", "_")
+@@ -1367,13 +1527,14 @@ def assessment_batch_report_pdf(
+ def assessment_batch_tni_xlsx(
+     batch_name: str,
+     batch_key: Optional[str] = None,
++    specialty: Optional[str] = None,
+     db: Session = Depends(get_db),
+ ):
+     """The batch TNI as a workbook: topics, questions, per-coder actions and progress."""
+     from fastapi.responses import StreamingResponse
+     import io
+     from services.assessment_tni_export import tni_workbook
+-    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
++    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, specialty=specialty, db=db)
+     payload = tni_workbook(data)
+     safe_name = batch_name.replace(" ", "_")
+     return StreamingResponse(
+@@ -1524,6 +1685,8 @@ def analytics_question_signals(
+             continue
+         qid = r.question_id
+         key = _question_signal_key(session_assessment.get(r.session_id), qid)
++        if f.specialty and not f.keeps(meta.get(key, {}).get("specialty")):
++            continue
+         d = stats.setdefault(key, {"question_id": qid, "attempts": 0, "correct": 0, "blank": 0,
+                                    "options": {}, "coders": set()})
+         d["attempts"] += 1
+@@ -1633,9 +1796,11 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
+         s = session_map.get(resp.session_id)
+         if not s:
+             continue
++        sp = spec_of(resp)
++        if not f.keeps(sp):
++            continue
+         key = coder_key(s)
+         coder_label.setdefault(key, {"coder_name": s.coder_name, "employee_id": s.employee_id})
+-        sp = spec_of(resp)
+         coder_spec.setdefault(key, {}).setdefault(sp, {"correct": 0, "total": 0})
+         coder_spec[key][sp]["total"] += 1
+         if effective_correct(resp):
+@@ -1664,7 +1829,9 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
+                 {"correct": d["correct"], "total": d["total"]} if d and d["total"] else None
+             )
+         scores = coder_overall.get(coder, [])
+-        row["avg_score"] = round(sum(scores) / len(scores), 1) if scores else None
++        # A paper's score is about the whole mixed paper — withheld under a
++        # specialty, where the one column is the figure that applies.
++        row["avg_score"] = (round(sum(scores) / len(scores), 1) if scores else None) if not f.specialty else None
+         row["assessments_taken"] = len(scores)
+         gaps = [
+             {"specialty": sp, "accuracy_pct": acc, "correct": row["specialty_counts"][sp]["correct"],
+@@ -1677,10 +1844,15 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
+         row["weakest_specialty"] = gaps[0] if gaps else None
+         coders.append(row)
+ 
+-    coders.sort(key=lambda x: (-(x["gap_count"] or 0), x["avg_score"] if x["avg_score"] is not None else 999))
++    if f.specialty:
++        coders.sort(key=lambda x: (x["specialties"].get(f.specialty) if x["specialties"].get(f.specialty)
++                                   is not None else 999, (x["coder_name"] or "").casefold()))
++    else:
++        coders.sort(key=lambda x: (-(x["gap_count"] or 0), x["avg_score"] if x["avg_score"] is not None else 999))
+     return {
+         "coders": coders,
+         "specialties": all_specialties,
++        "specialty": f.specialty,
+         # The bar the UI should mark "below threshold" against.
+         "default_pass_threshold": DEFAULT_PASS_THRESHOLD,
+     }
+diff --git a/backend/services/assessment_tni.py b/backend/services/assessment_tni.py
+index 411563c..284429f 100644
+--- a/backend/services/assessment_tni.py
++++ b/backend/services/assessment_tni.py
+@@ -206,10 +206,14 @@ def chart_matches(db: Session, topic_labels: List[str]) -> Dict[str, dict]:
+ 
+ # ── the build ───────────────────────────────────────────────────────────────
+ 
+-def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
++def build_tni(db: Session, assessments: list, with_charts: bool = True,
++              specialty: Optional[str] = None) -> dict:
+     """
+     Everything the TNI shows for one batch (a list of Assessment rows).
+ 
++    With `specialty`, only questions of that specialty are read, so every
++    topic, question, coder action and progress cell is about it alone.
++
+     Counting follows the module's rules: submitted sessions only, a trainer's
+     correction is the verdict, a voided question counts for no one, and an
+     unanswered question is not in an accuracy denominator.
+@@ -256,6 +260,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+             qid = q.get("question_id")
+             if not qid or is_voided(q):
+                 continue
++            if specialty and (q.get("specialty") or UNKNOWN) != specialty:
++                continue
+             # Label by the commonest spelling across distinct questions (as
+             # canonical_topics does), not across answers, so this and the
+             # drill's matrix name a merged topic the same way.
+@@ -496,6 +502,7 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+ 
+     counts = Counter(t["band"] for t in topics)
+     return {
++        "specialty": specialty,
+         "bands": {"green_at": GREEN_AT, "amber_at": AMBER_AT},
+         "evidence": {"min_answers": MIN_ANSWERS, "min_questions": MIN_QUESTIONS,
+                      "min_coder_answers": MIN_CODER_ANSWERS, "min_cell_answers": MIN_CELL_ANSWERS},
+diff --git a/backend/services/assessment_tni_export.py b/backend/services/assessment_tni_export.py
+index 1d8d846..0b23688 100644
+--- a/backend/services/assessment_tni_export.py
++++ b/backend/services/assessment_tni_export.py
+@@ -58,6 +58,10 @@ def _wrap(ws, cols):
+ def tni_workbook(drill: dict) -> bytes:
+     tni = drill["tni"]
+     name = drill.get("batch_name") or "Batch"
++    if drill.get("specialty"):
++        # Every sheet title carries it, so a filtered workbook cannot be read
++        # as the whole batch.
++        name = f"{name} — {drill['specialty']} only"
+     bands_note = (f"RAG: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below {AMBER_AT:g}%. "
+                   f"Every answered topic is banded from this batch's answers; one with fewer than "
+                   f"{tni['evidence']['min_answers']} answers or {tni['evidence']['min_questions']} questions is "
+diff --git a/backend/services/excel_service.py b/backend/services/excel_service.py
+index 466c17d..29e6bb5 100644
+--- a/backend/services/excel_service.py
++++ b/backend/services/excel_service.py
+@@ -1035,7 +1035,8 @@ def export_batch_analytics(rows: list) -> bytes:
+     return buf.getvalue()
+ 
+ 
+-def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) -> bytes:
++def export_grid(sheet_title: str, row_header: str, columns: list, rows: list,
++                overall: bool = True) -> bytes:
+     """
+     A wide grid: one row per entity, one column per column, values in between.
+ 
+@@ -1046,6 +1047,9 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
+ 
+     columns: [{"key": ..., "label": ..., "sub": ...}]
+     rows:    [{"label": ..., "sub": ..., "values": {key: value}, "overall": ...}]
++    overall: False leaves the Overall column out, for a view where no overall
++             figure applies (a specialty-filtered matrix: a paper's score is
++             about the whole paper, not one specialty).
+     """
+     wb = Workbook()
+     ws = wb.active
+@@ -1058,8 +1062,9 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
+         _header(ws, i, 1, label)
+         ws.column_dimensions[get_column_letter(i)].width = 16
+     overall_col = len(columns) + 2
+-    _header(ws, overall_col, 1, "Overall")
+-    ws.column_dimensions[get_column_letter(overall_col)].width = 12
++    if overall:
++        _header(ws, overall_col, 1, "Overall")
++        ws.column_dimensions[get_column_letter(overall_col)].width = 12
+ 
+     ws.row_dimensions[1].height = 30
+     # Both panes: the row labels and the header must survive scrolling in a
+@@ -1078,7 +1083,7 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
+             # nothing, and a 0 would drag any average taken over the column.
+             if v is not None:
+                 ws.cell(r, i, v)
+-        if row.get("overall") is not None:
++        if overall and row.get("overall") is not None:
+             ws.cell(r, overall_col, row["overall"])
+ 
+     buf = io.BytesIO()
+diff --git a/backend/services/pdf_report_service.py b/backend/services/pdf_report_service.py
+index e0a0739..efdcf79 100644
+--- a/backend/services/pdf_report_service.py
++++ b/backend/services/pdf_report_service.py
+@@ -7,6 +7,7 @@ the top of each report so a leadership reader gets the headline in one glance.
+ import io
+ from datetime import datetime
+ from typing import Optional
++from xml.sax.saxutils import escape as _xml_escape
+ 
+ from reportlab.lib import colors
+ from reportlab.lib.pagesizes import letter
+@@ -1277,7 +1278,8 @@ def _batch_tni_section(elements, tni: dict):
+     from xml.sax.saxutils import escape
+     topics = tni.get("topics") or []
+     ev = tni.get("evidence") or {}
+-    _section_heading(elements, "Training Need Identification")
++    _section_heading(elements, "Training Need Identification"
++                     + (f" — {tni['specialty']}" if tni.get("specialty") else ""))
+     elements.append(Paragraph(
+         f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
+         f"{AMBER_AT:g}%, from this batch's answers only. A topic with fewer than {ev.get('min_answers', 5)} answers or "
+@@ -1384,17 +1386,68 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
+     # target the verdict above is judged on. Two different questions.
+     pass_threshold = data.get("default_pass_threshold") or 90
+ 
++    specialty = data.get("specialty")
+     _header(elements, "Batch Performance Report", [
+-        f"Batch: {batch_name}  |  {assessment_count} Assessments  |  {total_coders} Coders",
++        f"Batch: {batch_name}  |  {assessment_count} Assessments  |  {total_coders} Coders"
++        + (f"  |  Specialty: {specialty}" if specialty else ""),
+     ])
+ 
+-    if pass_rate >= rate_target:
++    if specialty:
++        # A specialty view: pass rate and paper score are about the whole mixed
++        # paper, so the verdict is that specialty's accuracy on the topic bands.
++        from services.assessment_tni import GREEN_AT, AMBER_AT, rag
++        sa = data.get("specialty_accuracy") or {}
++        acc = sa.get("accuracy_pct")
++        band = rag(acc)
++        headline, color, bg, border = {
++            "green": ("STRONG", GREEN, GREEN_BG, GREEN_BORDER),
++            "amber": ("WATCH", AMBER, AMBER_BG, AMBER_BORDER),
++            "red": ("NEEDS TRAINING", RED, RED_BG, RED_BORDER),
++        }.get(band, ("NO ANSWERS", GRAY, GREEN_BG, GREEN_BORDER))
++        detail = (f"{specialty}: {acc}% correct — {sa.get('correct', 0)} of {sa.get('total', 0)} answers on "
++                  f"{specialty} questions, against the topic bands (green {GREEN_AT:g}%+, amber {AMBER_AT:g}%+). "
++                  f"Pass rate and paper score are whole-paper figures and are not shown for one specialty."
++                  if acc is not None else f"No {specialty} questions were answered in this batch.")
++        elements.append(_verdict_box(headline, detail, color, bg, border))
++        elements.append(Spacer(1, 12))
++        elements.append(_stat_row([
++            (str(assessment_count), "Assessments"), (str(total_coders), "Coders"),
++            (str(submitted_count), "Submitted"),
++            (f"{acc}%" if acc is not None else "NA", f"{specialty} accuracy"),
++            (f"{sa.get('correct', 0)}/{sa.get('total', 0)}", "Answers correct"),
++        ]))
++        elements.append(Spacer(1, 12))
++        _batch_tni_section(elements, data.get("tni") or {})
++        coder_rows = data.get("coder_rows") or []
++        if coder_rows:
++            _section_heading(elements, f"Coder Accuracy on {specialty}")
++            rows = []
++            for c in sorted(coder_rows, key=lambda c: (c.get("latest_score") is None, c.get("latest_score") or 0)):
++                d = c.get("delta")
++                rows.append([
++                    Paragraph(_xml_escape(c.get("coder_name") or "—"), NORMAL),
++                    _rag_cell(c.get("latest_score")),
++                    Paragraph("—" if d is None else (f"+{d}" if d > 0 else str(d)), NORMAL),
++                    Paragraph(str(c.get("assessment_count", 0)), NORMAL),
++                ])
++            elements.append(_data_table(["Coder", "Latest paper", "Change from first", "Papers"],
++                                        rows, [3, 1.2, 1.2, 1]))
++            elements.append(Paragraph(
++                f"Accuracy on {specialty} questions only, per paper; change is first paper to latest.", SMALL_GRAY))
++            elements.append(Spacer(1, 12))
++    elif pass_rate >= rate_target:
+         headline, color, bg, border = "STRONG BATCH", GREEN, GREEN_BG, GREEN_BORDER
+     elif pass_rate >= acceptable_floor:
+         headline, color, bg, border = "ACCEPTABLE", AMBER, AMBER_BG, AMBER_BORDER
+     else:
+         headline, color, bg, border = "BELOW TARGET", RED, RED_BG, RED_BORDER
+ 
++    if specialty:
++        _batch_assessment_list(elements, data)
++        _footer_note(elements)
++        doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
++        return buf.getvalue()
++
+     detail = (f"{pass_rate}% pass rate across {submitted_count} submissions, against a "
+               f"{rate_target:g}% target. Average score: {avg_score}%.")
+     elements.append(_verdict_box(headline, detail, color, bg, border))
+@@ -1439,6 +1492,14 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
+         elements.append(_data_table(["Coder", "Score", "Delta Change", "Assessments"], cr_rows, [3, 1.2, 1, 1]))
+         elements.append(Spacer(1, 12))
+ 
++    _batch_assessment_list(elements, data)
++
++    _footer_note(elements)
++    doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
++    return buf.getvalue()
++
++
++def _batch_assessment_list(elements, data: dict):
+     assessments = data.get("assessments") or []
+     if assessments:
+         _section_heading(elements, "Assessments in Batch")
+@@ -1450,7 +1511,3 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
+             for a in assessments
+         ]
+         elements.append(_data_table(["Assessment", "Date"], a_rows, [3, 1]))
+-
+-    _footer_note(elements)
+-    doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
+-    return buf.getvalue()
+diff --git a/backend/tests/test_assessment_specialty_filter.py b/backend/tests/test_assessment_specialty_filter.py
+new file mode 100644
+index 0000000..7ce9f25
+--- /dev/null
++++ b/backend/tests/test_assessment_specialty_filter.py
+@@ -0,0 +1,172 @@
++"""
++The specialty filter in Assessment analytics (user, 2026-12).
++
++A paper carries a specialty MIX, so the filter works on answers, never on a
++paper's score: with a specialty set, every accuracy counts only that
++specialty's answers, only sessions whose paper carried it are in the window,
++and pass rate and paper score are withheld rather than shown as if they were
++about it. By Specialty is never narrowed by its own filter.
++
++Setup: batch B1 sits a 50/50 IP-DRG + E/M paper, everyone right on IP-DRG and
++wrong on E/M; batch B2 sits an E/M-only paper.
++"""
++import io
++
++from conftest import make_question
++
++
++def _gen(client, name, batch, mix, n_coders=4, n_questions=4, prefix="C"):
++    coders = [{"coder_name": f"{prefix}{i}", "employee_id": f"{prefix}E{i}"} for i in range(n_coders)]
++    r = client.post("/assessment/generate", json={
++        "assessment_name": name, "coders": coders, "duration_minutes": 60,
++        "total_questions": n_questions, "specialty_mix": mix,
++        "difficulty_mode": "auto", "generated_by": "trainer", "save_config": False,
++        "randomise": True, "batch_name": batch,
++    })
++    assert r.status_code == 200, r.text
++    return r.json()["sessions"]
++
++
++def _sit(client, token, right_if):
++    started = client.post(f"/assessment/take/{token}/start").json()
++    for i, q in enumerate(started["questions"]):
++        want = "Option A" if right_if(q["question_text"]) else "Option B"
++        letter = next(l for l in "ABCD" if q[f"option_{l.lower()}"] == want)
++        client.post(f"/assessment/take/{token}/answer", json={
++            "question_index": i, "question_id": q["question_id"], "selected_answer": letter})
++    assert client.post(f"/assessment/take/{token}/submit",
++                       json={"auto_submitted": False}).status_code == 200
++
++
++def _seed(client, db):
++    make_question(db, specialty="IP-DRG", topic="Sepsis", text="IP one")
++    make_question(db, specialty="IP-DRG", topic="Sepsis", text="IP two")
++    make_question(db, specialty="E/M", topic="MDM", text="EM one")
++    make_question(db, specialty="E/M", topic="MDM", text="EM two")
++    db.commit()
++    mix = [{"specialty": "IP-DRG", "pct": 0.5, "topic_filter": ""},
++           {"specialty": "E/M", "pct": 0.5, "topic_filter": ""}]
++    for s in _gen(client, "Mixed", "B1", mix):
++        _sit(client, s["session_token"], lambda t: t.startswith("IP"))
++    for s in _gen(client, "EM only", "B2", [{"specialty": "E/M", "pct": 1.0, "topic_filter": ""}],
++                  n_questions=2, prefix="D"):
++        _sit(client, s["session_token"], lambda t: False)
++
++
++def _get(client, path, **params):
++    r = client.get(f"/assessment/analytics/{path}", params=params)
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def test_overview_counts_only_that_specialty_and_withholds_whole_paper_figures(client, db):
++    _seed(client, db)
++    plain = _get(client, "overview")
++    assert plain["overall_pass_rate"] is not None and plain["avg_score"] is not None
++
++    ip = _get(client, "overview", specialty="IP-DRG")
++    assert ip["specialty"] == "IP-DRG"
++    assert ip["overall_pass_rate"] is None and ip["avg_score"] is None
++    assert ip["specialty_accuracy"] == {"correct": 8, "total": 8, "accuracy_pct": 100.0}
++    # Only B1's four papers carried IP-DRG.
++    assert ip["total_sessions"] == 4 and ip["unique_coders_assessed"] == 4
++    assert ip["top_specialties"] == []
++    [bar] = ip["per_assessment_pass_rates"]
++    assert bar["assessment_name"] == "Mixed" and bar["pass_rate"] is None and bar["accuracy_pct"] == 100.0
++
++    em = _get(client, "overview", specialty="E/M")
++    assert em["total_sessions"] == 8
++    assert em["specialty_accuracy"]["accuracy_pct"] == 0.0
++    assert {b["assessment_name"] for b in em["per_assessment_pass_rates"]} == {"Mixed", "EM only"}
++
++
++def test_topic_questions_and_matrix_drop_other_specialties(client, db):
++    _seed(client, db)
++    topics = _get(client, "by-topic", specialty="IP-DRG")["topics"]
++    assert [t["topic"] for t in topics] == ["Sepsis"] and topics[0]["total_responses"] == 8
++
++    qs = _get(client, "question-signals", specialty="E/M", min_attempts=1)["questions"]
++    assert qs and {q["specialty"] for q in qs} == {"E/M"}
++
++    m = _get(client, "coder-matrix", specialty="IP-DRG")
++    assert m["specialties"] == ["IP-DRG"] and m["specialty"] == "IP-DRG"
++    assert len(m["coders"]) == 4                      # B2's coders never sat IP-DRG
++    assert all(c["avg_score"] is None for c in m["coders"])
++    assert all(c["specialties"]["IP-DRG"] == 100.0 for c in m["coders"])
++
++
++def test_by_specialty_is_never_narrowed_by_its_own_filter(client, db):
++    _seed(client, db)
++    a = _get(client, "by-specialty")
++    b = _get(client, "by-specialty", specialty="IP-DRG")
++    assert a == b and {s["specialty"] for s in b["specialties"]} == {"IP-DRG", "E/M"}
++
++
++def test_matrix_export_has_no_overall_column_under_a_specialty(client, db):
++    from openpyxl import load_workbook
++    _seed(client, db)
++    def header(params):
++        r = client.get("/assessment/analytics/coder-matrix.xlsx", params=params)
++        ws = load_workbook(io.BytesIO(r.content)).active
++        row = next(row for row in ws.iter_rows(values_only=True) if "Coder" in row)
++        return [v for v in row if v is not None]
++    assert header({"specialty": "IP-DRG"}) == ["Coder", "IP-DRG"]
++    assert "Overall" in header({})
++
++
++def test_batch_list_keeps_only_batches_that_carried_it(client, db):
++    _seed(client, db)
++    assert {b["batch_name"] for b in _get(client, "by-batch")["batches"]} == {"B1", "B2"}
++    ip = _get(client, "by-batch", specialty="IP-DRG")
++    [b1] = ip["batches"]
++    assert b1["batch_name"] == "B1" and b1["pass_rate"] is None and b1["avg_score"] is None
++    assert all(a["pass_rate"] is None and a["avg_score"] is None for a in b1["assessments"])
++
++
++def test_batch_drill_tni_pdf_and_workbook_follow_the_specialty(client, db):
++    from openpyxl import load_workbook
++    _seed(client, db)
++    whole = _get(client, "batch-drill", batch_name="B1")
++    assert {t["topic"] for t in whole["tni"]["topics"]} == {"Sepsis", "MDM"}
++    assert whole["score_basis"] == "paper_score"
++
++    d = _get(client, "batch-drill", batch_name="B1", specialty="E/M")
++    assert d["specialty"] == "E/M" and d["score_basis"] == "specialty_accuracy"
++    assert d["all_topics"] == ["MDM"]
++    assert [t["topic"] for t in d["tni"]["topics"]] == ["MDM"] and d["tni"]["specialty"] == "E/M"
++    assert d["pass_rate"] is None and d["avg_score"] is None
++    assert d["specialty_accuracy"] == {"correct": 0, "total": 8, "accuracy_pct": 0.0}
++    # Each coder's figure is their E/M accuracy, not the paper's 50%.
++    assert {r["latest_score"] for r in d["coder_rows"]} == {0.0}
++    assert all(set(r["topics"]) == {"MDM"} for r in d["coder_rows"])
++
++    pdf = client.get("/assessment/analytics/batch-report.pdf", params={"batch_name": "B1", "specialty": "E/M"})
++    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
++    wb = load_workbook(io.BytesIO(client.get("/assessment/analytics/batch-tni.xlsx",
++                                             params={"batch_name": "B1", "specialty": "E/M"}).content))
++    assert "E/M only" in wb["Topics"]["A1"].value
++    assert [r[0] for r in wb["Topics"].iter_rows(min_row=4, values_only=True) if r[0]] == ["MDM"]
++
++
++def test_batch_pdf_specialty_view_says_why_pass_rate_is_absent(client, db):
++    from services.pdf_report_service import generate_assessment_batch_report_pdf
++    import services.pdf_report_service as prs
++    _seed(client, db)
++    d = _get(client, "batch-drill", batch_name="B1", specialty="IP-DRG")
++    seen = []
++    real = prs._verdict_box
++    prs._verdict_box = lambda h, detail, *a: (seen.append((h, detail)), real(h, detail, *a))[1]
++    try:
++        generate_assessment_batch_report_pdf(d)
++    finally:
++        prs._verdict_box = real
++    [(headline, detail)] = seen
++    assert headline == "STRONG" and "8 of 8" in detail and "not shown for one specialty" in detail
++
++
++def test_an_unknown_specialty_empties_the_window_rather_than_ignoring_itself(client, db):
++    _seed(client, db)
++    o = _get(client, "overview", specialty="Surgery")
++    assert o["total_sessions"] == 0 and o["specialty_accuracy"]["total"] == 0
++    assert _get(client, "by-topic", specialty="Surgery")["topics"] == []
++    assert _get(client, "by-batch", specialty="Surgery")["batches"] == []
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 73f3165..a41bd07 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -378,6 +378,8 @@ export interface AFilters {
+   dateFrom?: string
+   dateTo?: string
+   batchName?: string
++  /** Counts only this specialty's answers; whole-paper scores are withheld. */
++  specialty?: string
+ }
+ 
+ /** AFilters -> query params, omitting anything unset. */
+@@ -386,6 +388,7 @@ export function afp(f: AFilters = {}) {
+     ...(f.dateFrom ? { date_from: f.dateFrom } : {}),
+     ...(f.dateTo ? { date_to: f.dateTo } : {}),
+     ...(f.batchName ? { batch_name: f.batchName } : {}),
++    ...(f.specialty ? { specialty: f.specialty } : {}),
+   }
+ }
+ 
+@@ -467,14 +470,16 @@ export async function getAssessmentAnalyticsByTopic(f: AFilters = {}) {
+   return data
+ }
+ 
+-export async function getAssessmentAnalyticsByBatch() {
+-  const { data } = await api.get('/assessment/analytics/by-batch')
++export async function getAssessmentAnalyticsByBatch(specialty?: string) {
++  const { data } = await api.get('/assessment/analytics/by-batch', {
++    params: { specialty: specialty || undefined },
++  })
+   return data
+ }
+ 
+-export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string) {
++export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string, specialty?: string) {
+   const { data } = await api.get('/assessment/analytics/batch-drill', {
+-    params: { batch_name: batchName, batch_key: batchKey || undefined },
++    params: { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   })
+   return data
+ }
+@@ -514,7 +519,7 @@ export async function overrideAssessmentAnswer(
+ 
+ export function downloadAssessmentCoderMatrixXlsx(f: AFilters = {}) {
+   return downloadFile('/assessment/analytics/coder-matrix.xlsx',
+-                      'Assessment_Coder_Matrix.xlsx', afp(f))
++                      `Assessment_Coder_Matrix${specSuffix(f.specialty)}.xlsx`, afp(f))
+ }
+ 
+ export function downloadAssessmentCoderReport(
+@@ -539,19 +544,24 @@ export function downloadAssessmentCoderReport(
+   )
+ }
+ 
+-export function downloadAssessmentBatchReport(batchName: string, batchKey?: string) {
++/** File-name part for a specialty-scoped download, so it cannot pass for the whole batch. */
++function specSuffix(specialty?: string) {
++  return specialty ? `_${specialty.replace(/[^A-Za-z0-9]+/g, '')}` : ''
++}
++
++export function downloadAssessmentBatchReport(batchName: string, batchKey?: string, specialty?: string) {
+   return downloadFile(
+     '/assessment/analytics/batch-report.pdf',
+-    `${batchName.replace(/\s+/g, '_')}_Batch_Report.pdf`,
+-    { batch_name: batchName, batch_key: batchKey || undefined },
++    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_Batch_Report.pdf`,
++    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   )
+ }
+ 
+-export function downloadAssessmentBatchTni(batchName: string, batchKey?: string) {
++export function downloadAssessmentBatchTni(batchName: string, batchKey?: string, specialty?: string) {
+   return downloadFile(
+     '/assessment/analytics/batch-tni.xlsx',
+-    `${batchName.replace(/\s+/g, '_')}_TNI.xlsx`,
+-    { batch_name: batchName, batch_key: batchKey || undefined },
++    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_TNI.xlsx`,
++    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   )
+ }
+ 
+diff --git a/frontend/src/pages/assessment/AnalyticsView.tsx b/frontend/src/pages/assessment/AnalyticsView.tsx
+index 0a0470e..201aef8 100644
+--- a/frontend/src/pages/assessment/AnalyticsView.tsx
++++ b/frontend/src/pages/assessment/AnalyticsView.tsx
+@@ -17,7 +17,9 @@ type AnalyticsTab = 'overview' | 'drill' | 'coder' | 'specialty' | 'topic' | 'ba
+  * Tabs that read the shared window. The others answer a question the window
+  * does not apply to — Batch Analysis IS the batch view, and the drill and coder
+  * tabs are already scoped to one paper or one person — so showing the bar there
+- * would imply a filter that does nothing.
++ * would imply a filter that does nothing. Batches takes the specialty alone
++ * (it lists every batch whatever the period); the drill and coder tabs show a
++ * person's or a paper's own results, which are whole-paper by nature.
+  */
+ const FILTERED: AnalyticsTab[] = ['overview', 'specialty', 'topic', 'matrix', 'questions']
+ 
+@@ -101,9 +103,10 @@ export function AnalyticsView() {
+       {/* Above the tab content, never inside it: a filter that empties the view
+           must not take its own control down with it. */}
+       {FILTERED.includes(tab) && <FilterBar value={filters} onChange={setFilters} />}
++      {tab === 'batch' && <FilterBar value={filters} onChange={setFilters} specialtyOnly />}
+ 
+       {tab === 'overview' && <OverviewTab filters={filters} />}
+-      {tab === 'batch' && <BatchAnalysisTab />}
++      {tab === 'batch' && <BatchAnalysisTab specialty={filters.specialty} />}
+       {tab === 'drill' && <AssessmentDrillTab />}
+       {tab === 'specialty' && <BySpecialtyTab filters={filters} />}
+       {tab === 'topic' && <ByTopicTab filters={filters} />}
+diff --git a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+index dd0a518..45a9fc3 100644
+--- a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
++++ b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+@@ -6,18 +6,27 @@ import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton, t
+ import { usePagination } from '../../../components/Paginator'
+ import { TniPanel } from './TniPanel'
+ 
+-export function BatchAnalysisTab() {
++/**
++ * Every batch. With a specialty picked, only batches whose papers carried it
++ * are listed, a batch's TNI, matrix and reports count only its answers, and
++ * pass rate and score — whole-paper figures — are withheld.
++ */
++export function BatchAnalysisTab({ specialty }: { specialty?: string }) {
+   const [batches, setBatches] = useState<any[]>([])
+   const [loading, setLoading] = useState(true)
+   const [expanded, setExpanded] = useState<string | null>(null)
+   const [drillData, setDrillData] = useState<Record<string, any>>({})
+   const [drillLoading, setDrillLoading] = useState<string | null>(null)
+   useEffect(() => {
+-    getAssessmentAnalyticsByBatch()
++    setLoading(true)
++    // A drill fetched under another specialty is a different answer.
++    setDrillData({})
++    setExpanded(null)
++    getAssessmentAnalyticsByBatch(specialty)
+       .then((d: any) => setBatches(d.batches || []))
+       .catch(() => toast.error('Failed to load batch analytics'))
+       .finally(() => setLoading(false))
+-  }, [])
++  }, [specialty])
+ 
+   function toggleBatch(batch: any) {
+     const key = batch.batch_key || batch.batch_name
+@@ -25,7 +34,7 @@ export function BatchAnalysisTab() {
+     setExpanded(key)
+     if (!drillData[key]) {
+       setDrillLoading(key)
+-      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key)
++      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key, specialty)
+         .then((d: any) => setDrillData(prev => ({ ...prev, [key]: d })))
+         .catch(() => toast.error('Failed to load batch detail'))
+         .finally(() => setDrillLoading(null))
+@@ -33,18 +42,24 @@ export function BatchAnalysisTab() {
+   }
+ 
+   if (loading) return <LoadingSpinner />
+-  if (!batches.length) return <EmptyState message="No batches yet. Add a Batch / Cohort Name when generating assessments." />
++  if (!batches.length) return <EmptyState message={specialty
++    ? `No batch has a paper carrying ${specialty} questions.`
++    : 'No batches yet. Add a Batch / Cohort Name when generating assessments.'} />
+ 
+-  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading} toggleBatch={toggleBatch} />
++  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading}
++    toggleBatch={toggleBatch} specialty={specialty} />
+ }
+ 
+-function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: {
++function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch, specialty }: {
+   batches: any[]; expanded: string | null;
+   drillData: Record<string, any>; drillLoading: string | null; toggleBatch: (batch: any) => void;
++  specialty?: string;
+ }) {
+   // Sort before search: at ten batches you want the worst one first, at fifty
+   // you want to find one by name. Sorting earns its place sooner.
+   const [sortBy, setSortBy] = useState<'recent' | 'pass_rate' | 'avg_score' | 'coders'>('recent')
++  // Score sorts have nothing to sort on while a specialty withholds them.
++  const sortKey = specialty && (sortBy === 'pass_rate' || sortBy === 'avg_score') ? 'recent' : sortBy
+   const [search, setSearch] = useState('')
+   const q = search.trim().toLowerCase()
+   const filtered = q
+@@ -56,9 +71,9 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+     // A batch with nothing submitted has no rate to rank on. Sorting it to the
+     // top as "worst" would put the emptiest batches in front of the weakest.
+     const nullLast = (x: number | null) => (x == null ? Infinity : x)
+-    if (sortBy === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
+-    if (sortBy === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
+-    if (sortBy === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
++    if (sortKey === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
++    if (sortKey === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
++    if (sortKey === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
+     return 0   // the API already returns newest first
+   })
+   const { pageData, Paginator } = usePagination(sorted, 10)
+@@ -95,14 +110,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+         )}
+         <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>Sort by</span>
+         {([['recent', 'Most recent'], ['pass_rate', 'Lowest pass rate'],
+-           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const).map(([k, label]) => (
++           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const)
++          .filter(([k]) => !specialty || (k !== 'pass_rate' && k !== 'avg_score')).map(([k, label]) => (
+           <button key={k} onClick={() => setSortBy(k)}
+             style={{
+               padding: '5px 12px', borderRadius: 8, cursor: 'pointer',
+               fontSize: 11, fontWeight: 700,
+-              border: sortBy === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
+-              background: sortBy === k ? '#f5f3ff' : '#fff',
+-              color: sortBy === k ? '#7c3aed' : '#6b7280',
++              border: sortKey === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
++              background: sortKey === k ? '#f5f3ff' : '#fff',
++              color: sortKey === k ? '#7c3aed' : '#6b7280',
+             }}>
+             {label}
+           </button>
+@@ -133,6 +149,11 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                 </div>
+               </button>
+               <div style={{ display: 'flex', gap: 20, alignItems: 'center' }}>
++                {specialty ? (
++                  <div style={{ textAlign: 'right', maxWidth: 150, fontSize: 11, color: '#6b7280' }}>
++                    Open for {specialty} accuracy
++                  </div>
++                ) : (<>
+                 <div style={{ textAlign: 'right' }}>
+                   <div style={{ fontSize: 20, fontWeight: 800, color: scoreColor(batch.avg_score) }}>{fmt(batch.avg_score)}</div>
+                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Avg Score</div>
+@@ -141,6 +162,7 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                   <div style={{ fontSize: 20, fontWeight: 800, color: rateColor(batch.pass_rate) }}>{fmt(batch.pass_rate)}</div>
+                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Pass Rate</div>
+                 </div>
++                </>)}
+                 {/* 5 of 50 must not read like 5 of 5. */}
+                 <div style={{ textAlign: 'right' }}>
+                   <div style={{ fontSize: 20, fontWeight: 800, color: '#374151' }}>
+@@ -163,25 +185,25 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                 </div>
+                 <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: 8 }}>
+                   <ReportButton
+-                    label="Batch Report (.pdf)"
++                    label={specialty ? `Batch Report · ${specialty} (.pdf)` : 'Batch Report (.pdf)'}
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `pdf:${key}`}
+-                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key))}
++                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key, specialty))}
+                   />
+                   <ReportButton
+                     tone="secondary"
+-                    label="TNI (.xlsx)"
++                    label={specialty ? `TNI · ${specialty} (.xlsx)` : 'TNI (.xlsx)'}
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `tni:${key}`}
+                     title="Every topic, the missed questions, a per-coder action list and progress by paper"
+-                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key))}
++                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key, specialty))}
+                   />
+                   <ReportButton
+                     tone="secondary"
+                     label="All Coder Reports (.zip)"
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `zip:${key}`}
+-                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped`}
++                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped${specialty ? ` — each is the coder's whole-paper report, not ${specialty} only` : ''}`}
+                     onClick={() => runDownload(`zip:${key}`, () => downloadAssessmentBatchCoderReportsZip(batch.batch_name, batch.batch_key))}
+                   />
+                 </div>
+@@ -194,6 +216,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+ 
+                 {drill && !isDrillLoading && (
+                   <div>
++                    {drill.specialty && drill.specialty_accuracy && (
++                      <div style={{ marginTop: 16, fontSize: 12, color: '#374151' }}>
++                        <span style={{ fontWeight: 800, fontSize: 15, color: topicRagColor(drill.specialty_accuracy.accuracy_pct) }}>
++                          {fmt(drill.specialty_accuracy.accuracy_pct)}
++                        </span>{' '}
++                        {drill.specialty} accuracy · {drill.specialty_accuracy.correct} of {drill.specialty_accuracy.total} answers
++                        on {drill.specialty} questions. Pass rate and score are whole-paper figures, hidden here.
++                      </div>
++                    )}
+                     {drill.tni && <TniPanel tni={drill.tni} />}
+ 
+                     {drill.all_topics && drill.all_topics.length > 0 && drill.coder_rows && drill.coder_rows.length > 0 && (
+@@ -248,6 +279,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+   const [search, setSearch] = useState('')
+ 
+   const allTopics: string[] = drill.all_topics || []
++  const bySpec = drill.score_basis === 'specialty_accuracy'
+ 
+   // Weakest first, using the team accuracy the backend already computed.
+   // Topics it could not score sort last rather than being dropped — an
+@@ -322,7 +354,10 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+                       <div style={{ maxWidth: 90, overflow: 'hidden', textOverflow: 'ellipsis' }}>{tp}</div>
+                     </th>
+                   ))}
+-                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Score</th>
++                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}
++                    title={bySpec ? `Accuracy on ${drill.specialty} questions, latest paper` : 'Latest paper score'}>
++                    {bySpec ? `${drill.specialty} %` : 'Score'}
++                  </th>
+                   <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Δ</th>
+                 </tr>
+               </thead>
+@@ -357,7 +392,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+                         </td>
+                       )
+                     })}
+-                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: scoreColor(row.latest_score) }}>
++                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: bySpec ? topicRagColor(row.latest_score) : scoreColor(row.latest_score) }}>
+                       {row.latest_score != null ? `${row.latest_score}%` : '—'}
+                     </td>
+                     <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 700, fontSize: 12, color: row.delta == null ? '#9ca3af' : row.delta > 0 ? '#16a34a' : row.delta < 0 ? '#dc2626' : '#6b7280' }}>
+@@ -371,7 +406,11 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+           <Paginator />
+         </>
+       )}
+-      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>Δ = score change across assessments in this batch. Green = improved, Red = regressed.</div>
++      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>
++        {bySpec
++          ? `${drill.specialty} % = accuracy on ${drill.specialty} questions in the latest paper; Δ = change from the first paper. Green = improved, Red = regressed.`
++          : 'Δ = score change across assessments in this batch. Green = improved, Red = regressed.'}
++      </div>
+     </div>
+   )
+ }
+diff --git a/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx b/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
+index b2920fb..132e874 100644
+--- a/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
++++ b/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
+@@ -32,8 +32,17 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+     data.total_responses ? Math.round((data.total_correct / data.total_responses) * 1000) / 10 : null
+   )
+ 
++  // This tab IS the per-specialty view: a picked specialty is marked, never
++  // filtered away, so it can still be read against the others.
++  const picked = filters.specialty
++
+   return (
+     <div>
++      {picked && (
++        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12 }}>
++          Every specialty stays listed here; {picked} is highlighted.
++        </div>
++      )}
+       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
+         <KpiCard label="Specialties Covered" value={String(specialties.length)} icon={<Layers size={14} />} />
+         <KpiCard label="Best Specialty" value={fmt(best?.accuracy_pct)} color={scoreColor(best?.accuracy_pct)} icon={<Award size={14} />} sub={`${best?.specialty || '—'} · ${best?.correct ?? 0}/${best?.total_responses ?? 0}`} />
+@@ -50,7 +59,8 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+             <Tooltip formatter={(v: any) => [`${v}%`, 'Accuracy']} />
+             <Bar dataKey="accuracy_pct" radius={[0, 4, 4, 0]}>
+               {(ranked as any[]).map((entry: any, i: number) => (
+-                <Cell key={i} fill={scoreColor(entry.accuracy_pct)} />
++                <Cell key={i} fill={scoreColor(entry.accuracy_pct)}
++                  fillOpacity={picked && entry.specialty !== picked ? 0.35 : 1} />
+               ))}
+             </Bar>
+           </BarChart>
+@@ -69,7 +79,7 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+             </thead>
+             <tbody>
+               {specialties.map((s: any, i: number) => (
+-                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
++                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', background: s.specialty === picked ? 'rgba(124,58,237,0.07)' : undefined }}>
+                   <td style={{ padding: '10px 14px', fontWeight: 700, color: '#111' }}>{s.specialty}</td>
+                   <td style={{ padding: '10px 14px', fontWeight: 800, color: scoreColor(s.accuracy_pct), fontSize: 15 }}>{s.accuracy_pct != null ? `${s.accuracy_pct}%` : '—'}</td>
+                   <td style={{ padding: '10px 14px', color: '#6b7280' }}>{s.correct} / {s.total_responses}</td>
+diff --git a/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx b/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
+index 570220b..bef5055 100644
+--- a/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
++++ b/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
+@@ -45,19 +45,23 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+   if (!data || rawCoders.length === 0)
+     return <EmptyState message="No coder matrix data yet. Submit some assessments first." />
+ 
++  // With a specialty picked there is one column, and the paper score is a
++  // whole-paper figure the server withholds: score sorts use that column.
++  const picked: string | undefined = data.specialty || undefined
++  const scoreOf = (c: any) => picked ? c.specialties?.[picked] : c.avg_score
+   const q = search.trim().toLowerCase()
+   const coders: any[] = rawCoders
+     .filter((c: any) => {
+       if (q && !`${c.coder_name} ${c.employee_id || ''}`.toLowerCase().includes(q)) return false
+-      if (belowOnly && !((c.gap_count || 0) > 0 || (c.avg_score != null && c.avg_score < bar))) return false
++      if (belowOnly && !((c.gap_count || 0) > 0 || (scoreOf(c) != null && scoreOf(c) < bar))) return false
+       return true
+     })
+     .sort((a: any, b: any) => {
+       if (sortMode === 'name') return String(a.coder_name || '').localeCompare(String(b.coder_name || ''))
+       if (sortMode === 'assessments') return (b.assessments_taken || 0) - (a.assessments_taken || 0)
+-      if (sortMode === 'score_desc') return (b.avg_score ?? -1) - (a.avg_score ?? -1)
+-      if (sortMode === 'score_asc') return (a.avg_score ?? 999) - (b.avg_score ?? 999)
+-      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((a.avg_score ?? 999) - (b.avg_score ?? 999))
++      if (sortMode === 'score_desc') return (scoreOf(b) ?? -1) - (scoreOf(a) ?? -1)
++      if (sortMode === 'score_asc') return (scoreOf(a) ?? 999) - (scoreOf(b) ?? 999)
++      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((scoreOf(a) ?? 999) - (scoreOf(b) ?? 999))
+     })
+ 
+   const narrowed = coders.length !== rawCoders.length
+@@ -107,21 +111,21 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+ 
+         <select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+-          <option value="gap">Sort by gap count</option>
+-          <option value="score_asc">Sort by low score</option>
+-          <option value="score_desc">Sort by high score</option>
++          <option value="gap">{picked ? 'Sort by weakest first' : 'Sort by gap count'}</option>
++          <option value="score_asc">{picked ? `Sort by low ${picked} accuracy` : 'Sort by low score'}</option>
++          <option value="score_desc">{picked ? `Sort by high ${picked} accuracy` : 'Sort by high score'}</option>
+           <option value="assessments">Sort by assessments</option>
+           <option value="name">Sort by coder</option>
+         </select>
+ 
+-        <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
++        {!picked && <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+           <option value="gaps">Gap specialties</option>
+           <option value="all">All specialties</option>
+           <option value="selected">Selected specialties</option>
+-        </select>
++        </select>}
+ 
+-        {columnMode === 'selected' && (
++        {!picked && columnMode === 'selected' && (
+           <select value="" onChange={e => {
+               const sp = e.target.value
+               if (sp && !selectedSpecialties.includes(sp)) setSelectedSpecialties(prev => [...prev, sp])
+@@ -166,13 +170,13 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+           ? <EmptyState message={belowOnly && !q
+               ? `No coder has a specialty gap below ${bar}%.`
+               : `No coder matches “${search}”.`} />
+-          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} />}
++          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} hideScore={!!picked} />}
+       </Panel>
+     </div>
+   )
+ }
+ 
+-function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties: string[]; bar: number }) {
++function MatrixTable({ coders, specialties, bar, hideScore }: { coders: any[]; specialties: string[]; bar: number; hideScore: boolean }) {
+   const { pageData, Paginator } = usePagination(coders, PAGE_SIZE)
+ 
+   return (
+@@ -182,10 +186,12 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+           <thead>
+             <tr style={{ borderBottom: '2px solid #e5e7eb' }}>
+               <th style={{ textAlign: 'left', padding: '10px 14px', color: '#6b7280', fontWeight: 700, fontSize: 11, whiteSpace: 'nowrap' as const, minWidth: 140 }}>Coder</th>
+-              <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>
++              {!hideScore && <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>}
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Assessments</th>
++              {!hideScore && <>
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Gap Count</th>
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap' as const }}>Weakest Specialty</th>
++              </>}
+               {specialties.map((sp: string) => (
+                 <th key={sp} title={sp} style={{ padding: '10px 10px', color: '#6b7280', fontWeight: 700, fontSize: 10, textAlign: 'center', whiteSpace: 'nowrap' as const }}>
+                   <div style={{ maxWidth: 100, overflow: 'hidden', textOverflow: 'ellipsis', margin: '0 auto' }}>{sp}</div>
+@@ -210,8 +216,9 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+                     </div>
+                   </div>
+                 </td>
+-                <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>
++                {!hideScore && <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>}
+                 <td style={{ padding: '8px 12px', textAlign: 'center', color: '#6b7280', fontWeight: 600 }}>{coder.assessments_taken}</td>
++                {!hideScore && <>
+                 <td style={{ padding: '8px 12px', textAlign: 'center', color: (coder.gap_count || 0) > 0 ? '#dc2626' : '#16a34a', fontWeight: 800 }}>{coder.gap_count || 0}</td>
+                 <td style={{ padding: '8px 12px', color: '#374151', minWidth: 130 }}>
+                   {coder.weakest_specialty ? (
+@@ -221,6 +228,7 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+                     </div>
+                   ) : <span style={{ color: '#d1d5db' }}>—</span>}
+                 </td>
++                </>}
+                 {specialties.map((sp: string) => {
+                   const acc: number | null = coder.specialties[sp]
+                   const counts = coder.specialty_counts?.[sp]
+diff --git a/frontend/src/pages/assessment/analytics/FilterBar.tsx b/frontend/src/pages/assessment/analytics/FilterBar.tsx
+index ea098f6..0b6131b 100644
+--- a/frontend/src/pages/assessment/analytics/FilterBar.tsx
++++ b/frontend/src/pages/assessment/analytics/FilterBar.tsx
+@@ -1,6 +1,6 @@
+ import { useState, useEffect } from 'react'
+ import { X } from 'lucide-react'
+-import { getAssessmentAnalyticsByBatch } from '../../../api'
++import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBySpecialty } from '../../../api'
+ import type { AFilters } from '../../../api'
+ 
+ const PRESETS: { label: string; days: number | null }[] = [
+@@ -23,24 +23,35 @@ function daysAgo(n: number): string {
+  * returns nothing still leaves the trainer a way back — a control placed
+  * inside the region its own value can empty is how a filter becomes a trap.
+  *
+- * There is no specialty filter here on purpose: a paper carries a specialty
+- * MIX, so "this is an IP-DRG assessment" is not a fact about a session. The
+- * By Specialty and By Topic tabs answer that at the level where it is well
+- * defined — the individual response.
++ * Specialty works on ANSWERS, because a paper carries a specialty mix: only
++ * that specialty's answers count toward any accuracy, and a paper's score and
++ * pass rate — which belong to the whole paper — are withheld (the server
++ * returns them empty). Its options are the specialties that have answers, so
++ * the list cannot drift from the enum the way a hardcoded one would.
++ *
++ * `specialtyOnly` is the Batches tab, which lists every batch whatever the
++ * period, so only the specialty applies there.
+  */
+-export function FilterBar({ value, onChange }: {
++export function FilterBar({ value, onChange, specialtyOnly = false }: {
+   value: AFilters
+   onChange: (f: AFilters) => void
++  specialtyOnly?: boolean
+ }) {
+   const [batches, setBatches] = useState<string[]>([])
++  const [specialties, setSpecialties] = useState<string[]>([])
+ 
+   useEffect(() => {
+     getAssessmentAnalyticsByBatch()
+       .then((d: any) => setBatches((d.batches || []).map((b: any) => b.batch_name).filter(Boolean)))
+       .catch(() => {})   // the filter still works without the batch list
++    getAssessmentAnalyticsBySpecialty({})
++      .then((d: any) => setSpecialties((d.specialties || []).map((x: any) => x.specialty).filter(Boolean).sort()))
++      .catch(() => {})
+   }, [])
+ 
+-  const active = !!(value.dateFrom || value.dateTo || value.batchName)
++  const active = specialtyOnly
++    ? !!value.specialty
++    : !!(value.dateFrom || value.dateTo || value.batchName || value.specialty)
+   // A preset owns BOTH ends of the range. Matching on dateFrom alone left
+   // "30 days" lit after someone typed a custom end date, so the chip and the
+   // data disagreed.
+@@ -59,6 +70,7 @@ export function FilterBar({ value, onChange }: {
+       WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.6)',
+       borderRadius: 12, padding: '10px 14px', marginBottom: 18,
+     }}>
++      {!specialtyOnly && <>
+       <span style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+         Period
+       </span>
+@@ -99,9 +111,26 @@ export function FilterBar({ value, onChange }: {
+           {batches.map(b => <option key={b} value={b}>{b}</option>)}
+         </select>
+       )}
++      </>}
++
++      {(specialties.length > 0 || value.specialty) && (
++        <select value={value.specialty || ''}
++          onChange={e => set({ specialty: e.target.value || undefined })}
++          title="Counts only this specialty's answers. Pass rate and paper scores belong to the whole paper, so they are hidden while one is picked."
++          style={{ ...inputStyle, minWidth: 150, ...(value.specialty ? { border: '1px solid #7c3aed', color: '#7c3aed', fontWeight: 700 } : {}) }}>
++          <option value="">All specialties</option>
++          {[...new Set([...specialties, ...(value.specialty ? [value.specialty] : [])])].map(sp =>
++            <option key={sp} value={sp}>{sp}</option>)}
++        </select>
++      )}
++      {value.specialty && (
++        <span style={{ fontSize: 11, color: '#6b7280' }}>
++          {value.specialty} answers only · pass rate and paper scores hidden
++        </span>
++      )}
+ 
+       {active && (
+-        <button onClick={() => onChange({})}
++        <button onClick={() => onChange(specialtyOnly ? { ...value, specialty: undefined } : {})}
+           style={{
+             display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto',
+             padding: '5px 10px', borderRadius: 8, border: '1px solid #e5e7eb',
+diff --git a/frontend/src/pages/assessment/analytics/OverviewTab.tsx b/frontend/src/pages/assessment/analytics/OverviewTab.tsx
+index 232eee9..9383768 100644
+--- a/frontend/src/pages/assessment/analytics/OverviewTab.tsx
++++ b/frontend/src/pages/assessment/analytics/OverviewTab.tsx
+@@ -6,7 +6,7 @@ import { getAssessmentAnalyticsOverview } from '../../../api'
+ import type { AFilters } from '../../../api'
+ 
+ const NO_FILTERS: AFilters = {}
+-import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET } from './helpers'
++import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET, topicRagColor, TOPIC_AMBER, TOPIC_GREEN } from './helpers'
+ 
+ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+   const [data, setData] = useState<any>(null)
+@@ -22,6 +22,7 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+ 
+   if (loading) return <LoadingSpinner />
+   if (!data) return <EmptyState message="No analytics data available yet." />
++  if (data.specialty) return <SpecialtyOverview data={data} />
+ 
+   return (
+     <div>
+@@ -110,3 +111,54 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+     </div>
+   )
+ }
++
++/**
++ * The overview with one specialty picked. A paper's score and pass belong to
++ * the whole mixed paper, so they give way to that specialty's accuracy — on
++ * the topic bands, the same scale the TNI uses — and the counts describe only
++ * the people whose papers carried it.
++ */
++function SpecialtyOverview({ data }: { data: any }) {
++  const sp = data.specialty as string
++  const sa = data.specialty_accuracy || {}
++  const bars: any[] = data.per_assessment_pass_rates || []
++  return (
++    <div>
++      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
++        <KpiCard label={`${sp} Accuracy`} value={fmt(sa.accuracy_pct)} color={topicRagColor(sa.accuracy_pct)}
++          sub={`${sa.correct ?? 0} of ${sa.total ?? 0} answers correct`} icon={<Award size={14} />} />
++        <KpiCard label="Assessments" value={String(data.total_assessments)} sub={`carrying ${sp} questions`} icon={<BarChart2 size={14} />} />
++        <KpiCard label="Coders Assessed" value={String(data.unique_coders_assessed)} icon={<User size={14} />} />
++        <KpiCard label="Completion Rate" value={fmt(data.completion_rate)}
++          sub={`${data.total_submitted} of ${data.total_sessions} sessions${data.expired_sessions ? ` · ${data.expired_sessions} lapsed unstarted` : ''}`}
++          icon={<CheckCircle size={14} />} />
++      </div>
++      <div style={{ fontSize: 11, color: '#6b7280', marginTop: -10, marginBottom: 18 }}>
++        Only {sp} answers count, and only papers that carried {sp} questions. Pass rate and average score are
++        hidden: they belong to the whole paper, not to one specialty's questions. Accuracy is coloured on the topic
++        bands — green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
++      </div>
++      {bars.length > 0 ? (
++        <Panel title={`${sp} Accuracy by Assessment (Recent 10)`}>
++          <ResponsiveContainer width="100%" height={240}>
++            <BarChart data={bars} margin={{ top: 5, right: 20, left: 0, bottom: 60 }}>
++              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.06)" />
++              <XAxis dataKey="assessment_name" tick={{ fontSize: 11 }} angle={-35} textAnchor="end" interval={0} />
++              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
++              <Tooltip formatter={(v: any, _n: any, p: any) => [`${v}% (${p.payload.correct}/${p.payload.total})`, `${sp} accuracy`]} />
++              <Bar dataKey="accuracy_pct" radius={[4, 4, 0, 0]} isAnimationActive={false}>
++                {bars.map((entry: any, i: number) => (
++                  <Cell key={i} fill={topicRagColor(entry.accuracy_pct)} />
++                ))}
++              </Bar>
++            </BarChart>
++          </ResponsiveContainer>
++        </Panel>
++      ) : (
++        <Panel title={`${sp} Accuracy by Assessment`}>
++          <EmptyState message={`No submitted papers carried ${sp} questions in this window.`} />
++        </Panel>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx b/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
+index 1ad765a..6ba2775 100644
+--- a/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
++++ b/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
+@@ -33,7 +33,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const [search, setSearch] = useState('')
+   const [minAttempts, setMinAttempts] = useState(5)
+   const [topic, setTopic] = useState('')
+-  const [specialty, setSpecialty] = useState('')
+ 
+   useEffect(() => {
+     setLoading(true)
+@@ -50,7 +49,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const all: any[] = data?.questions || []
+   const summary = data?.summary || {}
+   const topics = useMemo(() => Array.from(new Set(all.map((row: any) => row.topic || 'Unknown'))).sort(), [all])
+-  const specialties = useMemo(() => Array.from(new Set(all.map((row: any) => row.specialty || 'Unknown'))).sort(), [all])
+ 
+   // Below every hook this component owns. usePagination lives in QuestionList,
+   // a separate component with its own hook order, so it is unaffected.
+@@ -62,7 +60,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const questions = all.filter((row: any) => {
+     if (signal && row.signal !== signal) return false
+     if (topic && (row.topic || 'Unknown') !== topic) return false
+-    if (specialty && (row.specialty || 'Unknown') !== specialty) return false
+     if (q && !`${row.question_text} ${row.topic} ${row.question_id}`.toLowerCase().includes(q)) return false
+     return true
+   })
+@@ -90,11 +87,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+           {[3, 5, 10, 20, 50].map(n => <option key={n} value={n}>Min {n} attempts</option>)}
+         </select>
+-        <select value={specialty} onChange={e => setSpecialty(e.target.value)}
+-          style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 180 }}>
+-          <option value="">All specialties</option>
+-          {specialties.map(sp => <option key={sp} value={sp}>{sp}</option>)}
+-        </select>
+         <select value={topic} onChange={e => setTopic(e.target.value)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 220 }}>
+           <option value="">All topics</option>
+-- 
+2.43.0
+

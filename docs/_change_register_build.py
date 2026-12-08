@@ -256,6 +256,33 @@ CRS.append({
                 "progress across papers, trainer-only coder actions, and a six-sheet workbook."),
 })
 
+CRS.append({
+    "id": "CR-010-Dec", "title": "Access codes for large batches, and the auditor code clash",
+    "kind": "A", "module": "PracticeLab, Auditor and Assessment code generation", "score_impact": "No",
+    "schema": "None", "commits": "22eb139", "date": "2026-12-08", "order": "Independent; backend only",
+    "spec": "change_requests/CR-010-Dec/CR-010-Dec.md",
+    "summary": ("Auditor allocation could fail on a duplicate code; all four code-issuing routes now check codes "
+                "in bulk and write multi-row INSERTs, a fixed cost whatever the batch size."),
+})
+
+CRS.append({
+    "id": "CR-011-Dec", "title": "Batch TNI bands every topic, tagging limited data",
+    "kind": "C", "module": "Assessment batch TNI: screen, batch PDF, TNI workbook", "score_impact": "No",
+    "schema": "None", "commits": "273ece2", "date": "2026-12-08", "order": "After CR-009-Dec; backend first",
+    "spec": "change_requests/CR-011-Dec/CR-011-Dec.md",
+    "summary": ("Every answered topic is banded; one under 5 answers or 2 questions is tagged 'Limited data' and "
+                "its action is 'Re-check on the next paper'. The 'Not enough evidence' bucket is gone."),
+})
+
+CRS.append({
+    "id": "CR-012-Dec", "title": "Specialty filter in Assessment analytics",
+    "kind": "C", "module": "Assessment analytics tabs, batch PDF, TNI and matrix workbooks", "score_impact": "No",
+    "schema": "None", "commits": "1804ec0", "date": "2026-12-08", "order": "After CR-011-Dec; backend first",
+    "spec": "change_requests/CR-012-Dec/CR-012-Dec.md",
+    "summary": ("A specialty picker that filters answers, not papers; pass rate and paper scores are withheld while "
+                "one is picked and that specialty's accuracy shown instead."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -281,6 +308,9 @@ SAME_BACKEND = {
     "CR-007-Dec": "git am code.patch; deploy (table and 2 columns added at startup); check logs for 'Migration DDL failed'.",
     "CR-008-Dec": "git am code.patch; deploy (table added at startup); route /join/* to index.html if a web server fronts the SPA.",
     "CR-009-Dec": "git am code.patch; deploy.",
+    "CR-010-Dec": "git am code.patch; deploy. Backend only.",
+    "CR-011-Dec": "git am code.patch; deploy. Display only.",
+    "CR-012-Dec": "git am code.patch; deploy. Display only.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -543,6 +573,39 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-012-Dec ──
+    ("CR-012-Dec", "Backend", "backend/routers/assessment_pkg/analytics.py", "AFilters.specialty · sessions_carrying · assessments_carrying · overview · by-topic · question-signals · coder-matrix(.xlsx) · by-batch · batch-drill · batch-report.pdf · batch-tni.xlsx", "Modified",
+     "Optional specialty parameter: sessions whose paper carried it, its answers only; whole-paper figures returned null.",
+     "No specialty filter.", "Specialty accuracy in place of pass rate and score.", "Implement in .NET", "No", "CR-012-Dec"),
+    ("CR-012-Dec", "Backend", "backend/services/assessment_tni.py · assessment_tni_export.py · pdf_report_service.py · excel_service.py", "build_tni(specialty) · tni_workbook title · batch PDF specialty view · export_grid(overall)", "Modified",
+     "TNI reads only the specialty's questions; PDF verdict on its accuracy; matrix export without Overall.",
+     "Whole batch only.", "Specialty-scoped outputs, labelled.", "Implement in .NET", "No", "CR-012-Dec"),
+    ("CR-012-Dec", "Frontend", "frontend/src/pages/assessment/analytics/FilterBar · OverviewTab · BatchAnalysisTab · BySpecialtyTab · CoderMatrixTab · QuestionSignalsTab · AnalyticsView · api/assessmentApi", "Specialty picker and per-tab views", "Modified",
+     "Picker beside period/batch (alone on Batches); tabs hide whole-paper figures; Question Signals' own dropdown removed.",
+     "No specialty filter.", "Filtered views.", "Apply patch", "No", "CR-012-Dec"),
+    ("CR-012-Dec", "Test", "backend/tests/test_assessment_specialty_filter.py", "8 tests", "Added",
+     "Every reader follows the specialty; By Specialty never narrowed; unknown specialty empties the window.", "—", "—", "None (reference)", "No", "CR-012-Dec"),
+    # ── CR-011-Dec ──
+    ("CR-011-Dec", "Backend", "backend/services/assessment_tni.py", "build_tni · _insights · limited_text · GAP_TEXT", "Modified",
+     "Band whenever answered; limited tag; 'recheck' action; progress cells limited under 3 answers.",
+     "'low_evidence' band, no action.", "Banded and tagged.", "Implement in .NET", "No", "CR-011-Dec"),
+    ("CR-011-Dec", "Backend", "backend/services/pdf_report_service.py · assessment_tni_export.py · routers/assessment_pkg/analytics.py", "_batch_tni_section · tni_workbook · batch-drill topic_summary", "Modified",
+     "PDF and workbook show Limited data; workbook Evidence column; topic_summary carries limited.",
+     "'Not enough evidence' bucket.", "Limited data tag.", "Implement in .NET", "No", "CR-011-Dec"),
+    ("CR-011-Dec", "Frontend", "frontend/src/pages/assessment/analytics/TniPanel.tsx", "Topic cards · chips · progress grid", "Modified",
+     "Grey 'Limited data · N answers, M questions' tag; limited progress cells; bucket removed.",
+     "'Not enough evidence yet' section.", "Tag beside the band.", "Apply patch", "No", "CR-011-Dec"),
+    ("CR-011-Dec", "Test", "backend/tests/test_assessment_tni.py", "3 tests", "Added/Modified",
+     "Thin topic banded and tagged; enough evidence untagged; small batch limited in grid, PDF and workbook.", "—", "—", "None (reference)", "No", "CR-011-Dec"),
+    # ── CR-010-Dec ──
+    ("CR-010-Dec", "Backend", "backend/services/session_tokens.py", "unique_tokens", "Added",
+     "Draws n codes, checks them in one query per 500, redraws clashes.", "—", "Bulk unique codes.", "Implement in .NET", "No", "CR-010-Dec"),
+    ("CR-010-Dec", "Backend", "backend/routers/auditor_pkg/batches.py", "POST /auditor/batches/{batch_id}/run-allocation", "Modified",
+     "Codes drawn through unique_tokens.", "No uniqueness check: a clash failed the allocation.", "Clash redrawn.", "Implement in .NET", "No", "CR-010-Dec"),
+    ("CR-010-Dec", "Backend", "backend/routers/practicelab_pkg/practice_sessions.py · assessment_pkg/generation.py · assessment_pkg/sessions.py", "generate-tokens · /assessment/generate · /assessment/sessions/create", "Modified",
+     "Bulk code draw and multi-row INSERTs.", "~3 round trips per person.", "Fixed statement count.", "Implement in .NET", "No", "CR-010-Dec"),
+    ("CR-010-Dec", "Test", "backend/tests/test_code_generation_scale.py", "7 tests", "Added",
+     "Forced clash; no repeats; 3 vs 40 people equal statements.", "—", "—", "None (reference)", "No", "CR-010-Dec"),
     # ── CR-009-Dec ──
     ("CR-009-Dec", "Backend", "backend/services/assessment_tni.py · assessment_tni_export.py", "build_tni · tni_workbook", "Added",
      "One server-side TNI: bands, evidence, merged topics, suspect questions, gap type, coder actions, progress; workbook.",

@@ -26,6 +26,7 @@ import argparse
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TIMEOUT = 45
@@ -199,7 +200,7 @@ def _app_404(s, label, path, says):
 
 def _december_checks(s):
     """
-    CR-005-Dec to CR-009-Dec, with no data needed: id 0 never exists. The
+    CR-005-Dec to CR-012-Dec, mostly with no data needed: id 0 never exists. The
     session-event and join reads query the two NEW tables, so a 500 here means
     session_events or join_windows was not created.
     """
@@ -222,6 +223,37 @@ def _december_checks(s):
     _app_404(s, "CR-009-Dec batch TNI workbook route",
              "/assessment/analytics/batch-tni.xlsx?batch_name=__smoke_no_such_batch__",
              "Batch not found")
+
+    # CR-012-Dec: a specialty nobody uses empties the window rather than being
+    # ignored, and the whole-paper figures come back empty.
+    code, body = call(s.base, "/assessment/analytics/overview?specialty=__smoke_none__")
+    s.expect("CR-012-Dec overview honours specialty",
+             code == 200 and isinstance(body, dict) and body.get("specialty") == "__smoke_none__"
+             and body.get("overall_pass_rate") is None and body.get("total_sessions") == 0,
+             "got %s %s" % (code, str(body)[:160]))
+    code, body = call(s.base, "/assessment/analytics/by-batch?specialty=__smoke_none__")
+    s.expect("CR-012-Dec batch list honours specialty",
+             code == 200 and isinstance(body, dict) and body.get("batches") == []
+             and body.get("specialty") == "__smoke_none__",
+             "got %s %s" % (code, str(body)[:160]))
+
+    # CR-011-Dec: needs one batch to read; skipped when there is none.
+    code, body = call(s.base, "/assessment/analytics/by-batch")
+    batches = (body or {}).get("batches") if isinstance(body, dict) else None
+    if code == 200 and batches:
+        b = batches[0]
+        q = "batch_name=%s" % urllib.parse.quote(b["batch_name"])
+        if b.get("batch_key"):
+            q += "&batch_key=%s" % urllib.parse.quote(b["batch_key"])
+        code, d = call(s.base, "/assessment/analytics/batch-drill?" + q)
+        summ = ((d or {}).get("tni") or {}).get("summary") if isinstance(d, dict) else None
+        topics = ((d or {}).get("tni") or {}).get("topics") or [] if isinstance(d, dict) else []
+        s.expect("CR-011-Dec TNI tags limited data instead of withholding a band",
+                 code == 200 and isinstance(summ, dict) and "limited" in summ and "low_evidence" not in summ
+                 and all(t.get("band") != "low_evidence" and "limited" in t for t in topics),
+                 "got %s %s" % (code, str(summ)[:160]))
+    else:
+        print("  - CR-011-Dec TNI check skipped: no assessment batch to read")
 
 
 REVIEW_STATUSES = {"correct", "wrong", "missed", "extra", "different", "order", "info"}

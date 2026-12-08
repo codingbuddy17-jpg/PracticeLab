@@ -1,0 +1,619 @@
+From 273ece2cf95ce03047324b852e1919530e72b062 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:29:09 +0000
+Subject: [PATCH] CR-011-Dec: Batch TNI bands every topic, tagging limited data
+
+A small batch filled the TNI with "Not enough evidence yet". Every
+answered topic is now banded Red/Amber/Green from this batch's own
+answers; one under 5 answers or 2 questions carries a "Limited data -
+N answers, M questions" tag, and its action is "Re-check on the next
+paper", never a group session or named 1:1 coaching. A progress cell
+under 3 answers is coloured but marked limited, and no change or trend
+is measured from it. The "Not enough evidence" bucket is gone from the
+screen, the batch PDF and the TNI workbook (new Evidence column). Display
+only: no score changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/analytics.py   | 14 ++--
+ backend/services/assessment_tni.py            | 60 +++++++++++-----
+ backend/services/assessment_tni_export.py     | 26 +++----
+ backend/services/pdf_report_service.py        | 30 ++++----
+ backend/tests/test_assessment_tni.py          | 70 +++++++++++++++++--
+ .../pages/assessment/analytics/TniPanel.tsx   | 54 ++++++++------
+ 6 files changed, 178 insertions(+), 76 deletions(-)
+
+diff --git a/backend/routers/assessment_pkg/analytics.py b/backend/routers/assessment_pkg/analytics.py
+index a2eae3f..b614b4a 100644
+--- a/backend/routers/assessment_pkg/analytics.py
++++ b/backend/routers/assessment_pkg/analytics.py
+@@ -1226,15 +1226,17 @@ def analytics_batch_drill(
+             "total": totals,
+         })
+ 
+-    # The TNI judges topics on the RAG bands (85 / 75), and only with enough
+-    # evidence — a topic at 50% off one question is "not enough evidence", not
+-    # red. weak/strong come from it so the boxes, the PDF and the TNI agree.
++    # The TNI bands topics on the RAG bands (85 / 75) and tags those resting on
++    # too few answers as limited. weak/strong come from it so the boxes, the
++    # PDF and the TNI agree; limited topics sort after the ones to act on.
+     tni = build_tni(db, assessments)
+-    tni_band = {t["topic_key"]: t["band"] for t in tni["topics"]}
++    tni_by_key = {t["topic_key"]: t for t in tni["topics"]}
+     for t in topic_summary:
+-        t["band"] = tni_band.get(topic_key(t["topic"]))
++        bt = tni_by_key.get(topic_key(t["topic"])) or {}
++        t["band"] = bt.get("band")
++        t["limited"] = bool(bt.get("limited"))
+     weak_topics = sorted([t for t in topic_summary if t["band"] in ("red", "amber")],
+-                         key=lambda x: x["accuracy_pct"])
++                         key=lambda x: (x["limited"], x["accuracy_pct"]))
+     strong_topics = sorted([t for t in topic_summary if t["band"] == "green"],
+                            key=lambda x: -(x["accuracy_pct"] or 0))
+ 
+diff --git a/backend/services/assessment_tni.py b/backend/services/assessment_tni.py
+index 80814ba..411563c 100644
+--- a/backend/services/assessment_tni.py
++++ b/backend/services/assessment_tni.py
+@@ -7,9 +7,12 @@ only what the question bank already stores — topic, question type,
+ difficulty, the options and the key — plus which option each person chose.
+ 
+ What it answers, per topic:
+-  * how weak (RAG 85 / 75), and how much evidence that rests on — a topic is
+-    judged only with MIN_ANSWERS answers across MIN_QUESTIONS questions, and
+-    below that it is "not enough evidence" rather than red;
++  * how weak (RAG 85 / 75), and how much evidence that rests on — every
++    answered topic is banded from this batch's own answers, and one with fewer
++    than MIN_ANSWERS answers or MIN_QUESTIONS questions is tagged LIMITED: its
++    action is "re-check on the next paper", never a group session or named
++    1:1s, because a small batch must still get a readable TNI but three
++    answers are not grounds for calling people out;
+   * whether the questions themselves are suspect before the people are blamed
+     (the same signals the Question Signals tab uses, plus "the batch's
+     strongest coders miss it too");
+@@ -43,12 +46,14 @@ from services.assessment_question_summary import option_text, parse_paper
+ GREEN_AT = 85.0
+ AMBER_AT = 75.0
+ 
+-# Least evidence a topic needs before it is judged at all.
++# Least evidence before a topic's band is acted on. Below it the topic is still
++# banded, tagged limited, and its action is a re-check rather than training.
+ MIN_ANSWERS = 5
+ MIN_QUESTIONS = 2
+ # Least a coder needs in a topic before it can appear on their action list.
+ MIN_CODER_ANSWERS = 2
+-# A paper cell in the progress grid with fewer answers is shown but not judged.
++# A paper cell in the progress grid with fewer answers is banded but tagged
++# limited, and no change or trend is measured from it.
+ MIN_CELL_ANSWERS = 3
+ # How many weakest topics go on each coder's action list.
+ ACTION_TOPICS = 3
+@@ -163,6 +168,7 @@ GAP_TEXT = {
+     "group": "Whole group",
+     "individual": "1:1 coaching",
+     "watch": "Watch",
++    "recheck": "Re-check on the next paper",
+ }
+ 
+ 
+@@ -341,7 +347,10 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+         qs = [info for info in qinfo.values() if info["topic_key"] == tk]
+         answered_qs = [i for i in qs if i["answers"]]
+         enough = len(rows) >= MIN_ANSWERS and len(answered_qs) >= MIN_QUESTIONS
+-        band = rag(acc) if enough else ("low_evidence" if rows else None)
++        # Banded from whatever this batch answered; thin evidence is a tag on
++        # the band, not a band of its own (user, 2026-12).
++        band = rag(acc) if rows else None
++        limited = bool(rows) and not enough
+ 
+         def split(field):
+             out = {}
+@@ -370,7 +379,9 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+         suspect_answers = sum(i["answers"] for i in suspect)
+ 
+         gap = None
+-        if enough and band != "green":
++        if limited and band != "green":
++            gap = "recheck"
++        elif enough and band != "green":
+             if suspect and suspect_answers * 2 >= len(rows):
+                 gap = "check_questions"
+             elif len(eligible) >= 3:
+@@ -393,7 +404,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+                 judged = t >= MIN_CELL_ANSWERS
+                 progress.append({
+                     "paper": idx, "correct": c, "total": t, "accuracy_pct": p,
+-                    "band": rag(p) if judged else ("low_evidence" if t else None),
++                    "band": rag(p) if t else None,
++                    "limited": bool(t) and not judged,
+                     "change": (round(p - prev, 1) if judged and prev is not None else None),
+                 })
+                 if judged:
+@@ -409,6 +421,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+             "questions": len(answered_qs),
+             "band": band,
+             "enough_evidence": enough,
++            "limited": limited,
++            "limited_text": limited_text(len(rows), len(answered_qs)) if limited else None,
+             "by_type": by_type,
+             "by_difficulty": by_diff,
+             "gap": gap,
+@@ -423,8 +437,9 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+         topic["insights"] = _insights(topic)
+         topics.append(topic)
+ 
+-    order = {"red": 0, "amber": 1, "low_evidence": 2, "green": 3, None: 4}
+-    topics.sort(key=lambda t: (order[t["band"]], t["accuracy_pct"] if t["accuracy_pct"] is not None else 999,
++    # Within a band, the topics with enough evidence to act on come first.
++    order = {"red": 0, "amber": 1, "green": 2, None: 3}
++    topics.sort(key=lambda t: (order[t["band"]], t["limited"], t["accuracy_pct"] if t["accuracy_pct"] is not None else 999,
+                                -t["total"]))
+ 
+     if with_charts:
+@@ -491,7 +506,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+         "summary": {
+             "topics": len(topics),
+             "red": counts.get("red", 0), "amber": counts.get("amber", 0),
+-            "green": counts.get("green", 0), "low_evidence": counts.get("low_evidence", 0),
++            "green": counts.get("green", 0),
++            "limited": sum(1 for t in topics if t["limited"]),
+             "check_questions": sum(1 for t in topics if t["gap"] == "check_questions"),
+             "coders_with_actions": sum(1 for a in actions if a["topics"]),
+         },
+@@ -507,12 +523,16 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+ def _insights(t: dict) -> List[str]:
+     """Plain sentences a trainer can act on. Each rests on a stated count."""
+     out: List[str] = []
+-    if not t["enough_evidence"]:
+-        if t["total"]:
+-            out.append(f"Not enough evidence to judge: {t['total']} answer(s) across "
+-                       f"{t['questions']} question(s); needs {MIN_ANSWERS} across {MIN_QUESTIONS}.")
++    if not t["total"] or t["band"] == "green":
+         return out
+-    if t["band"] == "green":
++    if t.get("limited"):
++        out.append(f"Limited data: {limited_text(t['total'], t['questions'])} in this batch. "
++                   f"Re-check it on the next paper before planning training.")
++        m = next((q for q in t["missed_questions"] if q["top_wrong"]), None)
++        if m:
++            out.append(f"Missed: \"{_clip(m['question_text'])}\" — {m['correct']} of {m['answers']} correct; "
++                       f"the wrong answer chosen was \"{_clip(m['top_wrong']['text'], 90)}\" "
++                       f"(answer: \"{_clip(m['key_text'], 90)}\").")
+         return out
+ 
+     sus = t["suspect_questions"]
+@@ -562,7 +582,7 @@ def _insights(t: dict) -> List[str]:
+         out.append(f"Only {len(t['weak_coders'])} of {t['coders_in_topic']} coders are below {AMBER_AT:g}%: "
+                    f"coach them 1:1 rather than re-teaching the group.")
+ 
+-    pr = [p for p in t.get("progress") or [] if p["band"] not in (None, "low_evidence")]
++    pr = [p for p in t.get("progress") or [] if p["band"] and not p.get("limited")]
+     if len(pr) >= 2:
+         d = round(pr[-1]["accuracy_pct"] - pr[0]["accuracy_pct"], 1)
+         if d:
+@@ -571,6 +591,12 @@ def _insights(t: dict) -> List[str]:
+     return out
+ 
+ 
++def limited_text(answers: int, questions: int) -> str:
++    """The tag a limited topic carries, everywhere it is shown."""
++    return (f"{answers} answer{'s' if answers != 1 else ''}, "
++            f"{questions} question{'s' if questions != 1 else ''}")
++
++
+ def _clip(s: str, n: int = 110) -> str:
+     s = re.sub(r"\s+", " ", str(s or "")).strip()
+     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+diff --git a/backend/services/assessment_tni_export.py b/backend/services/assessment_tni_export.py
+index 99af2ec..1d8d846 100644
+--- a/backend/services/assessment_tni_export.py
++++ b/backend/services/assessment_tni_export.py
+@@ -17,10 +17,10 @@ from services.excel_style import (
+     DIFFER_FILL, DIFFER_FONT, FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT, standard_sheet,
+ )
+ 
+-BAND_TEXT = {"red": "Red", "amber": "Amber", "green": "Green",
+-             "low_evidence": "Not enough evidence", None: "NA"}
++BAND_TEXT = {"red": "Red", "amber": "Amber", "green": "Green", None: "NA"}
+ # The house's semantic fills (services/excel_style), not new colours: pass for
+-# green, fail for red, "differs" amber for amber; thin evidence stays plain.
++# green, fail for red, "differs" amber for amber. Limited data is a column of
++# its own, not a colour, so the band still reads at a glance.
+ BAND_FILL = {
+     "red": (FAIL_FILL, FAIL_FONT),
+     "amber": (DIFFER_FILL, DIFFER_FONT),
+@@ -59,8 +59,9 @@ def tni_workbook(drill: dict) -> bytes:
+     tni = drill["tni"]
+     name = drill.get("batch_name") or "Batch"
+     bands_note = (f"RAG: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below {AMBER_AT:g}%. "
+-                  f"A topic is judged only with {tni['evidence']['min_answers']}+ answers across "
+-                  f"{tni['evidence']['min_questions']}+ questions. Submitted papers only; a trainer's "
++                  f"Every answered topic is banded from this batch's answers; one with fewer than "
++                  f"{tni['evidence']['min_answers']} answers or {tni['evidence']['min_questions']} questions is "
++                  f"marked Limited data — re-check it on the next paper. Submitted papers only; a trainer's "
+                   f"correction counts; a voided question counts for no one.")
+     wb = Workbook()
+     wb.remove(wb.active)
+@@ -72,7 +73,7 @@ def tni_workbook(drill: dict) -> bytes:
+         cm = t.get("chart_matches")
+         rows.append([
+             t["topic"], BAND_TEXT[t["band"]], _na(t["accuracy_pct"]), t["correct"], t["total"],
+-            t["questions"], GAP_TEXT.get(t["gap"], ""),
++            t["questions"], "Limited data" if t.get("limited") else "", GAP_TEXT.get(t["gap"], ""),
+             len(t["weak_coders"]), t["coders_in_topic"], len(t["suspect_questions"]),
+             cm["total"] if cm else 0,
+             "; ".join(t["spellings"]) if len(t["spellings"]) > 1 else "",
+@@ -82,14 +83,15 @@ def tni_workbook(drill: dict) -> bytes:
+     ws = standard_sheet(
+         wb, "Topics", f"{name}: Training Need Identification",
+         bands_note + " Weakest first. Action: what the evidence points to — a group refresher, 1:1 "
+-        "coaching for the named coders, or checking the questions before teaching.",
+-        ["Topic", "Band", "% correct", "Correct", "Answers", "Questions", "Action",
++        "coaching for the named coders, checking the questions before teaching, or a re-check on the next "
++        "paper where the data is limited.",
++        ["Topic", "Band", "% correct", "Correct", "Answers", "Questions", "Evidence", "Action",
+          f"Coders below {AMBER_AT:g}%", "Coders judged (2+ answers)", "Questions to check",
+          "Chart Library matches", "Spellings merged", "Insights"],
+         rows)
+     _paint(ws, 2, bands)
+-    _wrap(ws, {13})
+-    ws.column_dimensions["M"].width = 90
++    _wrap(ws, {14})
++    ws.column_dimensions["N"].width = 90
+ 
+     # ── Questions ──
+     qrows, qbands = [], []
+@@ -189,8 +191,8 @@ def tni_workbook(drill: dict) -> bytes:
+         prow.append(r)
+         pbands.append(pb)
+     note = (f"The topic on each paper of the batch, in date order. A paper with fewer than "
+-            f"{tni['evidence']['min_cell_answers']} answers on a topic is shown but not judged; change is "
+-            f"from the topic's previous judged paper. Only topics on two or more papers are listed.")
++            f"{tni['evidence']['min_cell_answers']} answers on a topic is coloured but limited, so no change "
++            f"is measured from it; change is from the topic's previous paper with enough answers. Only topics on two or more papers are listed.")
+     if len(papers) < 2:
+         note = "This batch has one paper, so there is no progress to show yet."
+     ws = standard_sheet(wb, "Progress", f"{name}: progress across the batch's papers", note, head, prow)
+diff --git a/backend/services/pdf_report_service.py b/backend/services/pdf_report_service.py
+index 23ae6ec..e0a0739 100644
+--- a/backend/services/pdf_report_service.py
++++ b/backend/services/pdf_report_service.py
+@@ -1269,7 +1269,7 @@ def _batch_tni_section(elements, tni: dict):
+     """
+     The batch TNI, read from the same build as the screen and the workbook
+     (services/assessment_tni). Topics needing training in full; strong and
+-    thin topics as a line each; progress when the batch has several papers.
++    limited-data topics banded like the rest and tagged; progress when the batch has several papers.
+     The per-coder action list is left to the workbook — at batch size it is
+     hundreds of rows, which is a sheet, not pages of a PDF.
+     """
+@@ -1280,24 +1280,26 @@ def _batch_tni_section(elements, tni: dict):
+     _section_heading(elements, "Training Need Identification")
+     elements.append(Paragraph(
+         f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
+-        f"{AMBER_AT:g}%. A topic is judged only with {ev.get('min_answers', 5)}+ answers across "
+-        f"{ev.get('min_questions', 2)}+ questions. These are coaching bands, not the pass mark.", SMALL_GRAY))
++        f"{AMBER_AT:g}%, from this batch's answers only. A topic with fewer than {ev.get('min_answers', 5)} answers or "
++        f"{ev.get('min_questions', 2)} questions is tagged limited data: re-check it on the next paper before "
++        f"planning training. These are coaching bands, not the pass mark.", SMALL_GRAY))
+     elements.append(Spacer(1, 6))
+     sm = tni.get("summary") or {}
+     elements.append(_stat_row([
+         (str(sm.get("red", 0)), "Red topics"), (str(sm.get("amber", 0)), "Amber topics"),
+-        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("low_evidence", 0)), "Not enough evidence"),
++        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("limited", 0)), "Limited data"),
+         (str(sm.get("check_questions", 0)), "Check questions first"),
+     ]))
+     elements.append(Spacer(1, 10))
+ 
+     needs = [t for t in topics if t.get("band") in ("red", "amber")]
+     if not needs:
+-        elements.append(Paragraph(f"No topic with enough evidence is below {GREEN_AT:g}%.", NORMAL))
++        elements.append(Paragraph(f"No topic is below {GREEN_AT:g}%.", NORMAL))
+     else:
+         rows = [[
+             Paragraph(escape(t["topic"]), NORMAL), _rag_cell(t["accuracy_pct"]),
+-            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs", NORMAL),
++            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs"
++                      + ("<br/><font color='#6b7280'>Limited data</font>" if t.get("limited") else ""), NORMAL),
+             Paragraph(escape(t.get("gap_text") or "—"), NORMAL),
+             Paragraph(str((t.get("chart_matches") or {}).get("total", 0)), NORMAL),
+         ] for t in needs]
+@@ -1306,7 +1308,9 @@ def _batch_tni_section(elements, tni: dict):
+         elements.append(Spacer(1, 10))
+         for t in needs[:10]:
+             elements.append(Paragraph(
+-                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})", NORMAL))
++                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})"
++                + (f" <font color='#6b7280'>· Limited data · {escape(t.get('limited_text') or '')}</font>"
++                   if t.get("limited") else ""), NORMAL))
+             for line in t.get("insights") or []:
+                 elements.append(Paragraph(f"• {escape(line)}", NORMAL))
+             mq = t.get("missed_questions") or []
+@@ -1326,13 +1330,11 @@ def _batch_tni_section(elements, tni: dict):
+                                       SMALL_GRAY))
+ 
+     strong = [t for t in topics if t.get("band") == "green"]
+-    thin = [t for t in topics if t.get("band") == "low_evidence"]
+     if strong:
+         elements.append(Paragraph("<b>Strong:</b> " + ", ".join(
+-            f"{escape(t['topic'])} {t['accuracy_pct']}%" for t in strong), NORMAL))
+-    if thin:
+-        elements.append(Paragraph("<b>Not enough evidence yet:</b> " + ", ".join(
+-            f"{escape(t['topic'])} ({t['total']} answers)" for t in thin), NORMAL))
++            f"{escape(t['topic'])} {t['accuracy_pct']}%"
++            + (f" (limited data · {escape(t.get('limited_text') or '')})" if t.get("limited") else "")
++            for t in strong), NORMAL))
+     elements.append(Spacer(1, 10))
+ 
+     papers = tni.get("papers") or []
+@@ -1350,8 +1352,8 @@ def _batch_tni_section(elements, tni: dict):
+             for c in t["progress"][off:]:
+                 if not c["total"]:
+                     r.append(Paragraph("—", SMALL_GRAY))
+-                elif c["band"] in (None, "low_evidence"):
+-                    r.append(Paragraph(f"{c['accuracy_pct']}% (n={c['total']})", SMALL_GRAY))
++                elif c.get("limited"):
++                    r.append(_rag_cell(c["accuracy_pct"], suffix=f"% (n={c['total']})"))
+                 else:
+                     ch = c.get("change")
+                     r.append(_rag_cell(c["accuracy_pct"], suffix="%" + (f" ({ch:+g})" if ch else "")))
+diff --git a/backend/tests/test_assessment_tni.py b/backend/tests/test_assessment_tni.py
+index b0c247d..cd7c8f1 100644
+--- a/backend/tests/test_assessment_tni.py
++++ b/backend/tests/test_assessment_tni.py
+@@ -61,7 +61,9 @@ def test_spelling_variants_are_one_topic_everywhere(client, db):
+     assert len(by_topic) == 1, by_topic
+ 
+ 
+-def test_one_question_is_not_enough_evidence_to_call_a_topic_red(client, db):
++def test_a_thin_topic_is_still_banded_but_tagged_limited(client, db):
++    """A small batch still gets a band on every topic it answered; thin evidence
++    is a tag and a re-check, never a group session or named 1:1s."""
+     make_question(db, topic="Sepsis", text="Q1")
+     db.commit()
+     for s in _gen(client, "P1", 6, 1):
+@@ -69,9 +71,25 @@ def test_one_question_is_not_enough_evidence_to_call_a_topic_red(client, db):
+     d = _drill(client)
+     t = _topic(d, "Sepsis")
+     assert t["accuracy_pct"] == 0.0
+-    assert t["band"] == "low_evidence"
+-    assert t["gap"] is None
+-    assert d["weak_topics"] == [], "a topic without enough evidence was listed as weak"
++    assert t["band"] == "red" and t["limited"] is True
++    assert t["limited_text"] == "6 answers, 1 question"
++    assert t["gap"] == "recheck" and t["gap_text"] == "Re-check on the next paper"
++    assert t["insights"][0].startswith("Limited data: 6 answers, 1 question")
++    assert not any("whole group" in x or "1:1" in x for x in t["insights"])
++    assert d["tni"]["summary"]["red"] == 1 and d["tni"]["summary"]["limited"] == 1
++    assert "low_evidence" not in d["tni"]["summary"]
++    weak = [w["topic"] for w in d["weak_topics"]]
++    assert weak == ["Sepsis"] and d["weak_topics"][0]["limited"] is True
++
++
++def test_enough_evidence_is_not_tagged_limited(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    for s in _gen(client, "P1", 3, 2):
++        _sit(client, s["session_token"], lambda t: "Option A")
++    t = _topic(_drill(client), "Sepsis")
++    assert t["band"] == "green" and t["limited"] is False and t["limited_text"] is None
+ 
+ 
+ def test_group_gap_with_the_wrong_answer_named(client, db):
+@@ -294,3 +312,47 @@ def test_a_question_missed_on_two_papers_is_one_miss_twice(client, db):
+     missed = a["topics"][0]["missed"]
+     assert len(missed) == 1 and missed[0]["times"] == 2
+     assert missed[0]["chose"] == "Option B / Option C"
++
++
++def test_a_small_batch_reads_as_limited_in_the_grid_the_pdf_and_the_workbook(client, db):
++    """Two coders, one question a paper: every number is shown and banded, and
++    every place says the data is limited instead of withholding the band."""
++    import io
++    from openpyxl import load_workbook
++    from services.pdf_report_service import _batch_tni_section
++    make_question(db, topic="Sepsis", text="Q1")
++    db.commit()
++    for s in _gen(client, "P1", 2, 1):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    for s in _gen(client, "P2", 2, 1):
++        _sit(client, s["session_token"], lambda t: "Option A")
++    d = _drill(client)
++    t = _topic(d, "Sepsis")
++    assert t["band"] == "red"            # 2 of 4 overall
++    assert t["limited"] and t["gap"] == "recheck"
++    cells = t["progress"]
++    assert [c["band"] for c in cells] == ["red", "green"]
++    assert all(c["limited"] for c in cells)
++    assert all(c["change"] is None for c in cells), "a change was measured off two answers"
++    assert not any("Improved" in x or "Fell" in x for x in t["insights"])
++
++    els = []
++    _batch_tni_section(els, d["tni"])
++
++    def texts(x):
++        if hasattr(x, "text"):
++            yield x.text
++        for row in getattr(x, "_cellvalues", []) or []:
++            for cell in row:
++                yield from texts(cell)
++    text = " ".join(x for e in els for x in texts(e))
++    assert "Limited data" in text and "Re-check on the next paper" in text
++    assert "enough evidence" not in text.lower()
++
++    wb = load_workbook(io.BytesIO(
++        client.get("/assessment/analytics/batch-tni.xlsx", params={"batch_name": "B1"}).content))
++    head = [c.value for c in wb["Topics"][3]]
++    row = [c.value for c in wb["Topics"][4]]
++    assert row[head.index("Evidence")] == "Limited data"
++    assert row[head.index("Action")] == "Re-check on the next paper"
++    assert row[head.index("Band")] == "Red"
+diff --git a/frontend/src/pages/assessment/analytics/TniPanel.tsx b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+index a12144d..fa60408 100644
+--- a/frontend/src/pages/assessment/analytics/TniPanel.tsx
++++ b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+@@ -26,19 +26,20 @@ const s: Record<string, React.CSSProperties> = {
+ }
+ 
+ const BAND_LABEL: Record<string, string> = {
+-  red: 'Red', amber: 'Amber', green: 'Green', low_evidence: 'Not enough evidence',
++  red: 'Red', amber: 'Amber', green: 'Green',
+ }
+ const BAND_STYLE: Record<string, React.CSSProperties> = {
+   red: { background: '#fee2e2', color: '#991b1b' },
+   amber: { background: '#fef3c7', color: '#92400e' },
+   green: { background: '#dcfce7', color: '#166534' },
+-  low_evidence: { background: '#f3f4f6', color: '#6b7280' },
+ }
++const LIMITED_STYLE: React.CSSProperties = { background: '#f3f4f6', color: '#6b7280' }
+ const GAP_STYLE: Record<string, React.CSSProperties> = {
+   check_questions: { background: '#ede9fe', color: '#5b21b6' },
+   group: { background: '#fee2e2', color: '#991b1b' },
+   individual: { background: '#e0f2fe', color: '#075985' },
+   watch: { background: '#f3f4f6', color: '#374151' },
++  recheck: { background: '#f3f4f6', color: '#374151' },
+ }
+ const FLAG_LABEL: Record<string, string> = {
+   misleading: 'Misleading', skipped: 'Often skipped', very_hard: 'Very hard', strong_miss: 'Strong coders miss it',
+@@ -52,6 +53,12 @@ function BandPill({ band }: { band: string | null }) {
+   return <span style={{ ...s.pill, ...BAND_STYLE[band] }}>{BAND_LABEL[band]}</span>
+ }
+ 
++/** Thin evidence is a tag beside the band, never a band of its own. */
++function LimitedTag({ t }: { t: any }) {
++  if (!t.limited) return null
++  return <span style={{ ...s.pill, ...LIMITED_STYLE, fontWeight: 600 }}>Limited data · {t.limited_text}</span>
++}
++
+ export function TniPanel({ tni }: { tni: any }) {
+   const [showAllCards, setShowAllCards] = useState(false)
+   const [open, setOpen] = useState<string | null>(null)
+@@ -59,7 +66,6 @@ export function TniPanel({ tni }: { tni: any }) {
+   const topics: any[] = tni?.topics || []
+   const needs = useMemo(() => topics.filter(t => t.band === 'red' || t.band === 'amber'), [topics])
+   const green = useMemo(() => topics.filter(t => t.band === 'green'), [topics])
+-  const thin = useMemo(() => topics.filter(t => t.band === 'low_evidence'), [topics])
+   const cards = showAllCards ? needs : needs.slice(0, TOPIC_CARDS)
+   const sum = tni?.summary || {}
+   const ev = tni?.evidence || {}
+@@ -69,7 +75,8 @@ export function TniPanel({ tni }: { tni: any }) {
+       <div style={s.h}>Training Need Identification (TNI)</div>
+       <div style={s.sub}>
+         Topic accuracy in RAG bands: green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
+-        A topic is judged only with {ev.min_answers ?? 5}+ answers across {ev.min_questions ?? 2}+ questions; below that it shows grey.
++        Every answered topic is banded from this batch's answers; one with fewer than {ev.min_answers ?? 5} answers
++        or {ev.min_questions ?? 2} questions is tagged limited data — re-check it on the next paper before planning training.
+         These are coaching bands, not the pass mark each paper was graded against.
+       </div>
+ 
+@@ -77,7 +84,7 @@ export function TniPanel({ tni }: { tni: any }) {
+         <span style={{ ...s.pill, ...BAND_STYLE.red }}>{sum.red ?? 0} red</span>
+         <span style={{ ...s.pill, ...BAND_STYLE.amber }}>{sum.amber ?? 0} amber</span>
+         <span style={{ ...s.pill, ...BAND_STYLE.green }}>{sum.green ?? 0} green</span>
+-        <span style={{ ...s.pill, ...BAND_STYLE.low_evidence }}>{sum.low_evidence ?? 0} not enough evidence</span>
++        {sum.limited > 0 && <span style={{ ...s.pill, ...LIMITED_STYLE }}>{sum.limited} on limited data</span>}
+         {sum.check_questions > 0 && (
+           <span style={{ ...s.pill, ...GAP_STYLE.check_questions }}>{sum.check_questions} to check before teaching</span>
+         )}
+@@ -85,7 +92,7 @@ export function TniPanel({ tni }: { tni: any }) {
+ 
+       <div style={s.section}>Topics needing training</div>
+       {needs.length === 0
+-        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every topic with enough evidence is at {TOPIC_GREEN}% or above.</div>
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every answered topic is at {TOPIC_GREEN}% or above.</div>
+         : cards.map(t => (
+           <TopicCard key={t.topic_key} t={t} open={open === t.topic_key}
+             onToggle={() => setOpen(open === t.topic_key ? null : t.topic_key)} />
+@@ -102,12 +109,6 @@ export function TniPanel({ tni }: { tni: any }) {
+           <ChipList items={green} band="green" />
+         </>
+       )}
+-      {thin.length > 0 && (
+-        <>
+-          <div style={s.section}>Not enough evidence yet</div>
+-          <ChipList items={thin} band="low_evidence" />
+-        </>
+-      )}
+ 
+       {(tni?.papers || []).length > 1 && <ProgressGrid tni={tni} />}
+ 
+@@ -120,9 +121,10 @@ function ChipList({ items, band }: { items: any[]; band: string }) {
+   return (
+     <div style={{ maxHeight: 120, overflowY: 'auto' }}>
+       {items.map(t => (
+-        <span key={t.topic_key} title={`${t.correct} of ${t.total} answers correct across ${t.questions} question(s)`}
++        <span key={t.topic_key}
++          title={`${t.correct} of ${t.total} answers correct across ${t.questions} question(s)${t.limited ? ' — limited data, re-check on the next paper' : ''}`}
+           style={{ ...s.pill, ...BAND_STYLE[band], margin: '3px 4px 3px 0' }}>
+-          {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : 'NA'} · {t.total}</span>
++          {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : 'NA'} · {t.total}{t.limited ? ' · limited data' : ''}</span>
+         </span>
+       ))}
+     </div>
+@@ -141,8 +143,9 @@ function TopicCard({ t, open, onToggle }: { t: any; open: boolean; onToggle: ()
+         <span style={{ color: '#7c3aed' }}>{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+         <span style={{ fontWeight: 800, fontSize: 13, color: '#111' }}>{t.topic}</span>
+         <BandPill band={t.band} />
++        <LimitedTag t={t} />
+         <span style={{ fontWeight: 800, fontSize: 13, color: topicRagColor(t.accuracy_pct) }}>{t.accuracy_pct}%</span>
+-        <span style={s.muted}>{t.correct}/{t.total} answers · {t.questions} questions</span>
++        <span style={s.muted}>{t.correct}/{t.total} answers · {t.questions} question{t.questions !== 1 ? 's' : ''}</span>
+         {t.gap && <span style={{ ...s.pill, ...GAP_STYLE[t.gap] }}>{t.gap_text}</span>}
+         {cm && <span style={{ ...s.muted, marginLeft: 'auto' }}>{cm.total} matching chart{cm.total !== 1 ? 's' : ''} in Chart Library</span>}
+       </button>
+@@ -266,14 +269,17 @@ function ProgressGrid({ tni }: { tni: any }) {
+     () => (tni.topics || []).filter((t: any) => (t.progress || []).filter((p: any) => p.total > 0).length >= 2),
+     [tni])
+   const shown = all ? rows : rows.slice(0, GRID_CAP)
++  // A line needs two papers with enough answers; a limited cell is in the
++  // grid below but measures no trend.
+   const lineTopics = useMemo(
+-    () => rows.filter((t: any) => t.band === 'red' || t.band === 'amber').slice(0, 5),
++    () => rows.filter((t: any) => (t.band === 'red' || t.band === 'amber')
++      && t.progress.filter((c: any) => c.total > 0 && !c.limited).length >= 2).slice(0, 5),
+     [rows])
+   const lineData = useMemo(() => papers.map((p: any, i: number) => {
+     const d: any = { paper: p.name }
+     for (const t of lineTopics) {
+       const c = t.progress[i]
+-      d[t.topic] = c && c.total >= (tni.evidence?.min_cell_answers ?? 3) ? c.accuracy_pct : null
++      d[t.topic] = c && c.total > 0 && !c.limited ? c.accuracy_pct : null
+     }
+     return d
+   }), [papers, lineTopics, tni])
+@@ -290,8 +296,8 @@ function ProgressGrid({ tni }: { tni: any }) {
+     <>
+       <div style={s.section}>Progress across this batch's papers</div>
+       <div style={s.sub}>
+-        Each paper in date order; the change is from the topic's previous judged paper. A cell with fewer than
+-        {' '}{tni.evidence?.min_cell_answers ?? 3} answers is shown but not judged.
++        Each paper in date order; the change is from the topic's previous paper with enough answers. A cell with
++        fewer than {tni.evidence?.min_cell_answers ?? 3} answers is coloured but marked limited, and no change is measured from it.
+       </div>
+       {lineTopics.length > 0 && (
+         <div style={{ height: 220, marginBottom: 12 }}>
+@@ -327,12 +333,14 @@ function ProgressGrid({ tni }: { tni: any }) {
+               <tr key={t.topic_key}>
+                 <td style={{ ...s.td, fontWeight: 700, whiteSpace: 'nowrap' }}>{t.topic}</td>
+                 {t.progress.map((c: any) => {
+-                  const judged = c.band && c.band !== 'low_evidence'
++                  const banded = !!c.band
+                   return (
+-                    <td key={c.paper} title={c.total ? `${c.correct} of ${c.total} correct` : 'Not on this paper'}
+-                      style={{ ...s.td, textAlign: 'center', background: judged ? topicRagBg(c.accuracy_pct) : '#f9fafb',
+-                        color: judged ? topicRagColor(c.accuracy_pct) : '#9ca3af', fontWeight: 700 }}>
++                    <td key={c.paper}
++                      title={c.total ? `${c.correct} of ${c.total} correct${c.limited ? ' — limited data' : ''}` : 'Not on this paper'}
++                      style={{ ...s.td, textAlign: 'center', background: banded ? topicRagBg(c.accuracy_pct) : '#f9fafb',
++                        color: banded ? topicRagColor(c.accuracy_pct) : '#9ca3af', fontWeight: 700 }}>
+                       {c.total ? `${c.accuracy_pct}%` : '—'}
++                      {c.limited && <div style={{ fontSize: 10, fontWeight: 600, color: '#6b7280' }}>limited · n={c.total}</div>}
+                       {c.change != null && c.change !== 0 && (
+                         <div style={{ fontSize: 10, color: c.change > 0 ? '#16a34a' : '#dc2626' }}>
+                           {c.change > 0 ? `↑${c.change}` : `↓${Math.abs(c.change)}`}
+-- 
+2.43.0
+

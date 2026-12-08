@@ -1,0 +1,34 @@
+NEW OPTIONAL QUERY PARAMETER  specialty  (exact specialty name, e.g. IP-DRG, E/M)
+  GET /assessment/analytics/overview
+  GET /assessment/analytics/by-specialty        accepted, but never narrows this route
+  GET /assessment/analytics/by-topic
+  GET /assessment/analytics/question-signals
+  GET /assessment/analytics/coder-matrix
+  GET /assessment/analytics/coder-matrix.xlsx
+  GET /assessment/analytics/by-batch
+  GET /assessment/analytics/batch-drill
+  GET /assessment/analytics/batch-report.pdf
+  GET /assessment/analytics/batch-tni.xlsx
+
+RULE (every route above)
+  Sessions: only those whose own paper carried a question of the specialty.
+  Answers:  only that specialty's answers count toward any accuracy.
+  Whole-paper figures (pass rate, average score, a coder's paper score) are returned null.
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  overview:      NEW specialty, NEW specialty_accuracy {correct, total, accuracy_pct};
+                 with a specialty: overall_pass_rate and avg_score null, top_specialties [],
+                 per_assessment_pass_rates[] pass_rate null + NEW correct, total, accuracy_pct
+  coder-matrix:  NEW specialty; with a specialty: specialties = [it], coders[].avg_score null
+  coder-matrix.xlsx: no Overall column with a specialty
+  by-batch:      NEW specialty; with a specialty: only batches/assessments carrying it,
+                 pass_rate and avg_score null
+  batch-drill:   NEW specialty, specialty_accuracy {correct, total, accuracy_pct},
+                 score_basis ("paper_score" | "specialty_accuracy");
+                 with a specialty: all_topics, topic_summary, coder_rows and tni only that specialty;
+                 coder_rows[].latest_score / first_score / delta are specialty accuracy;
+                 pass_rate and avg_score null; tni NEW specialty
+  batch-report.pdf: specialty verdict and coder-accuracy table in place of pass rate and score
+  batch-tni.xlsx:   sheet titles carry "<batch> — <specialty> only"
+
+No schema change.

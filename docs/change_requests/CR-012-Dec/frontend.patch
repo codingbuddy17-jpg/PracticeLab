@@ -1,0 +1,679 @@
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 73f3165..a41bd07 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -378,6 +378,8 @@ export interface AFilters {
+   dateFrom?: string
+   dateTo?: string
+   batchName?: string
++  /** Counts only this specialty's answers; whole-paper scores are withheld. */
++  specialty?: string
+ }
+ 
+ /** AFilters -> query params, omitting anything unset. */
+@@ -386,6 +388,7 @@ export function afp(f: AFilters = {}) {
+     ...(f.dateFrom ? { date_from: f.dateFrom } : {}),
+     ...(f.dateTo ? { date_to: f.dateTo } : {}),
+     ...(f.batchName ? { batch_name: f.batchName } : {}),
++    ...(f.specialty ? { specialty: f.specialty } : {}),
+   }
+ }
+ 
+@@ -467,14 +470,16 @@ export async function getAssessmentAnalyticsByTopic(f: AFilters = {}) {
+   return data
+ }
+ 
+-export async function getAssessmentAnalyticsByBatch() {
+-  const { data } = await api.get('/assessment/analytics/by-batch')
++export async function getAssessmentAnalyticsByBatch(specialty?: string) {
++  const { data } = await api.get('/assessment/analytics/by-batch', {
++    params: { specialty: specialty || undefined },
++  })
+   return data
+ }
+ 
+-export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string) {
++export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string, specialty?: string) {
+   const { data } = await api.get('/assessment/analytics/batch-drill', {
+-    params: { batch_name: batchName, batch_key: batchKey || undefined },
++    params: { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   })
+   return data
+ }
+@@ -514,7 +519,7 @@ export async function overrideAssessmentAnswer(
+ 
+ export function downloadAssessmentCoderMatrixXlsx(f: AFilters = {}) {
+   return downloadFile('/assessment/analytics/coder-matrix.xlsx',
+-                      'Assessment_Coder_Matrix.xlsx', afp(f))
++                      `Assessment_Coder_Matrix${specSuffix(f.specialty)}.xlsx`, afp(f))
+ }
+ 
+ export function downloadAssessmentCoderReport(
+@@ -539,19 +544,24 @@ export function downloadAssessmentCoderReport(
+   )
+ }
+ 
+-export function downloadAssessmentBatchReport(batchName: string, batchKey?: string) {
++/** File-name part for a specialty-scoped download, so it cannot pass for the whole batch. */
++function specSuffix(specialty?: string) {
++  return specialty ? `_${specialty.replace(/[^A-Za-z0-9]+/g, '')}` : ''
++}
++
++export function downloadAssessmentBatchReport(batchName: string, batchKey?: string, specialty?: string) {
+   return downloadFile(
+     '/assessment/analytics/batch-report.pdf',
+-    `${batchName.replace(/\s+/g, '_')}_Batch_Report.pdf`,
+-    { batch_name: batchName, batch_key: batchKey || undefined },
++    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_Batch_Report.pdf`,
++    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   )
+ }
+ 
+-export function downloadAssessmentBatchTni(batchName: string, batchKey?: string) {
++export function downloadAssessmentBatchTni(batchName: string, batchKey?: string, specialty?: string) {
+   return downloadFile(
+     '/assessment/analytics/batch-tni.xlsx',
+-    `${batchName.replace(/\s+/g, '_')}_TNI.xlsx`,
+-    { batch_name: batchName, batch_key: batchKey || undefined },
++    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_TNI.xlsx`,
++    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
+   )
+ }
+ 
+diff --git a/frontend/src/pages/assessment/AnalyticsView.tsx b/frontend/src/pages/assessment/AnalyticsView.tsx
+index 0a0470e..201aef8 100644
+--- a/frontend/src/pages/assessment/AnalyticsView.tsx
++++ b/frontend/src/pages/assessment/AnalyticsView.tsx
+@@ -17,7 +17,9 @@ type AnalyticsTab = 'overview' | 'drill' | 'coder' | 'specialty' | 'topic' | 'ba
+  * Tabs that read the shared window. The others answer a question the window
+  * does not apply to — Batch Analysis IS the batch view, and the drill and coder
+  * tabs are already scoped to one paper or one person — so showing the bar there
+- * would imply a filter that does nothing.
++ * would imply a filter that does nothing. Batches takes the specialty alone
++ * (it lists every batch whatever the period); the drill and coder tabs show a
++ * person's or a paper's own results, which are whole-paper by nature.
+  */
+ const FILTERED: AnalyticsTab[] = ['overview', 'specialty', 'topic', 'matrix', 'questions']
+ 
+@@ -101,9 +103,10 @@ export function AnalyticsView() {
+       {/* Above the tab content, never inside it: a filter that empties the view
+           must not take its own control down with it. */}
+       {FILTERED.includes(tab) && <FilterBar value={filters} onChange={setFilters} />}
++      {tab === 'batch' && <FilterBar value={filters} onChange={setFilters} specialtyOnly />}
+ 
+       {tab === 'overview' && <OverviewTab filters={filters} />}
+-      {tab === 'batch' && <BatchAnalysisTab />}
++      {tab === 'batch' && <BatchAnalysisTab specialty={filters.specialty} />}
+       {tab === 'drill' && <AssessmentDrillTab />}
+       {tab === 'specialty' && <BySpecialtyTab filters={filters} />}
+       {tab === 'topic' && <ByTopicTab filters={filters} />}
+diff --git a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+index dd0a518..45a9fc3 100644
+--- a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
++++ b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+@@ -6,18 +6,27 @@ import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton, t
+ import { usePagination } from '../../../components/Paginator'
+ import { TniPanel } from './TniPanel'
+ 
+-export function BatchAnalysisTab() {
++/**
++ * Every batch. With a specialty picked, only batches whose papers carried it
++ * are listed, a batch's TNI, matrix and reports count only its answers, and
++ * pass rate and score — whole-paper figures — are withheld.
++ */
++export function BatchAnalysisTab({ specialty }: { specialty?: string }) {
+   const [batches, setBatches] = useState<any[]>([])
+   const [loading, setLoading] = useState(true)
+   const [expanded, setExpanded] = useState<string | null>(null)
+   const [drillData, setDrillData] = useState<Record<string, any>>({})
+   const [drillLoading, setDrillLoading] = useState<string | null>(null)
+   useEffect(() => {
+-    getAssessmentAnalyticsByBatch()
++    setLoading(true)
++    // A drill fetched under another specialty is a different answer.
++    setDrillData({})
++    setExpanded(null)
++    getAssessmentAnalyticsByBatch(specialty)
+       .then((d: any) => setBatches(d.batches || []))
+       .catch(() => toast.error('Failed to load batch analytics'))
+       .finally(() => setLoading(false))
+-  }, [])
++  }, [specialty])
+ 
+   function toggleBatch(batch: any) {
+     const key = batch.batch_key || batch.batch_name
+@@ -25,7 +34,7 @@ export function BatchAnalysisTab() {
+     setExpanded(key)
+     if (!drillData[key]) {
+       setDrillLoading(key)
+-      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key)
++      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key, specialty)
+         .then((d: any) => setDrillData(prev => ({ ...prev, [key]: d })))
+         .catch(() => toast.error('Failed to load batch detail'))
+         .finally(() => setDrillLoading(null))
+@@ -33,18 +42,24 @@ export function BatchAnalysisTab() {
+   }
+ 
+   if (loading) return <LoadingSpinner />
+-  if (!batches.length) return <EmptyState message="No batches yet. Add a Batch / Cohort Name when generating assessments." />
++  if (!batches.length) return <EmptyState message={specialty
++    ? `No batch has a paper carrying ${specialty} questions.`
++    : 'No batches yet. Add a Batch / Cohort Name when generating assessments.'} />
+ 
+-  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading} toggleBatch={toggleBatch} />
++  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading}
++    toggleBatch={toggleBatch} specialty={specialty} />
+ }
+ 
+-function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: {
++function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch, specialty }: {
+   batches: any[]; expanded: string | null;
+   drillData: Record<string, any>; drillLoading: string | null; toggleBatch: (batch: any) => void;
++  specialty?: string;
+ }) {
+   // Sort before search: at ten batches you want the worst one first, at fifty
+   // you want to find one by name. Sorting earns its place sooner.
+   const [sortBy, setSortBy] = useState<'recent' | 'pass_rate' | 'avg_score' | 'coders'>('recent')
++  // Score sorts have nothing to sort on while a specialty withholds them.
++  const sortKey = specialty && (sortBy === 'pass_rate' || sortBy === 'avg_score') ? 'recent' : sortBy
+   const [search, setSearch] = useState('')
+   const q = search.trim().toLowerCase()
+   const filtered = q
+@@ -56,9 +71,9 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+     // A batch with nothing submitted has no rate to rank on. Sorting it to the
+     // top as "worst" would put the emptiest batches in front of the weakest.
+     const nullLast = (x: number | null) => (x == null ? Infinity : x)
+-    if (sortBy === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
+-    if (sortBy === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
+-    if (sortBy === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
++    if (sortKey === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
++    if (sortKey === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
++    if (sortKey === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
+     return 0   // the API already returns newest first
+   })
+   const { pageData, Paginator } = usePagination(sorted, 10)
+@@ -95,14 +110,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+         )}
+         <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>Sort by</span>
+         {([['recent', 'Most recent'], ['pass_rate', 'Lowest pass rate'],
+-           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const).map(([k, label]) => (
++           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const)
++          .filter(([k]) => !specialty || (k !== 'pass_rate' && k !== 'avg_score')).map(([k, label]) => (
+           <button key={k} onClick={() => setSortBy(k)}
+             style={{
+               padding: '5px 12px', borderRadius: 8, cursor: 'pointer',
+               fontSize: 11, fontWeight: 700,
+-              border: sortBy === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
+-              background: sortBy === k ? '#f5f3ff' : '#fff',
+-              color: sortBy === k ? '#7c3aed' : '#6b7280',
++              border: sortKey === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
++              background: sortKey === k ? '#f5f3ff' : '#fff',
++              color: sortKey === k ? '#7c3aed' : '#6b7280',
+             }}>
+             {label}
+           </button>
+@@ -133,6 +149,11 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                 </div>
+               </button>
+               <div style={{ display: 'flex', gap: 20, alignItems: 'center' }}>
++                {specialty ? (
++                  <div style={{ textAlign: 'right', maxWidth: 150, fontSize: 11, color: '#6b7280' }}>
++                    Open for {specialty} accuracy
++                  </div>
++                ) : (<>
+                 <div style={{ textAlign: 'right' }}>
+                   <div style={{ fontSize: 20, fontWeight: 800, color: scoreColor(batch.avg_score) }}>{fmt(batch.avg_score)}</div>
+                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Avg Score</div>
+@@ -141,6 +162,7 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                   <div style={{ fontSize: 20, fontWeight: 800, color: rateColor(batch.pass_rate) }}>{fmt(batch.pass_rate)}</div>
+                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Pass Rate</div>
+                 </div>
++                </>)}
+                 {/* 5 of 50 must not read like 5 of 5. */}
+                 <div style={{ textAlign: 'right' }}>
+                   <div style={{ fontSize: 20, fontWeight: 800, color: '#374151' }}>
+@@ -163,25 +185,25 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                 </div>
+                 <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: 8 }}>
+                   <ReportButton
+-                    label="Batch Report (.pdf)"
++                    label={specialty ? `Batch Report · ${specialty} (.pdf)` : 'Batch Report (.pdf)'}
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `pdf:${key}`}
+-                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key))}
++                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key, specialty))}
+                   />
+                   <ReportButton
+                     tone="secondary"
+-                    label="TNI (.xlsx)"
++                    label={specialty ? `TNI · ${specialty} (.xlsx)` : 'TNI (.xlsx)'}
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `tni:${key}`}
+                     title="Every topic, the missed questions, a per-coder action list and progress by paper"
+-                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key))}
++                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key, specialty))}
+                   />
+                   <ReportButton
+                     tone="secondary"
+                     label="All Coder Reports (.zip)"
+                     icon={<FileDown size={12} />}
+                     busy={dlBusy === `zip:${key}`}
+-                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped`}
++                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped${specialty ? ` — each is the coder's whole-paper report, not ${specialty} only` : ''}`}
+                     onClick={() => runDownload(`zip:${key}`, () => downloadAssessmentBatchCoderReportsZip(batch.batch_name, batch.batch_key))}
+                   />
+                 </div>
+@@ -194,6 +216,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+ 
+                 {drill && !isDrillLoading && (
+                   <div>
++                    {drill.specialty && drill.specialty_accuracy && (
++                      <div style={{ marginTop: 16, fontSize: 12, color: '#374151' }}>
++                        <span style={{ fontWeight: 800, fontSize: 15, color: topicRagColor(drill.specialty_accuracy.accuracy_pct) }}>
++                          {fmt(drill.specialty_accuracy.accuracy_pct)}
++                        </span>{' '}
++                        {drill.specialty} accuracy · {drill.specialty_accuracy.correct} of {drill.specialty_accuracy.total} answers
++                        on {drill.specialty} questions. Pass rate and score are whole-paper figures, hidden here.
++                      </div>
++                    )}
+                     {drill.tni && <TniPanel tni={drill.tni} />}
+ 
+                     {drill.all_topics && drill.all_topics.length > 0 && drill.coder_rows && drill.coder_rows.length > 0 && (
+@@ -248,6 +279,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+   const [search, setSearch] = useState('')
+ 
+   const allTopics: string[] = drill.all_topics || []
++  const bySpec = drill.score_basis === 'specialty_accuracy'
+ 
+   // Weakest first, using the team accuracy the backend already computed.
+   // Topics it could not score sort last rather than being dropped — an
+@@ -322,7 +354,10 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+                       <div style={{ maxWidth: 90, overflow: 'hidden', textOverflow: 'ellipsis' }}>{tp}</div>
+                     </th>
+                   ))}
+-                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Score</th>
++                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}
++                    title={bySpec ? `Accuracy on ${drill.specialty} questions, latest paper` : 'Latest paper score'}>
++                    {bySpec ? `${drill.specialty} %` : 'Score'}
++                  </th>
+                   <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Δ</th>
+                 </tr>
+               </thead>
+@@ -357,7 +392,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+                         </td>
+                       )
+                     })}
+-                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: scoreColor(row.latest_score) }}>
++                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: bySpec ? topicRagColor(row.latest_score) : scoreColor(row.latest_score) }}>
+                       {row.latest_score != null ? `${row.latest_score}%` : '—'}
+                     </td>
+                     <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 700, fontSize: 12, color: row.delta == null ? '#9ca3af' : row.delta > 0 ? '#16a34a' : row.delta < 0 ? '#dc2626' : '#6b7280' }}>
+@@ -371,7 +406,11 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+           <Paginator />
+         </>
+       )}
+-      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>Δ = score change across assessments in this batch. Green = improved, Red = regressed.</div>
++      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>
++        {bySpec
++          ? `${drill.specialty} % = accuracy on ${drill.specialty} questions in the latest paper; Δ = change from the first paper. Green = improved, Red = regressed.`
++          : 'Δ = score change across assessments in this batch. Green = improved, Red = regressed.'}
++      </div>
+     </div>
+   )
+ }
+diff --git a/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx b/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
+index b2920fb..132e874 100644
+--- a/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
++++ b/frontend/src/pages/assessment/analytics/BySpecialtyTab.tsx
+@@ -32,8 +32,17 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+     data.total_responses ? Math.round((data.total_correct / data.total_responses) * 1000) / 10 : null
+   )
+ 
++  // This tab IS the per-specialty view: a picked specialty is marked, never
++  // filtered away, so it can still be read against the others.
++  const picked = filters.specialty
++
+   return (
+     <div>
++      {picked && (
++        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12 }}>
++          Every specialty stays listed here; {picked} is highlighted.
++        </div>
++      )}
+       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
+         <KpiCard label="Specialties Covered" value={String(specialties.length)} icon={<Layers size={14} />} />
+         <KpiCard label="Best Specialty" value={fmt(best?.accuracy_pct)} color={scoreColor(best?.accuracy_pct)} icon={<Award size={14} />} sub={`${best?.specialty || '—'} · ${best?.correct ?? 0}/${best?.total_responses ?? 0}`} />
+@@ -50,7 +59,8 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+             <Tooltip formatter={(v: any) => [`${v}%`, 'Accuracy']} />
+             <Bar dataKey="accuracy_pct" radius={[0, 4, 4, 0]}>
+               {(ranked as any[]).map((entry: any, i: number) => (
+-                <Cell key={i} fill={scoreColor(entry.accuracy_pct)} />
++                <Cell key={i} fill={scoreColor(entry.accuracy_pct)}
++                  fillOpacity={picked && entry.specialty !== picked ? 0.35 : 1} />
+               ))}
+             </Bar>
+           </BarChart>
+@@ -69,7 +79,7 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
+             </thead>
+             <tbody>
+               {specialties.map((s: any, i: number) => (
+-                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
++                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', background: s.specialty === picked ? 'rgba(124,58,237,0.07)' : undefined }}>
+                   <td style={{ padding: '10px 14px', fontWeight: 700, color: '#111' }}>{s.specialty}</td>
+                   <td style={{ padding: '10px 14px', fontWeight: 800, color: scoreColor(s.accuracy_pct), fontSize: 15 }}>{s.accuracy_pct != null ? `${s.accuracy_pct}%` : '—'}</td>
+                   <td style={{ padding: '10px 14px', color: '#6b7280' }}>{s.correct} / {s.total_responses}</td>
+diff --git a/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx b/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
+index 570220b..bef5055 100644
+--- a/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
++++ b/frontend/src/pages/assessment/analytics/CoderMatrixTab.tsx
+@@ -45,19 +45,23 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+   if (!data || rawCoders.length === 0)
+     return <EmptyState message="No coder matrix data yet. Submit some assessments first." />
+ 
++  // With a specialty picked there is one column, and the paper score is a
++  // whole-paper figure the server withholds: score sorts use that column.
++  const picked: string | undefined = data.specialty || undefined
++  const scoreOf = (c: any) => picked ? c.specialties?.[picked] : c.avg_score
+   const q = search.trim().toLowerCase()
+   const coders: any[] = rawCoders
+     .filter((c: any) => {
+       if (q && !`${c.coder_name} ${c.employee_id || ''}`.toLowerCase().includes(q)) return false
+-      if (belowOnly && !((c.gap_count || 0) > 0 || (c.avg_score != null && c.avg_score < bar))) return false
++      if (belowOnly && !((c.gap_count || 0) > 0 || (scoreOf(c) != null && scoreOf(c) < bar))) return false
+       return true
+     })
+     .sort((a: any, b: any) => {
+       if (sortMode === 'name') return String(a.coder_name || '').localeCompare(String(b.coder_name || ''))
+       if (sortMode === 'assessments') return (b.assessments_taken || 0) - (a.assessments_taken || 0)
+-      if (sortMode === 'score_desc') return (b.avg_score ?? -1) - (a.avg_score ?? -1)
+-      if (sortMode === 'score_asc') return (a.avg_score ?? 999) - (b.avg_score ?? 999)
+-      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((a.avg_score ?? 999) - (b.avg_score ?? 999))
++      if (sortMode === 'score_desc') return (scoreOf(b) ?? -1) - (scoreOf(a) ?? -1)
++      if (sortMode === 'score_asc') return (scoreOf(a) ?? 999) - (scoreOf(b) ?? 999)
++      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((scoreOf(a) ?? 999) - (scoreOf(b) ?? 999))
+     })
+ 
+   const narrowed = coders.length !== rawCoders.length
+@@ -107,21 +111,21 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+ 
+         <select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+-          <option value="gap">Sort by gap count</option>
+-          <option value="score_asc">Sort by low score</option>
+-          <option value="score_desc">Sort by high score</option>
++          <option value="gap">{picked ? 'Sort by weakest first' : 'Sort by gap count'}</option>
++          <option value="score_asc">{picked ? `Sort by low ${picked} accuracy` : 'Sort by low score'}</option>
++          <option value="score_desc">{picked ? `Sort by high ${picked} accuracy` : 'Sort by high score'}</option>
+           <option value="assessments">Sort by assessments</option>
+           <option value="name">Sort by coder</option>
+         </select>
+ 
+-        <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
++        {!picked && <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+           <option value="gaps">Gap specialties</option>
+           <option value="all">All specialties</option>
+           <option value="selected">Selected specialties</option>
+-        </select>
++        </select>}
+ 
+-        {columnMode === 'selected' && (
++        {!picked && columnMode === 'selected' && (
+           <select value="" onChange={e => {
+               const sp = e.target.value
+               if (sp && !selectedSpecialties.includes(sp)) setSelectedSpecialties(prev => [...prev, sp])
+@@ -166,13 +170,13 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
+           ? <EmptyState message={belowOnly && !q
+               ? `No coder has a specialty gap below ${bar}%.`
+               : `No coder matches “${search}”.`} />
+-          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} />}
++          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} hideScore={!!picked} />}
+       </Panel>
+     </div>
+   )
+ }
+ 
+-function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties: string[]; bar: number }) {
++function MatrixTable({ coders, specialties, bar, hideScore }: { coders: any[]; specialties: string[]; bar: number; hideScore: boolean }) {
+   const { pageData, Paginator } = usePagination(coders, PAGE_SIZE)
+ 
+   return (
+@@ -182,10 +186,12 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+           <thead>
+             <tr style={{ borderBottom: '2px solid #e5e7eb' }}>
+               <th style={{ textAlign: 'left', padding: '10px 14px', color: '#6b7280', fontWeight: 700, fontSize: 11, whiteSpace: 'nowrap' as const, minWidth: 140 }}>Coder</th>
+-              <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>
++              {!hideScore && <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>}
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Assessments</th>
++              {!hideScore && <>
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Gap Count</th>
+               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap' as const }}>Weakest Specialty</th>
++              </>}
+               {specialties.map((sp: string) => (
+                 <th key={sp} title={sp} style={{ padding: '10px 10px', color: '#6b7280', fontWeight: 700, fontSize: 10, textAlign: 'center', whiteSpace: 'nowrap' as const }}>
+                   <div style={{ maxWidth: 100, overflow: 'hidden', textOverflow: 'ellipsis', margin: '0 auto' }}>{sp}</div>
+@@ -210,8 +216,9 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+                     </div>
+                   </div>
+                 </td>
+-                <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>
++                {!hideScore && <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>}
+                 <td style={{ padding: '8px 12px', textAlign: 'center', color: '#6b7280', fontWeight: 600 }}>{coder.assessments_taken}</td>
++                {!hideScore && <>
+                 <td style={{ padding: '8px 12px', textAlign: 'center', color: (coder.gap_count || 0) > 0 ? '#dc2626' : '#16a34a', fontWeight: 800 }}>{coder.gap_count || 0}</td>
+                 <td style={{ padding: '8px 12px', color: '#374151', minWidth: 130 }}>
+                   {coder.weakest_specialty ? (
+@@ -221,6 +228,7 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
+                     </div>
+                   ) : <span style={{ color: '#d1d5db' }}>—</span>}
+                 </td>
++                </>}
+                 {specialties.map((sp: string) => {
+                   const acc: number | null = coder.specialties[sp]
+                   const counts = coder.specialty_counts?.[sp]
+diff --git a/frontend/src/pages/assessment/analytics/FilterBar.tsx b/frontend/src/pages/assessment/analytics/FilterBar.tsx
+index ea098f6..0b6131b 100644
+--- a/frontend/src/pages/assessment/analytics/FilterBar.tsx
++++ b/frontend/src/pages/assessment/analytics/FilterBar.tsx
+@@ -1,6 +1,6 @@
+ import { useState, useEffect } from 'react'
+ import { X } from 'lucide-react'
+-import { getAssessmentAnalyticsByBatch } from '../../../api'
++import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBySpecialty } from '../../../api'
+ import type { AFilters } from '../../../api'
+ 
+ const PRESETS: { label: string; days: number | null }[] = [
+@@ -23,24 +23,35 @@ function daysAgo(n: number): string {
+  * returns nothing still leaves the trainer a way back — a control placed
+  * inside the region its own value can empty is how a filter becomes a trap.
+  *
+- * There is no specialty filter here on purpose: a paper carries a specialty
+- * MIX, so "this is an IP-DRG assessment" is not a fact about a session. The
+- * By Specialty and By Topic tabs answer that at the level where it is well
+- * defined — the individual response.
++ * Specialty works on ANSWERS, because a paper carries a specialty mix: only
++ * that specialty's answers count toward any accuracy, and a paper's score and
++ * pass rate — which belong to the whole paper — are withheld (the server
++ * returns them empty). Its options are the specialties that have answers, so
++ * the list cannot drift from the enum the way a hardcoded one would.
++ *
++ * `specialtyOnly` is the Batches tab, which lists every batch whatever the
++ * period, so only the specialty applies there.
+  */
+-export function FilterBar({ value, onChange }: {
++export function FilterBar({ value, onChange, specialtyOnly = false }: {
+   value: AFilters
+   onChange: (f: AFilters) => void
++  specialtyOnly?: boolean
+ }) {
+   const [batches, setBatches] = useState<string[]>([])
++  const [specialties, setSpecialties] = useState<string[]>([])
+ 
+   useEffect(() => {
+     getAssessmentAnalyticsByBatch()
+       .then((d: any) => setBatches((d.batches || []).map((b: any) => b.batch_name).filter(Boolean)))
+       .catch(() => {})   // the filter still works without the batch list
++    getAssessmentAnalyticsBySpecialty({})
++      .then((d: any) => setSpecialties((d.specialties || []).map((x: any) => x.specialty).filter(Boolean).sort()))
++      .catch(() => {})
+   }, [])
+ 
+-  const active = !!(value.dateFrom || value.dateTo || value.batchName)
++  const active = specialtyOnly
++    ? !!value.specialty
++    : !!(value.dateFrom || value.dateTo || value.batchName || value.specialty)
+   // A preset owns BOTH ends of the range. Matching on dateFrom alone left
+   // "30 days" lit after someone typed a custom end date, so the chip and the
+   // data disagreed.
+@@ -59,6 +70,7 @@ export function FilterBar({ value, onChange }: {
+       WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.6)',
+       borderRadius: 12, padding: '10px 14px', marginBottom: 18,
+     }}>
++      {!specialtyOnly && <>
+       <span style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+         Period
+       </span>
+@@ -99,9 +111,26 @@ export function FilterBar({ value, onChange }: {
+           {batches.map(b => <option key={b} value={b}>{b}</option>)}
+         </select>
+       )}
++      </>}
++
++      {(specialties.length > 0 || value.specialty) && (
++        <select value={value.specialty || ''}
++          onChange={e => set({ specialty: e.target.value || undefined })}
++          title="Counts only this specialty's answers. Pass rate and paper scores belong to the whole paper, so they are hidden while one is picked."
++          style={{ ...inputStyle, minWidth: 150, ...(value.specialty ? { border: '1px solid #7c3aed', color: '#7c3aed', fontWeight: 700 } : {}) }}>
++          <option value="">All specialties</option>
++          {[...new Set([...specialties, ...(value.specialty ? [value.specialty] : [])])].map(sp =>
++            <option key={sp} value={sp}>{sp}</option>)}
++        </select>
++      )}
++      {value.specialty && (
++        <span style={{ fontSize: 11, color: '#6b7280' }}>
++          {value.specialty} answers only · pass rate and paper scores hidden
++        </span>
++      )}
+ 
+       {active && (
+-        <button onClick={() => onChange({})}
++        <button onClick={() => onChange(specialtyOnly ? { ...value, specialty: undefined } : {})}
+           style={{
+             display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto',
+             padding: '5px 10px', borderRadius: 8, border: '1px solid #e5e7eb',
+diff --git a/frontend/src/pages/assessment/analytics/OverviewTab.tsx b/frontend/src/pages/assessment/analytics/OverviewTab.tsx
+index 232eee9..9383768 100644
+--- a/frontend/src/pages/assessment/analytics/OverviewTab.tsx
++++ b/frontend/src/pages/assessment/analytics/OverviewTab.tsx
+@@ -6,7 +6,7 @@ import { getAssessmentAnalyticsOverview } from '../../../api'
+ import type { AFilters } from '../../../api'
+ 
+ const NO_FILTERS: AFilters = {}
+-import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET } from './helpers'
++import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET, topicRagColor, TOPIC_AMBER, TOPIC_GREEN } from './helpers'
+ 
+ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+   const [data, setData] = useState<any>(null)
+@@ -22,6 +22,7 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+ 
+   if (loading) return <LoadingSpinner />
+   if (!data) return <EmptyState message="No analytics data available yet." />
++  if (data.specialty) return <SpecialtyOverview data={data} />
+ 
+   return (
+     <div>
+@@ -110,3 +111,54 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+     </div>
+   )
+ }
++
++/**
++ * The overview with one specialty picked. A paper's score and pass belong to
++ * the whole mixed paper, so they give way to that specialty's accuracy — on
++ * the topic bands, the same scale the TNI uses — and the counts describe only
++ * the people whose papers carried it.
++ */
++function SpecialtyOverview({ data }: { data: any }) {
++  const sp = data.specialty as string
++  const sa = data.specialty_accuracy || {}
++  const bars: any[] = data.per_assessment_pass_rates || []
++  return (
++    <div>
++      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
++        <KpiCard label={`${sp} Accuracy`} value={fmt(sa.accuracy_pct)} color={topicRagColor(sa.accuracy_pct)}
++          sub={`${sa.correct ?? 0} of ${sa.total ?? 0} answers correct`} icon={<Award size={14} />} />
++        <KpiCard label="Assessments" value={String(data.total_assessments)} sub={`carrying ${sp} questions`} icon={<BarChart2 size={14} />} />
++        <KpiCard label="Coders Assessed" value={String(data.unique_coders_assessed)} icon={<User size={14} />} />
++        <KpiCard label="Completion Rate" value={fmt(data.completion_rate)}
++          sub={`${data.total_submitted} of ${data.total_sessions} sessions${data.expired_sessions ? ` · ${data.expired_sessions} lapsed unstarted` : ''}`}
++          icon={<CheckCircle size={14} />} />
++      </div>
++      <div style={{ fontSize: 11, color: '#6b7280', marginTop: -10, marginBottom: 18 }}>
++        Only {sp} answers count, and only papers that carried {sp} questions. Pass rate and average score are
++        hidden: they belong to the whole paper, not to one specialty's questions. Accuracy is coloured on the topic
++        bands — green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
++      </div>
++      {bars.length > 0 ? (
++        <Panel title={`${sp} Accuracy by Assessment (Recent 10)`}>
++          <ResponsiveContainer width="100%" height={240}>
++            <BarChart data={bars} margin={{ top: 5, right: 20, left: 0, bottom: 60 }}>
++              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.06)" />
++              <XAxis dataKey="assessment_name" tick={{ fontSize: 11 }} angle={-35} textAnchor="end" interval={0} />
++              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
++              <Tooltip formatter={(v: any, _n: any, p: any) => [`${v}% (${p.payload.correct}/${p.payload.total})`, `${sp} accuracy`]} />
++              <Bar dataKey="accuracy_pct" radius={[4, 4, 0, 0]} isAnimationActive={false}>
++                {bars.map((entry: any, i: number) => (
++                  <Cell key={i} fill={topicRagColor(entry.accuracy_pct)} />
++                ))}
++              </Bar>
++            </BarChart>
++          </ResponsiveContainer>
++        </Panel>
++      ) : (
++        <Panel title={`${sp} Accuracy by Assessment`}>
++          <EmptyState message={`No submitted papers carried ${sp} questions in this window.`} />
++        </Panel>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx b/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
+index 1ad765a..6ba2775 100644
+--- a/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
++++ b/frontend/src/pages/assessment/analytics/QuestionSignalsTab.tsx
+@@ -33,7 +33,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const [search, setSearch] = useState('')
+   const [minAttempts, setMinAttempts] = useState(5)
+   const [topic, setTopic] = useState('')
+-  const [specialty, setSpecialty] = useState('')
+ 
+   useEffect(() => {
+     setLoading(true)
+@@ -50,7 +49,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const all: any[] = data?.questions || []
+   const summary = data?.summary || {}
+   const topics = useMemo(() => Array.from(new Set(all.map((row: any) => row.topic || 'Unknown'))).sort(), [all])
+-  const specialties = useMemo(() => Array.from(new Set(all.map((row: any) => row.specialty || 'Unknown'))).sort(), [all])
+ 
+   // Below every hook this component owns. usePagination lives in QuestionList,
+   // a separate component with its own hook order, so it is unaffected.
+@@ -62,7 +60,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+   const questions = all.filter((row: any) => {
+     if (signal && row.signal !== signal) return false
+     if (topic && (row.topic || 'Unknown') !== topic) return false
+-    if (specialty && (row.specialty || 'Unknown') !== specialty) return false
+     if (q && !`${row.question_text} ${row.topic} ${row.question_id}`.toLowerCase().includes(q)) return false
+     return true
+   })
+@@ -90,11 +87,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
+           {[3, 5, 10, 20, 50].map(n => <option key={n} value={n}>Min {n} attempts</option>)}
+         </select>
+-        <select value={specialty} onChange={e => setSpecialty(e.target.value)}
+-          style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 180 }}>
+-          <option value="">All specialties</option>
+-          {specialties.map(sp => <option key={sp} value={sp}>{sp}</option>)}
+-        </select>
+         <select value={topic} onChange={e => setTopic(e.target.value)}
+           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 220 }}>
+           <option value="">All topics</option>

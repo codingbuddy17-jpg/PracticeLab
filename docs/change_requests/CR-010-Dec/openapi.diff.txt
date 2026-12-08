@@ -1,0 +1,11 @@
+NO ROUTE, PARAMETER OR RESPONSE CHANGES.
+
+Behaviour only:
+  POST /practicelab/practice-sessions/generate-tokens
+  POST /auditor/batches/{batch_id}/run-allocation
+  POST /assessment/generate
+  POST /assessment/sessions/create
+    Codes drawn in bulk, checked for uniqueness in one query per 500, redrawn on a clash;
+    rows written with multi-row INSERTs. Fixed statement count per batch.
+
+No schema change.

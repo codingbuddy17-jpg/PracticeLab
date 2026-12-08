@@ -1,0 +1,542 @@
+From 22eb139bc9fb002b4b161d9033872a3eef8807d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 03:28:22 +0000
+Subject: [PATCH] CR-010-Dec: Access codes for large batches, and the auditor
+ code clash
+
+Auditor allocation drew session codes with no uniqueness check, so one
+clash with any existing code failed the whole allocation on the unique
+index. All four places that issue a batch's codes (PracticeLab tokens,
+auditor allocation, assessment generate, assessment create sessions) now
+draw them through session_tokens.unique_tokens: candidates checked in one
+query per 500 and redrawn on a clash. Each also writes its rows with
+multi-row INSERTs, so a batch costs a fixed handful of statements rather
+than about three round trips per person. No schema, score or screen change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/generation.py  |  66 ++++---
+ backend/routers/assessment_pkg/sessions.py    |  64 ++++---
+ backend/routers/auditor_pkg/batches.py        |   8 +-
+ .../practicelab_pkg/practice_sessions.py      |  59 +++---
+ backend/services/session_tokens.py            |  44 ++++-
+ backend/tests/test_code_generation_scale.py   | 173 ++++++++++++++++++
+ 6 files changed, 318 insertions(+), 96 deletions(-)
+ create mode 100644 backend/tests/test_code_generation_scale.py
+
+diff --git a/backend/routers/assessment_pkg/generation.py b/backend/routers/assessment_pkg/generation.py
+index c5d0c4e..a8e59fa 100644
+--- a/backend/routers/assessment_pkg/generation.py
++++ b/backend/routers/assessment_pkg/generation.py
+@@ -27,13 +27,10 @@ router = APIRouter()
+ SESSION_EXPIRY_HOURS = 8
+ 
+ 
+-def _make_token(db: Session) -> str:
++def _make_token(db: Optional[Session] = None) -> str:
++    """A candidate code. Uniqueness is checked by the caller, for the whole batch at once."""
+     chars = string.ascii_uppercase + string.digits
+-    for _ in range(20):
+-        token = "ASM-" + "".join(random.choices(chars, k=8))
+-        if not db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first():
+-            return token
+-    raise RuntimeError("Could not generate unique token")
++    return "ASM-" + "".join(random.choices(chars, k=8))
+ 
+ 
+ class SpecialtyMixItem(BaseModel):
+@@ -470,6 +467,7 @@ def generate_assessment(req: GenerateRequest, db: Session = Depends(get_db)):
+             shared_pool_base = shared_combined
+             served_question_ids.update(q.id for q in shared_combined)
+ 
++    papers = []
+     for coder in coders:
+         if req.randomise:
+             if is_standalone:
+@@ -501,31 +499,45 @@ def generate_assessment(req: GenerateRequest, db: Session = Depends(get_db)):
+             else:
+                 questions_for_coder = [_shuffle_options(q) for q in coder_copy]
+ 
+-        student_row = GeneratedAssessmentStudent(
+-            assessment_id=assessment.id,
+-            student_label=coder.coder_name.strip(),
+-            questions_json=questions_for_coder,
+-        )
+-        db.add(student_row)
+-        db.flush()
+-
+-        token = _make_token(db)
+-        session = AssessmentSession(
+-            session_token=token,
+-            assessment_id=assessment.id,
+-            student_slot_id=student_row.id,
+-            coder_name=coder.coder_name.strip(),
+-            employee_id=coder.employee_id.strip() if coder.employee_id else None,
+-            duration_minutes=req.duration_minutes,
+-            expires_at=expires_at,
+-            status="pending",
+-        )
+-        db.add(session)
++        papers.append((coder, questions_for_coder))
++
++    # Every paper, then every session, as multi-row INSERTs (200 rows each),
++    # with the codes checked in one query: a fixed handful of round trips
++    # whatever the batch size. Flushing and checking a code per coder cost
++    # three trips each; ORM batching depends on the driver, so it is explicit.
++    from sqlalchemy import insert
++    from services.session_tokens import unique_tokens
++    slot_ids: Dict[str, List[int]] = {}
++    for i in range(0, len(papers), 200):
++        chunk = papers[i:i + 200]
++        rows = db.execute(insert(GeneratedAssessmentStudent).values([
++            {"assessment_id": assessment.id, "student_label": coder.coder_name.strip(),
++             "questions_json": qs} for coder, qs in chunk
++        ]).returning(GeneratedAssessmentStudent.id, GeneratedAssessmentStudent.student_label)).fetchall()
++        for rid, label in sorted(rows):
++            slot_ids.setdefault(label, []).append(rid)
++    codes = unique_tokens(db, _make_token, "assessment_sessions", "session_token", len(papers))
++    session_rows = []
++    for (coder, _qs), token in zip(papers, codes):
++        name = coder.coder_name.strip()
++        session_rows.append({
++            "session_token": token,
++            "assessment_id": assessment.id,
++            # Ids ascend in insert order, so same-named people keep their order.
++            "student_slot_id": slot_ids[name].pop(0),
++            "coder_name": name,
++            "employee_id": coder.employee_id.strip() if coder.employee_id else None,
++            "duration_minutes": req.duration_minutes,
++            "expires_at": expires_at,
++            "status": "pending",
++        })
+         sessions_created.append({
+-            "coder_name": coder.coder_name.strip(),
++            "coder_name": name,
+             "employee_id": coder.employee_id,
+             "session_token": token,
+         })
++    for i in range(0, len(session_rows), 200):
++        db.execute(insert(AssessmentSession).values(session_rows[i:i + 200]))
+ 
+     # ── Question rotation ─────────────────────────────────────────────────────
+     # Age only the questions a coder actually received. Stamping the whole
+diff --git a/backend/routers/assessment_pkg/sessions.py b/backend/routers/assessment_pkg/sessions.py
+index d1eafc8..528a3f9 100644
+--- a/backend/routers/assessment_pkg/sessions.py
++++ b/backend/routers/assessment_pkg/sessions.py
+@@ -76,43 +76,41 @@ def create_sessions(req: CreateSessionsRequest, db: Session = Depends(get_db)):
+ 
+     expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_EXPIRY_HOURS)
+ 
+-    created = []
+-    for coder in req.coders:
+-        name = coder.coder_name.strip()
+-        if not name:
+-            continue
+-        # Ensure token uniqueness
+-        token = None
+-        for _ in range(10):
+-            candidate = _make_token()
+-            if not db.query(AssessmentSession).filter(AssessmentSession.session_token == candidate).first():
+-                token = candidate
+-                break
+-        if not token:
+-            raise HTTPException(status_code=500, detail="Failed to generate unique session token. Please retry.")
+-
+-        # Try to find this coder's dedicated student slot by name match
+-        slot = db.query(GeneratedAssessmentStudent).filter(
+-            GeneratedAssessmentStudent.assessment_id == req.assessment_id,
+-            GeneratedAssessmentStudent.student_label == name,
+-        ).first()
+-
+-        session = AssessmentSession(
+-            session_token=token,
+-            assessment_id=req.assessment_id,
+-            coder_name=name,
+-            employee_id=coder.employee_id.strip() if coder.employee_id else None,
+-            duration_minutes=req.duration_minutes,
+-            expires_at=expires_at,
+-            status="pending",
+-            student_slot_id=slot.id if slot else None,
+-        )
+-        db.add(session)
++    # A fixed handful of statements whatever the batch size: one uniqueness
++    # check per 500 codes, one read of the paper slots, one batched INSERT.
++    # Per coder it was a token query and a slot query, each of which also
++    # flushed the previous coder's row on its own.
++    from services.session_tokens import unique_tokens
++    people = [(c.coder_name.strip(), c.employee_id) for c in req.coders if c.coder_name.strip()]
++    codes = unique_tokens(db, _make_token, "assessment_sessions", "session_token", len(people))
++    labels = {n for n, _ in people}
++    slots = {}
++    for s in db.query(GeneratedAssessmentStudent).filter(
++            GeneratedAssessmentStudent.assessment_id == req.assessment_id
++    ).order_by(GeneratedAssessmentStudent.id).all():
++        if s.student_label in labels:
++            slots.setdefault(s.student_label, s.id)   # the first match, as before
++
++    from sqlalchemy import insert
++    created, rows = [], []
++    for (name, emp), token in zip(people, codes):
++        rows.append({
++            "session_token": token,
++            "assessment_id": req.assessment_id,
++            "coder_name": name,
++            "employee_id": emp.strip() if emp else None,
++            "duration_minutes": req.duration_minutes,
++            "expires_at": expires_at,
++            "status": "pending",
++            "student_slot_id": slots.get(name),
++        })
+         created.append({
+             "coder_name": name,
+-            "employee_id": coder.employee_id,
++            "employee_id": emp,
+             "session_token": token,
+         })
++    for i in range(0, len(rows), 200):
++        db.execute(insert(AssessmentSession).values(rows[i:i + 200]))
+ 
+     db.commit()
+     return {
+diff --git a/backend/routers/auditor_pkg/batches.py b/backend/routers/auditor_pkg/batches.py
+index 6848094..be3a62b 100644
+--- a/backend/routers/auditor_pkg/batches.py
++++ b/backend/routers/auditor_pkg/batches.py
+@@ -493,6 +493,12 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
+     # remote database — the reason "Run allocation" sat greyed out.
+     observed = load_observations_bulk(db, [c.id for c in pool], keys)
+ 
++    # Every code this run can issue, checked against the table in one query.
++    # Codes were drawn with no check at all, so a clash with any existing
++    # session failed the whole allocation on the unique index.
++    from services.session_tokens import unique_tokens
++    codes = unique_tokens(db, new_token, "audit_sessions", "token", len(auditors))
++
+     total, notes, issued = 0, [], []
+     for auditor in auditors:
+         auditor_key = _auditor_key(auditor.auditor_name, auditor.emp_id)
+@@ -543,7 +549,7 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
+         session = AuditSession(
+             batch_id=batch_id, cycle_id=cycle.id,
+             auditor_name=auditor.auditor_name, emp_id=auditor.emp_id,
+-            specialty=batch.specialty, token=new_token(),
++            specialty=batch.specialty, token=codes.pop(),
+             chart_ids=[c.id for c in drawn], status="in_progress",
+             show_results_to_auditor=bool(batch.show_results_to_auditor))
+         db.add(session)
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 8bbf4f7..003cae8 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -311,40 +311,35 @@ def generate_practice_tokens(payload: GeneratePracticeTokens, db: Session = Depe
+ 
+     from sqlalchemy import text
+     import json
++    from services.session_tokens import unique_tokens
+     tokens = []
+     try:
+-        for coder_name, chart_ids in coder_charts.items():
+-            # Check if token already exists for this batch/cycle/coder
+-            existing = db.execute(text(
+-                "SELECT id, token FROM practice_sessions "
+-                "WHERE batch_id=:b AND cycle_id=:c AND coder_name=:n LIMIT 1"
+-            ), {"b": payload.batch_id, "c": cycle.id, "n": coder_name}).fetchone()
+-
+-            if existing:
+-                tokens.append({"coder_name": coder_name, "token": existing[1], "reused": True})
+-                continue
+-
+-            token = _gen_token()
+-            # ensure uniqueness
+-            while db.execute(text("SELECT 1 FROM practice_sessions WHERE token=:t"), {"t": token}).fetchone():
+-                token = _gen_token()
+-
+-            db.execute(text("""
+-                INSERT INTO practice_sessions
+-                  (batch_id, cycle_id, coder_name, specialty, token,
+-                   chart_ids, show_results_to_coder, status, created_at)
+-                VALUES
+-                  (:b, :c, :n, :sp, :t, :ci, :sr, 'pending', CURRENT_TIMESTAMP)
+-            """), {
+-                "b": payload.batch_id,
+-                "c": cycle.id,
+-                "n": coder_name,
+-                "sp": specialty_val,
+-                "t": token,
+-                "ci": json.dumps(chart_ids),
+-                "sr": payload.show_results_to_coder,
+-            })
+-            tokens.append({"coder_name": coder_name, "token": token, "reused": False})
++        # A fixed handful of statements whatever the batch size: one read of the
++        # codes this cycle already has, one uniqueness check per 500 new codes,
++        # and one multi-row INSERT per 200 sessions. One-per-coder lookups were
++        # ~3 round trips each, which timed a 1,000-person batch out.
++        have = {r[0]: r[1] for r in db.execute(text(
++            "SELECT coder_name, token FROM practice_sessions WHERE batch_id=:b AND cycle_id=:c"
++        ), {"b": payload.batch_id, "c": cycle.id}).fetchall()}
++        fresh = [n for n in coder_charts if n not in have]
++        new_tokens = dict(zip(fresh, unique_tokens(db, _gen_token, "practice_sessions", "token", len(fresh))))
++        for coder_name in coder_charts:
++            if coder_name in have:
++                tokens.append({"coder_name": coder_name, "token": have[coder_name], "reused": True})
++            else:
++                tokens.append({"coder_name": coder_name, "token": new_tokens[coder_name], "reused": False})
++
++        for i in range(0, len(fresh), 200):
++            chunk = fresh[i:i + 200]
++            rows, params = [], {"b": payload.batch_id, "c": cycle.id, "sp": specialty_val,
++                                "sr": payload.show_results_to_coder}
++            for j, name in enumerate(chunk):
++                rows.append(f"(:b, :c, :n{j}, :sp, :t{j}, :ci{j}, :sr, 'pending', CURRENT_TIMESTAMP)")
++                params.update({f"n{j}": name, f"t{j}": new_tokens[name],
++                               f"ci{j}": json.dumps(coder_charts[name])})
++            db.execute(text(
++                "INSERT INTO practice_sessions (batch_id, cycle_id, coder_name, specialty, token, "
++                "chart_ids, show_results_to_coder, status, created_at) VALUES " + ", ".join(rows)), params)
+ 
+         db.commit()
+     except Exception as exc:
+diff --git a/backend/services/session_tokens.py b/backend/services/session_tokens.py
+index 8727912..d085b4e 100644
+--- a/backend/services/session_tokens.py
++++ b/backend/services/session_tokens.py
+@@ -9,10 +9,11 @@ on the session, because they hang off the session id, not the code. The browser
+ hold is cleared too, since whoever held the old code is exactly who is being
+ shut out.
+ 
+-Generation at batch creation is deliberately left alone: this is only the
+-replacement path, and it checks uniqueness against the table before use.
++`unique_tokens` is the batch form, for generating a whole batch's codes at
++once: candidates are checked against the table in one query per few hundred,
++not one per person, so a batch of 1,000 costs what a batch of 10 does.
+ """
+-from typing import Callable
++from typing import Callable, List
+ 
+ from fastapi import HTTPException
+ from sqlalchemy import text
+@@ -28,3 +29,40 @@ def unique_token(db: Session, make: Callable[[], str], table: str, column: str)
+         if not hit:
+             return candidate
+     raise HTTPException(500, "Could not generate a unique access code. Please retry.")
++
++
++# Codes checked per query: well inside any database's parameter limit.
++_CHUNK = 500
++
++
++def unique_tokens(db: Session, make: Callable[[], str], table: str, column: str, n: int) -> List[str]:
++    """
++    `n` distinct fresh codes from `make`, none already carried by a row of
++    `table`. Collisions are rare (millions of codes per format), so this is
++    normally one query per 500 codes; a collision is redrawn and rechecked.
++    """
++    if n <= 0:
++        return []
++    chosen: List[str] = []
++    seen = set()
++    for _ in range(20):
++        want = n - len(chosen)
++        if want == 0:
++            return chosen
++        batch = []
++        while len(batch) < want:
++            c = make()
++            if c not in seen:
++                seen.add(c)
++                batch.append(c)
++        taken = set()
++        for i in range(0, len(batch), _CHUNK):
++            part = batch[i:i + _CHUNK]
++            names = ", ".join(f":t{j}" for j in range(len(part)))
++            rows = db.execute(text(f"SELECT {column} FROM {table} WHERE {column} IN ({names})"),
++                              {f"t{j}": v for j, v in enumerate(part)}).fetchall()
++            taken.update(r[0] for r in rows)
++        chosen.extend(c for c in batch if c not in taken)
++    if len(chosen) == n:
++        return chosen
++    raise HTTPException(500, "Could not generate unique access codes. Please retry.")
+diff --git a/backend/tests/test_code_generation_scale.py b/backend/tests/test_code_generation_scale.py
+new file mode 100644
+index 0000000..b8fab60
+--- /dev/null
++++ b/backend/tests/test_code_generation_scale.py
+@@ -0,0 +1,173 @@
++"""
++Access codes for a whole batch, in all three modules.
++
++Two things are guarded here. A code already carried by any session is never
++issued again: auditor allocation drew codes with no check at all, so one clash
++failed the whole allocation on the unique index. And generating a batch's
++codes costs a fixed handful of statements whatever the batch size: one-per-
++person lookups were ~3 round trips each, which a remote database turns into
++minutes and a 1,000-person batch into a timeout.
++
++Statements are counted by ROW (one per parameter set of an executemany),
++because psycopg2 sends an executemany one row per round trip and counting
++calls would hide exactly that.
++"""
++import json
++from itertools import chain
++
++from sqlalchemy import event, text
++
++from conftest import seed_question_pool
++from models import AuditSession
++from services.session_tokens import unique_tokens
++from test_practice_submission_phase3a import _audit_batch, _audit_chart
++
++
++def _statements(engine, fn):
++    seen = {"n": 0}
++
++    def count(conn, cursor, statement, params, context, executemany):
++        # A true executemany carries a list of parameter SETS and costs one
++        # round trip per set on psycopg2. SQLAlchemy's own row-at-a-time ORM
++        # inserts arrive flagged executemany with ONE row's parameters, and
++        # each of those is its own statement.
++        sets = executemany and params and isinstance(params[0], (list, tuple, dict))
++        seen["n"] += len(params) if sets else 1
++    event.listen(engine, "before_cursor_execute", count)
++    try:
++        out = fn()
++    finally:
++        event.remove(engine, "before_cursor_execute", count)
++    return seen["n"], out
++
++
++def _feeder(*codes):
++    it = iter(codes)
++    return lambda: next(it)
++
++
++# ── the helper ──────────────────────────────────────────────────────────────
++
++def test_unique_tokens_redraws_a_code_already_in_use(db, client):
++    _audit_batch(client, [_audit_chart(db, 81).id], clean_share=0)
++    taken = db.query(AuditSession).first().token
++    got = unique_tokens(db, _feeder(taken, "AUD-NEWW0001", "AUD-NEWW0002"),
++                        "audit_sessions", "token", 2)
++    assert got == ["AUD-NEWW0001", "AUD-NEWW0002"]
++
++
++def test_unique_tokens_never_repeats_within_one_batch(db):
++    got = unique_tokens(db, _feeder("AUD-SAME0001", "AUD-SAME0001", "AUD-OTHR0002"),
++                        "audit_sessions", "token", 2)
++    assert got == ["AUD-SAME0001", "AUD-OTHR0002"]
++
++
++# ── auditor: the bug ────────────────────────────────────────────────────────
++
++def test_auditor_allocation_survives_a_code_clash(db, client, monkeypatch):
++    first = _audit_batch(client, [_audit_chart(db, 82).id], clean_share=0)
++    taken = db.query(AuditSession).filter(AuditSession.batch_id == first["batch_id"]).one().token
++    import services.audit_allocation as aa
++    real = aa.new_token
++    feed = chain([taken], iter(real, None))
++    monkeypatch.setattr(aa, "new_token", lambda prefix="AUD": next(feed))
++    import routers.auditor_pkg.batches as ab
++    monkeypatch.setattr(ab, "new_token", aa.new_token)
++
++    # Before the fix this second allocation reused `taken` and failed outright.
++    second = _audit_batch(client, [_audit_chart(db, 83).id], clean_share=0)
++    tokens = [s.token for s in db.query(AuditSession).all()]
++    assert len(tokens) == len(set(tokens)) == 2
++    assert second["batch_id"] != first["batch_id"]
++
++
++# ── fixed cost whatever the batch size ──────────────────────────────────────
++
++def _practicelab_batch(db, n, tag):
++    from models import (Batch, BatchAllocationCycle, BatchChart, BatchStatus, Chart,
++                        ChartStatus, Difficulty, Specialty)
++    c = Chart(chart_number=f"GEN{tag}", specialty=Specialty.IP_DRG, category="C",
++              difficulty=Difficulty.INTERMEDIATE, status=ChartStatus.ACTIVE, uploaded_by="t")
++    b = Batch(name=f"Gen{tag}", specialty=Specialty.IP_DRG, status=BatchStatus.OPEN,
++              created_by="t", charts_per_coder=1, is_direct_assignment=False,
++              use_weighted=True, use_dpo=False, force_closed=False)
++    db.add_all([c, b]); db.flush()
++    cy = BatchAllocationCycle(batch_id=b.id, cycle_number=1, run_by="t", charts_per_coder=1)
++    db.add(cy); db.flush()
++    db.add_all([BatchChart(batch_id=b.id, cycle_id=cy.id, chart_id=c.id, coder_name=f"Coder {i}")
++                for i in range(n)])
++    db.commit()
++    return b.id
++
++
++def _generate_practice(client, batch_id):
++    r = client.post("/practicelab/practice-sessions/generate-tokens", json={"batch_id": batch_id})
++    assert r.status_code == 200, r.text
++    return r.json()["tokens"]
++
++
++def test_practicelab_codes_cost_the_same_for_3_or_40(db, client, engine):
++    b_small, b_large = _practicelab_batch(db, 3, "S"), _practicelab_batch(db, 40, "L")
++    small, out_s = _statements(engine, lambda: _generate_practice(client, b_small))
++    large, out_l = _statements(engine, lambda: _generate_practice(client, b_large))
++    assert len(out_l) == 40 and len({t["token"] for t in out_l}) == 40
++    assert large == small, (small, large)
++
++
++def test_practicelab_regenerating_reuses_codes(db, client):
++    bid = _practicelab_batch(db, 4, "R")
++    first = {t["coder_name"]: t["token"] for t in _generate_practice(client, bid)}
++    again = _generate_practice(client, bid)
++    assert all(t["reused"] and t["token"] == first[t["coder_name"]] for t in again)
++    rows = db.execute(text("SELECT chart_ids FROM practice_sessions WHERE batch_id=:b"), {"b": bid}).fetchall()
++    assert len(rows) == 4 and all(len(json.loads(r[0])) == 1 for r in rows)
++
++
++def _generate_assessment(client, n, name):
++    r = client.post("/assessment/generate", json={
++        "assessment_name": name, "batch_name": name,
++        "coders": [{"coder_name": f"Cand {i}", "employee_id": f"E{i}"} for i in range(n)],
++        "duration_minutes": 30, "total_questions": 5,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False, "randomise": True,
++    })
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def test_assessment_codes_cost_the_same_for_3_or_40(db, client, engine):
++    seed_question_pool(db)
++    small, _ = _statements(engine, lambda: _generate_assessment(client, 3, "S"))
++    large, gen = _statements(engine, lambda: _generate_assessment(client, 40, "L"))
++    codes = [s["session_token"] for s in gen["sessions"]]
++    assert len(codes) == len(set(codes)) == 40
++    assert large == small, (small, large)
++    # Each code still opens its own person's paper.
++    st = client.post(f"/assessment/take/{codes[7]}/start", params={"device": "d"})
++    assert st.status_code == 200 and st.json()["coder_name"] == "Cand 7"
++
++
++def test_assessment_session_create_costs_the_same_for_3_or_40(db, client, engine):
++    """The older 'create sessions for a generated paper' route, same rule."""
++    seed_question_pool(db)
++
++    def fresh(n, name):
++        gen = _generate_assessment(client, n, name)
++        r = client.delete(f"/assessment/{gen['assessment_id']}/sessions")
++        assert r.status_code == 200, r.text
++        return gen["assessment_id"]
++
++    def create(aid, n):
++        r = client.post("/assessment/sessions/create", json={
++            "assessment_id": aid, "duration_minutes": 30,
++            "coders": [{"coder_name": f"Cand {i}", "employee_id": f"E{i}"} for i in range(n)]})
++        assert r.status_code == 200, r.text
++        return r.json()["sessions"]
++
++    a_small, a_large = fresh(3, "CS"), fresh(40, "CL")
++    small, _ = _statements(engine, lambda: create(a_small, 3))
++    large, made = _statements(engine, lambda: create(a_large, 40))
++    assert len({s["session_token"] for s in made}) == 40
++    assert large == small, (small, large)
++    st = client.post(f"/assessment/take/{made[5]['session_token']}/start", params={"device": "d"})
++    assert st.status_code == 200 and st.json()["coder_name"] == "Cand 5"
+-- 
+2.43.0
+

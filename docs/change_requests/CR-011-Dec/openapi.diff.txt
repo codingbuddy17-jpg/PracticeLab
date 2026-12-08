@@ -1,0 +1,24 @@
+NO ROUTE OR PARAMETER CHANGES.
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  GET /assessment/analytics/batch-drill  (and /batch-drill/{batch_name})
+    tni.topics[]:
+      band          red | amber | green whenever the topic has answers (null only if unanswered);
+                    "low_evidence" is no longer returned
+      NEW limited       true when answers < 5 or questions < 2
+      NEW limited_text  "N answers, M questions" when limited, else null
+      gap           NEW value "recheck" (gap_text "Re-check on the next paper") for a limited,
+                    non-green topic; group / individual / check_questions / watch only with enough evidence
+      insights[]    a limited topic starts "Limited data: ..." and has no type/difficulty split
+      progress[]    band is set whenever the cell has answers; NEW limited (answers < 3);
+                    change is measured only between non-limited cells
+      enough_evidence  kept, unchanged meaning
+    tni.summary:  "low_evidence" REMOVED; NEW "limited" (count of limited topics)
+    topic_summary[]: NEW limited; weak_topics now include limited red/amber topics, sorted after the rest
+
+  GET /assessment/analytics/batch-tni.xlsx
+    Topics sheet: NEW "Evidence" column after "Questions" (blank or "Limited data")
+  GET /assessment/analytics/batch-report.pdf
+    TNI section: "Limited data" stat replaces "Not enough evidence"; limited topics tagged in place
+
+No schema change.
