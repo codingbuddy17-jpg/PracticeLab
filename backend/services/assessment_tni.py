@@ -7,9 +7,12 @@ only what the question bank already stores — topic, question type,
 difficulty, the options and the key — plus which option each person chose.
 
 What it answers, per topic:
-  * how weak (RAG 85 / 75), and how much evidence that rests on — a topic is
-    judged only with MIN_ANSWERS answers across MIN_QUESTIONS questions, and
-    below that it is "not enough evidence" rather than red;
+  * how weak (RAG 85 / 75), and how much evidence that rests on — every
+    answered topic is banded from this batch's own answers, and one with fewer
+    than MIN_ANSWERS answers or MIN_QUESTIONS questions is tagged LIMITED: its
+    action is "re-check on the next paper", never a group session or named
+    1:1s, because a small batch must still get a readable TNI but three
+    answers are not grounds for calling people out;
   * whether the questions themselves are suspect before the people are blamed
     (the same signals the Question Signals tab uses, plus "the batch's
     strongest coders miss it too");
@@ -43,12 +46,14 @@ from services.assessment_question_summary import option_text, parse_paper
 GREEN_AT = 85.0
 AMBER_AT = 75.0
 
-# Least evidence a topic needs before it is judged at all.
+# Least evidence before a topic's band is acted on. Below it the topic is still
+# banded, tagged limited, and its action is a re-check rather than training.
 MIN_ANSWERS = 5
 MIN_QUESTIONS = 2
 # Least a coder needs in a topic before it can appear on their action list.
 MIN_CODER_ANSWERS = 2
-# A paper cell in the progress grid with fewer answers is shown but not judged.
+# A paper cell in the progress grid with fewer answers is banded but tagged
+# limited, and no change or trend is measured from it.
 MIN_CELL_ANSWERS = 3
 # How many weakest topics go on each coder's action list.
 ACTION_TOPICS = 3
@@ -163,6 +168,7 @@ GAP_TEXT = {
     "group": "Whole group",
     "individual": "1:1 coaching",
     "watch": "Watch",
+    "recheck": "Re-check on the next paper",
 }
 
 
@@ -341,7 +347,10 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
         qs = [info for info in qinfo.values() if info["topic_key"] == tk]
         answered_qs = [i for i in qs if i["answers"]]
         enough = len(rows) >= MIN_ANSWERS and len(answered_qs) >= MIN_QUESTIONS
-        band = rag(acc) if enough else ("low_evidence" if rows else None)
+        # Banded from whatever this batch answered; thin evidence is a tag on
+        # the band, not a band of its own (user, 2026-12).
+        band = rag(acc) if rows else None
+        limited = bool(rows) and not enough
 
         def split(field):
             out = {}
@@ -370,7 +379,9 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
         suspect_answers = sum(i["answers"] for i in suspect)
 
         gap = None
-        if enough and band != "green":
+        if limited and band != "green":
+            gap = "recheck"
+        elif enough and band != "green":
             if suspect and suspect_answers * 2 >= len(rows):
                 gap = "check_questions"
             elif len(eligible) >= 3:
@@ -393,7 +404,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
                 judged = t >= MIN_CELL_ANSWERS
                 progress.append({
                     "paper": idx, "correct": c, "total": t, "accuracy_pct": p,
-                    "band": rag(p) if judged else ("low_evidence" if t else None),
+                    "band": rag(p) if t else None,
+                    "limited": bool(t) and not judged,
                     "change": (round(p - prev, 1) if judged and prev is not None else None),
                 })
                 if judged:
@@ -409,6 +421,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
             "questions": len(answered_qs),
             "band": band,
             "enough_evidence": enough,
+            "limited": limited,
+            "limited_text": limited_text(len(rows), len(answered_qs)) if limited else None,
             "by_type": by_type,
             "by_difficulty": by_diff,
             "gap": gap,
@@ -423,8 +437,9 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
         topic["insights"] = _insights(topic)
         topics.append(topic)
 
-    order = {"red": 0, "amber": 1, "low_evidence": 2, "green": 3, None: 4}
-    topics.sort(key=lambda t: (order[t["band"]], t["accuracy_pct"] if t["accuracy_pct"] is not None else 999,
+    # Within a band, the topics with enough evidence to act on come first.
+    order = {"red": 0, "amber": 1, "green": 2, None: 3}
+    topics.sort(key=lambda t: (order[t["band"]], t["limited"], t["accuracy_pct"] if t["accuracy_pct"] is not None else 999,
                                -t["total"]))
 
     if with_charts:
@@ -491,7 +506,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
         "summary": {
             "topics": len(topics),
             "red": counts.get("red", 0), "amber": counts.get("amber", 0),
-            "green": counts.get("green", 0), "low_evidence": counts.get("low_evidence", 0),
+            "green": counts.get("green", 0),
+            "limited": sum(1 for t in topics if t["limited"]),
             "check_questions": sum(1 for t in topics if t["gap"] == "check_questions"),
             "coders_with_actions": sum(1 for a in actions if a["topics"]),
         },
@@ -507,12 +523,16 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
 def _insights(t: dict) -> List[str]:
     """Plain sentences a trainer can act on. Each rests on a stated count."""
     out: List[str] = []
-    if not t["enough_evidence"]:
-        if t["total"]:
-            out.append(f"Not enough evidence to judge: {t['total']} answer(s) across "
-                       f"{t['questions']} question(s); needs {MIN_ANSWERS} across {MIN_QUESTIONS}.")
+    if not t["total"] or t["band"] == "green":
         return out
-    if t["band"] == "green":
+    if t.get("limited"):
+        out.append(f"Limited data: {limited_text(t['total'], t['questions'])} in this batch. "
+                   f"Re-check it on the next paper before planning training.")
+        m = next((q for q in t["missed_questions"] if q["top_wrong"]), None)
+        if m:
+            out.append(f"Missed: \"{_clip(m['question_text'])}\" — {m['correct']} of {m['answers']} correct; "
+                       f"the wrong answer chosen was \"{_clip(m['top_wrong']['text'], 90)}\" "
+                       f"(answer: \"{_clip(m['key_text'], 90)}\").")
         return out
 
     sus = t["suspect_questions"]
@@ -562,13 +582,19 @@ def _insights(t: dict) -> List[str]:
         out.append(f"Only {len(t['weak_coders'])} of {t['coders_in_topic']} coders are below {AMBER_AT:g}%: "
                    f"coach them 1:1 rather than re-teaching the group.")
 
-    pr = [p for p in t.get("progress") or [] if p["band"] not in (None, "low_evidence")]
+    pr = [p for p in t.get("progress") or [] if p["band"] and not p.get("limited")]
     if len(pr) >= 2:
         d = round(pr[-1]["accuracy_pct"] - pr[0]["accuracy_pct"], 1)
         if d:
             out.append(f"{'Improved' if d > 0 else 'Fell'} {abs(d)} points from the first paper to the latest "
                        f"({pr[0]['accuracy_pct']}% → {pr[-1]['accuracy_pct']}%).")
     return out
+
+
+def limited_text(answers: int, questions: int) -> str:
+    """The tag a limited topic carries, everywhere it is shown."""
+    return (f"{answers} answer{'s' if answers != 1 else ''}, "
+            f"{questions} question{'s' if questions != 1 else ''}")
 
 
 def _clip(s: str, n: int = 110) -> str:

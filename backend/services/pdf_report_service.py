@@ -1269,7 +1269,7 @@ def _batch_tni_section(elements, tni: dict):
     """
     The batch TNI, read from the same build as the screen and the workbook
     (services/assessment_tni). Topics needing training in full; strong and
-    thin topics as a line each; progress when the batch has several papers.
+    limited-data topics banded like the rest and tagged; progress when the batch has several papers.
     The per-coder action list is left to the workbook — at batch size it is
     hundreds of rows, which is a sheet, not pages of a PDF.
     """
@@ -1280,24 +1280,26 @@ def _batch_tni_section(elements, tni: dict):
     _section_heading(elements, "Training Need Identification")
     elements.append(Paragraph(
         f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
-        f"{AMBER_AT:g}%. A topic is judged only with {ev.get('min_answers', 5)}+ answers across "
-        f"{ev.get('min_questions', 2)}+ questions. These are coaching bands, not the pass mark.", SMALL_GRAY))
+        f"{AMBER_AT:g}%, from this batch's answers only. A topic with fewer than {ev.get('min_answers', 5)} answers or "
+        f"{ev.get('min_questions', 2)} questions is tagged limited data: re-check it on the next paper before "
+        f"planning training. These are coaching bands, not the pass mark.", SMALL_GRAY))
     elements.append(Spacer(1, 6))
     sm = tni.get("summary") or {}
     elements.append(_stat_row([
         (str(sm.get("red", 0)), "Red topics"), (str(sm.get("amber", 0)), "Amber topics"),
-        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("low_evidence", 0)), "Not enough evidence"),
+        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("limited", 0)), "Limited data"),
         (str(sm.get("check_questions", 0)), "Check questions first"),
     ]))
     elements.append(Spacer(1, 10))
 
     needs = [t for t in topics if t.get("band") in ("red", "amber")]
     if not needs:
-        elements.append(Paragraph(f"No topic with enough evidence is below {GREEN_AT:g}%.", NORMAL))
+        elements.append(Paragraph(f"No topic is below {GREEN_AT:g}%.", NORMAL))
     else:
         rows = [[
             Paragraph(escape(t["topic"]), NORMAL), _rag_cell(t["accuracy_pct"]),
-            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs", NORMAL),
+            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs"
+                      + ("<br/><font color='#6b7280'>Limited data</font>" if t.get("limited") else ""), NORMAL),
             Paragraph(escape(t.get("gap_text") or "—"), NORMAL),
             Paragraph(str((t.get("chart_matches") or {}).get("total", 0)), NORMAL),
         ] for t in needs]
@@ -1306,7 +1308,9 @@ def _batch_tni_section(elements, tni: dict):
         elements.append(Spacer(1, 10))
         for t in needs[:10]:
             elements.append(Paragraph(
-                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})", NORMAL))
+                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})"
+                + (f" <font color='#6b7280'>· Limited data · {escape(t.get('limited_text') or '')}</font>"
+                   if t.get("limited") else ""), NORMAL))
             for line in t.get("insights") or []:
                 elements.append(Paragraph(f"• {escape(line)}", NORMAL))
             mq = t.get("missed_questions") or []
@@ -1326,13 +1330,11 @@ def _batch_tni_section(elements, tni: dict):
                                       SMALL_GRAY))
 
     strong = [t for t in topics if t.get("band") == "green"]
-    thin = [t for t in topics if t.get("band") == "low_evidence"]
     if strong:
         elements.append(Paragraph("<b>Strong:</b> " + ", ".join(
-            f"{escape(t['topic'])} {t['accuracy_pct']}%" for t in strong), NORMAL))
-    if thin:
-        elements.append(Paragraph("<b>Not enough evidence yet:</b> " + ", ".join(
-            f"{escape(t['topic'])} ({t['total']} answers)" for t in thin), NORMAL))
+            f"{escape(t['topic'])} {t['accuracy_pct']}%"
+            + (f" (limited data · {escape(t.get('limited_text') or '')})" if t.get("limited") else "")
+            for t in strong), NORMAL))
     elements.append(Spacer(1, 10))
 
     papers = tni.get("papers") or []
@@ -1350,8 +1352,8 @@ def _batch_tni_section(elements, tni: dict):
             for c in t["progress"][off:]:
                 if not c["total"]:
                     r.append(Paragraph("—", SMALL_GRAY))
-                elif c["band"] in (None, "low_evidence"):
-                    r.append(Paragraph(f"{c['accuracy_pct']}% (n={c['total']})", SMALL_GRAY))
+                elif c.get("limited"):
+                    r.append(_rag_cell(c["accuracy_pct"], suffix=f"% (n={c['total']})"))
                 else:
                     ch = c.get("change")
                     r.append(_rag_cell(c["accuracy_pct"], suffix="%" + (f" ({ch:+g})" if ch else "")))

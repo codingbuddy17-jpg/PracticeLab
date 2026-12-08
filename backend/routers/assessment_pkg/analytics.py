@@ -1226,15 +1226,17 @@ def analytics_batch_drill(
             "total": totals,
         })
 
-    # The TNI judges topics on the RAG bands (85 / 75), and only with enough
-    # evidence — a topic at 50% off one question is "not enough evidence", not
-    # red. weak/strong come from it so the boxes, the PDF and the TNI agree.
+    # The TNI bands topics on the RAG bands (85 / 75) and tags those resting on
+    # too few answers as limited. weak/strong come from it so the boxes, the
+    # PDF and the TNI agree; limited topics sort after the ones to act on.
     tni = build_tni(db, assessments)
-    tni_band = {t["topic_key"]: t["band"] for t in tni["topics"]}
+    tni_by_key = {t["topic_key"]: t for t in tni["topics"]}
     for t in topic_summary:
-        t["band"] = tni_band.get(topic_key(t["topic"]))
+        bt = tni_by_key.get(topic_key(t["topic"])) or {}
+        t["band"] = bt.get("band")
+        t["limited"] = bool(bt.get("limited"))
     weak_topics = sorted([t for t in topic_summary if t["band"] in ("red", "amber")],
-                         key=lambda x: x["accuracy_pct"])
+                         key=lambda x: (x["limited"], x["accuracy_pct"]))
     strong_topics = sorted([t for t in topic_summary if t["band"] == "green"],
                            key=lambda x: -(x["accuracy_pct"] or 0))
 

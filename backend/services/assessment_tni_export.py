@@ -17,10 +17,10 @@ from services.excel_style import (
     DIFFER_FILL, DIFFER_FONT, FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT, standard_sheet,
 )
 
-BAND_TEXT = {"red": "Red", "amber": "Amber", "green": "Green",
-             "low_evidence": "Not enough evidence", None: "NA"}
+BAND_TEXT = {"red": "Red", "amber": "Amber", "green": "Green", None: "NA"}
 # The house's semantic fills (services/excel_style), not new colours: pass for
-# green, fail for red, "differs" amber for amber; thin evidence stays plain.
+# green, fail for red, "differs" amber for amber. Limited data is a column of
+# its own, not a colour, so the band still reads at a glance.
 BAND_FILL = {
     "red": (FAIL_FILL, FAIL_FONT),
     "amber": (DIFFER_FILL, DIFFER_FONT),
@@ -59,8 +59,9 @@ def tni_workbook(drill: dict) -> bytes:
     tni = drill["tni"]
     name = drill.get("batch_name") or "Batch"
     bands_note = (f"RAG: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below {AMBER_AT:g}%. "
-                  f"A topic is judged only with {tni['evidence']['min_answers']}+ answers across "
-                  f"{tni['evidence']['min_questions']}+ questions. Submitted papers only; a trainer's "
+                  f"Every answered topic is banded from this batch's answers; one with fewer than "
+                  f"{tni['evidence']['min_answers']} answers or {tni['evidence']['min_questions']} questions is "
+                  f"marked Limited data — re-check it on the next paper. Submitted papers only; a trainer's "
                   f"correction counts; a voided question counts for no one.")
     wb = Workbook()
     wb.remove(wb.active)
@@ -72,7 +73,7 @@ def tni_workbook(drill: dict) -> bytes:
         cm = t.get("chart_matches")
         rows.append([
             t["topic"], BAND_TEXT[t["band"]], _na(t["accuracy_pct"]), t["correct"], t["total"],
-            t["questions"], GAP_TEXT.get(t["gap"], ""),
+            t["questions"], "Limited data" if t.get("limited") else "", GAP_TEXT.get(t["gap"], ""),
             len(t["weak_coders"]), t["coders_in_topic"], len(t["suspect_questions"]),
             cm["total"] if cm else 0,
             "; ".join(t["spellings"]) if len(t["spellings"]) > 1 else "",
@@ -82,14 +83,15 @@ def tni_workbook(drill: dict) -> bytes:
     ws = standard_sheet(
         wb, "Topics", f"{name}: Training Need Identification",
         bands_note + " Weakest first. Action: what the evidence points to — a group refresher, 1:1 "
-        "coaching for the named coders, or checking the questions before teaching.",
-        ["Topic", "Band", "% correct", "Correct", "Answers", "Questions", "Action",
+        "coaching for the named coders, checking the questions before teaching, or a re-check on the next "
+        "paper where the data is limited.",
+        ["Topic", "Band", "% correct", "Correct", "Answers", "Questions", "Evidence", "Action",
          f"Coders below {AMBER_AT:g}%", "Coders judged (2+ answers)", "Questions to check",
          "Chart Library matches", "Spellings merged", "Insights"],
         rows)
     _paint(ws, 2, bands)
-    _wrap(ws, {13})
-    ws.column_dimensions["M"].width = 90
+    _wrap(ws, {14})
+    ws.column_dimensions["N"].width = 90
 
     # ── Questions ──
     qrows, qbands = [], []
@@ -189,8 +191,8 @@ def tni_workbook(drill: dict) -> bytes:
         prow.append(r)
         pbands.append(pb)
     note = (f"The topic on each paper of the batch, in date order. A paper with fewer than "
-            f"{tni['evidence']['min_cell_answers']} answers on a topic is shown but not judged; change is "
-            f"from the topic's previous judged paper. Only topics on two or more papers are listed.")
+            f"{tni['evidence']['min_cell_answers']} answers on a topic is coloured but limited, so no change "
+            f"is measured from it; change is from the topic's previous paper with enough answers. Only topics on two or more papers are listed.")
     if len(papers) < 2:
         note = "This batch has one paper, so there is no progress to show yet."
     ws = standard_sheet(wb, "Progress", f"{name}: progress across the batch's papers", note, head, prow)

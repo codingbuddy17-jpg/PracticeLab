@@ -61,7 +61,9 @@ def test_spelling_variants_are_one_topic_everywhere(client, db):
     assert len(by_topic) == 1, by_topic
 
 
-def test_one_question_is_not_enough_evidence_to_call_a_topic_red(client, db):
+def test_a_thin_topic_is_still_banded_but_tagged_limited(client, db):
+    """A small batch still gets a band on every topic it answered; thin evidence
+    is a tag and a re-check, never a group session or named 1:1s."""
     make_question(db, topic="Sepsis", text="Q1")
     db.commit()
     for s in _gen(client, "P1", 6, 1):
@@ -69,9 +71,25 @@ def test_one_question_is_not_enough_evidence_to_call_a_topic_red(client, db):
     d = _drill(client)
     t = _topic(d, "Sepsis")
     assert t["accuracy_pct"] == 0.0
-    assert t["band"] == "low_evidence"
-    assert t["gap"] is None
-    assert d["weak_topics"] == [], "a topic without enough evidence was listed as weak"
+    assert t["band"] == "red" and t["limited"] is True
+    assert t["limited_text"] == "6 answers, 1 question"
+    assert t["gap"] == "recheck" and t["gap_text"] == "Re-check on the next paper"
+    assert t["insights"][0].startswith("Limited data: 6 answers, 1 question")
+    assert not any("whole group" in x or "1:1" in x for x in t["insights"])
+    assert d["tni"]["summary"]["red"] == 1 and d["tni"]["summary"]["limited"] == 1
+    assert "low_evidence" not in d["tni"]["summary"]
+    weak = [w["topic"] for w in d["weak_topics"]]
+    assert weak == ["Sepsis"] and d["weak_topics"][0]["limited"] is True
+
+
+def test_enough_evidence_is_not_tagged_limited(client, db):
+    make_question(db, topic="Sepsis", text="Q1")
+    make_question(db, topic="Sepsis", text="Q2")
+    db.commit()
+    for s in _gen(client, "P1", 3, 2):
+        _sit(client, s["session_token"], lambda t: "Option A")
+    t = _topic(_drill(client), "Sepsis")
+    assert t["band"] == "green" and t["limited"] is False and t["limited_text"] is None
 
 
 def test_group_gap_with_the_wrong_answer_named(client, db):
@@ -294,3 +312,47 @@ def test_a_question_missed_on_two_papers_is_one_miss_twice(client, db):
     missed = a["topics"][0]["missed"]
     assert len(missed) == 1 and missed[0]["times"] == 2
     assert missed[0]["chose"] == "Option B / Option C"
+
+
+def test_a_small_batch_reads_as_limited_in_the_grid_the_pdf_and_the_workbook(client, db):
+    """Two coders, one question a paper: every number is shown and banded, and
+    every place says the data is limited instead of withholding the band."""
+    import io
+    from openpyxl import load_workbook
+    from services.pdf_report_service import _batch_tni_section
+    make_question(db, topic="Sepsis", text="Q1")
+    db.commit()
+    for s in _gen(client, "P1", 2, 1):
+        _sit(client, s["session_token"], lambda t: "Option B")
+    for s in _gen(client, "P2", 2, 1):
+        _sit(client, s["session_token"], lambda t: "Option A")
+    d = _drill(client)
+    t = _topic(d, "Sepsis")
+    assert t["band"] == "red"            # 2 of 4 overall
+    assert t["limited"] and t["gap"] == "recheck"
+    cells = t["progress"]
+    assert [c["band"] for c in cells] == ["red", "green"]
+    assert all(c["limited"] for c in cells)
+    assert all(c["change"] is None for c in cells), "a change was measured off two answers"
+    assert not any("Improved" in x or "Fell" in x for x in t["insights"])
+
+    els = []
+    _batch_tni_section(els, d["tni"])
+
+    def texts(x):
+        if hasattr(x, "text"):
+            yield x.text
+        for row in getattr(x, "_cellvalues", []) or []:
+            for cell in row:
+                yield from texts(cell)
+    text = " ".join(x for e in els for x in texts(e))
+    assert "Limited data" in text and "Re-check on the next paper" in text
+    assert "enough evidence" not in text.lower()
+
+    wb = load_workbook(io.BytesIO(
+        client.get("/assessment/analytics/batch-tni.xlsx", params={"batch_name": "B1"}).content))
+    head = [c.value for c in wb["Topics"][3]]
+    row = [c.value for c in wb["Topics"][4]]
+    assert row[head.index("Evidence")] == "Limited data"
+    assert row[head.index("Action")] == "Re-check on the next paper"
+    assert row[head.index("Band")] == "Red"

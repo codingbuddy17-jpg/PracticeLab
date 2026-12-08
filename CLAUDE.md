@@ -421,8 +421,12 @@ feeds the batch drill-down, the batch PDF and the batch TNI workbook
 (`/assessment/analytics/batch-tni.xlsx`), so the three cannot disagree. Rules
 (user, 2026-12): topic RAG 85 / 75 (`GREEN_AT`/`AMBER_AT`, mirrored as
 `TOPIC_GREEN`/`TOPIC_AMBER` in the analytics helpers — every topic colour uses
-them, never a paper's pass mark); a topic is judged only with 5+ answers across
-2+ questions, otherwise "not enough evidence", never red; topic spellings merge
+them, never a paper's pass mark); every answered topic is banded from THIS
+batch's answers, and one under 5 answers or 2 questions is tagged `limited`
+("Limited data · N answers, M questions") with the action "Re-check on the
+next paper", never a group session or named 1:1s — a small batch must still
+read as a TNI rather than a page of "not enough evidence" (user, 2026-12);
+a limited progress cell is coloured but measures no change; topic spellings merge
 on case and spacing (`topic_key`/`canonical_topics`, applied in every topic
 reader); a topic whose answers rest mostly on flagged questions (Question
 Signals' rules plus "strong coders miss it") says check the questions FIRST and
