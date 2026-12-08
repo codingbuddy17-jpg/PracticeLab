@@ -905,7 +905,27 @@ readable by anyone; raised with the user, not decided.
   cohort end to end across PracticeLab and Assessment, week on week, with
   recurring activities and possibly separate question pools. Today a cohort is
   only a free-text `batch_name` on assessments and a batch name/tags in
-  PracticeLab; nothing links them.
+  PracticeLab; nothing links them. User's answers (2026-12-08): mostly one
+  specialty per cohort; a programme template may be needed; classify with the
+  same 85/75 RAG as the TNI; recurring activities are for production floor
+  staff, sometimes the same people as trainees; PracticeLab and Assessment
+  only for now (Auditor rarely used — design so it can join later); employee
+  ID can be compulsory. Proposed shape: groups of two kinds (time-bound
+  cohort, ongoing floor team) keyed by employee ID; activities link to a group
+  and a period; one question bank with collections ("also in main pool" at
+  upload, promote later) rather than separate pools; recurring series with a
+  due list and one-click generation, no scheduler. Auditor stays out for now
+  (rare use; the Audit Score includes restraint, a different scale). Pool
+  Summary today is read-only counts per specialty; question status changes
+  one at a time in the Question Bank (passphrase). Proposed: a collection
+  filter and main-pool / collection-only counts on Pool Summary, each count
+  drilling into a pre-filtered Question Bank with a bulk action bar (main
+  pool in/out, collection add/remove, activate/retire, specialty change) —
+  one statement per action, audited. A specialty change on an
+  already-answered question would reshuffle past analytics, so block it or
+  copy-and-retire. Still open: several collections per question?, which
+  specialty-change rule, whether tagging needs the passphrase, and whether
+  charts get the same treatment.
 - Backlog from earlier: topic trend over time, hiding chart numbers, the leave
   start window, the coding-aids record, OCR (B-002).
 
