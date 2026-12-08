@@ -6,18 +6,27 @@ import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton, t
 import { usePagination } from '../../../components/Paginator'
 import { TniPanel } from './TniPanel'
 
-export function BatchAnalysisTab() {
+/**
+ * Every batch. With a specialty picked, only batches whose papers carried it
+ * are listed, a batch's TNI, matrix and reports count only its answers, and
+ * pass rate and score — whole-paper figures — are withheld.
+ */
+export function BatchAnalysisTab({ specialty }: { specialty?: string }) {
   const [batches, setBatches] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [drillData, setDrillData] = useState<Record<string, any>>({})
   const [drillLoading, setDrillLoading] = useState<string | null>(null)
   useEffect(() => {
-    getAssessmentAnalyticsByBatch()
+    setLoading(true)
+    // A drill fetched under another specialty is a different answer.
+    setDrillData({})
+    setExpanded(null)
+    getAssessmentAnalyticsByBatch(specialty)
       .then((d: any) => setBatches(d.batches || []))
       .catch(() => toast.error('Failed to load batch analytics'))
       .finally(() => setLoading(false))
-  }, [])
+  }, [specialty])
 
   function toggleBatch(batch: any) {
     const key = batch.batch_key || batch.batch_name
@@ -25,7 +34,7 @@ export function BatchAnalysisTab() {
     setExpanded(key)
     if (!drillData[key]) {
       setDrillLoading(key)
-      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key)
+      getAssessmentAnalyticsBatchDrill(batch.batch_name, batch.batch_key, specialty)
         .then((d: any) => setDrillData(prev => ({ ...prev, [key]: d })))
         .catch(() => toast.error('Failed to load batch detail'))
         .finally(() => setDrillLoading(null))
@@ -33,18 +42,24 @@ export function BatchAnalysisTab() {
   }
 
   if (loading) return <LoadingSpinner />
-  if (!batches.length) return <EmptyState message="No batches yet. Add a Batch / Cohort Name when generating assessments." />
+  if (!batches.length) return <EmptyState message={specialty
+    ? `No batch has a paper carrying ${specialty} questions.`
+    : 'No batches yet. Add a Batch / Cohort Name when generating assessments.'} />
 
-  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading} toggleBatch={toggleBatch} />
+  return <BatchList batches={batches} expanded={expanded} drillData={drillData} drillLoading={drillLoading}
+    toggleBatch={toggleBatch} specialty={specialty} />
 }
 
-function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: {
+function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch, specialty }: {
   batches: any[]; expanded: string | null;
   drillData: Record<string, any>; drillLoading: string | null; toggleBatch: (batch: any) => void;
+  specialty?: string;
 }) {
   // Sort before search: at ten batches you want the worst one first, at fifty
   // you want to find one by name. Sorting earns its place sooner.
   const [sortBy, setSortBy] = useState<'recent' | 'pass_rate' | 'avg_score' | 'coders'>('recent')
+  // Score sorts have nothing to sort on while a specialty withholds them.
+  const sortKey = specialty && (sortBy === 'pass_rate' || sortBy === 'avg_score') ? 'recent' : sortBy
   const [search, setSearch] = useState('')
   const q = search.trim().toLowerCase()
   const filtered = q
@@ -56,9 +71,9 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
     // A batch with nothing submitted has no rate to rank on. Sorting it to the
     // top as "worst" would put the emptiest batches in front of the weakest.
     const nullLast = (x: number | null) => (x == null ? Infinity : x)
-    if (sortBy === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
-    if (sortBy === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
-    if (sortBy === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
+    if (sortKey === 'pass_rate') return nullLast(a.pass_rate) - nullLast(b.pass_rate)
+    if (sortKey === 'avg_score') return nullLast(a.avg_score) - nullLast(b.avg_score)
+    if (sortKey === 'coders') return (b.total_coders || 0) - (a.total_coders || 0)
     return 0   // the API already returns newest first
   })
   const { pageData, Paginator } = usePagination(sorted, 10)
@@ -95,14 +110,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
         )}
         <span style={{ fontSize: 11, color: '#6b7280', fontWeight: 600 }}>Sort by</span>
         {([['recent', 'Most recent'], ['pass_rate', 'Lowest pass rate'],
-           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const).map(([k, label]) => (
+           ['avg_score', 'Lowest avg score'], ['coders', 'Most coders']] as const)
+          .filter(([k]) => !specialty || (k !== 'pass_rate' && k !== 'avg_score')).map(([k, label]) => (
           <button key={k} onClick={() => setSortBy(k)}
             style={{
               padding: '5px 12px', borderRadius: 8, cursor: 'pointer',
               fontSize: 11, fontWeight: 700,
-              border: sortBy === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
-              background: sortBy === k ? '#f5f3ff' : '#fff',
-              color: sortBy === k ? '#7c3aed' : '#6b7280',
+              border: sortKey === k ? '1px solid #7c3aed' : '1px solid #e5e7eb',
+              background: sortKey === k ? '#f5f3ff' : '#fff',
+              color: sortKey === k ? '#7c3aed' : '#6b7280',
             }}>
             {label}
           </button>
@@ -133,6 +149,11 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
                 </div>
               </button>
               <div style={{ display: 'flex', gap: 20, alignItems: 'center' }}>
+                {specialty ? (
+                  <div style={{ textAlign: 'right', maxWidth: 150, fontSize: 11, color: '#6b7280' }}>
+                    Open for {specialty} accuracy
+                  </div>
+                ) : (<>
                 <div style={{ textAlign: 'right' }}>
                   <div style={{ fontSize: 20, fontWeight: 800, color: scoreColor(batch.avg_score) }}>{fmt(batch.avg_score)}</div>
                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Avg Score</div>
@@ -141,6 +162,7 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
                   <div style={{ fontSize: 20, fontWeight: 800, color: rateColor(batch.pass_rate) }}>{fmt(batch.pass_rate)}</div>
                   <div style={{ fontSize: 11, color: '#9ca3af' }}>Pass Rate</div>
                 </div>
+                </>)}
                 {/* 5 of 50 must not read like 5 of 5. */}
                 <div style={{ textAlign: 'right' }}>
                   <div style={{ fontSize: 20, fontWeight: 800, color: '#374151' }}>
@@ -163,25 +185,25 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
                 </div>
                 <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: 8 }}>
                   <ReportButton
-                    label="Batch Report (.pdf)"
+                    label={specialty ? `Batch Report · ${specialty} (.pdf)` : 'Batch Report (.pdf)'}
                     icon={<FileDown size={12} />}
                     busy={dlBusy === `pdf:${key}`}
-                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key))}
+                    onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key, specialty))}
                   />
                   <ReportButton
                     tone="secondary"
-                    label="TNI (.xlsx)"
+                    label={specialty ? `TNI · ${specialty} (.xlsx)` : 'TNI (.xlsx)'}
                     icon={<FileDown size={12} />}
                     busy={dlBusy === `tni:${key}`}
                     title="Every topic, the missed questions, a per-coder action list and progress by paper"
-                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key))}
+                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key, specialty))}
                   />
                   <ReportButton
                     tone="secondary"
                     label="All Coder Reports (.zip)"
                     icon={<FileDown size={12} />}
                     busy={dlBusy === `zip:${key}`}
-                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped`}
+                    title={`One PDF per coder for all ${batch.total_coders} coders, zipped${specialty ? ` — each is the coder's whole-paper report, not ${specialty} only` : ''}`}
                     onClick={() => runDownload(`zip:${key}`, () => downloadAssessmentBatchCoderReportsZip(batch.batch_name, batch.batch_key))}
                   />
                 </div>
@@ -194,6 +216,15 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }: 
 
                 {drill && !isDrillLoading && (
                   <div>
+                    {drill.specialty && drill.specialty_accuracy && (
+                      <div style={{ marginTop: 16, fontSize: 12, color: '#374151' }}>
+                        <span style={{ fontWeight: 800, fontSize: 15, color: topicRagColor(drill.specialty_accuracy.accuracy_pct) }}>
+                          {fmt(drill.specialty_accuracy.accuracy_pct)}
+                        </span>{' '}
+                        {drill.specialty} accuracy · {drill.specialty_accuracy.correct} of {drill.specialty_accuracy.total} answers
+                        on {drill.specialty} questions. Pass rate and score are whole-paper figures, hidden here.
+                      </div>
+                    )}
                     {drill.tni && <TniPanel tni={drill.tni} />}
 
                     {drill.all_topics && drill.all_topics.length > 0 && drill.coder_rows && drill.coder_rows.length > 0 && (
@@ -248,6 +279,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
   const [search, setSearch] = useState('')
 
   const allTopics: string[] = drill.all_topics || []
+  const bySpec = drill.score_basis === 'specialty_accuracy'
 
   // Weakest first, using the team accuracy the backend already computed.
   // Topics it could not score sort last rather than being dropped — an
@@ -322,7 +354,10 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
                       <div style={{ maxWidth: 90, overflow: 'hidden', textOverflow: 'ellipsis' }}>{tp}</div>
                     </th>
                   ))}
-                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Score</th>
+                  <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}
+                    title={bySpec ? `Accuracy on ${drill.specialty} questions, latest paper` : 'Latest paper score'}>
+                    {bySpec ? `${drill.specialty} %` : 'Score'}
+                  </th>
                   <th style={{ textAlign: 'center', padding: '8px 10px', color: '#6b7280', fontWeight: 700, fontSize: 11 }}>Δ</th>
                 </tr>
               </thead>
@@ -357,7 +392,7 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
                         </td>
                       )
                     })}
-                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: scoreColor(row.latest_score) }}>
+                    <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, color: bySpec ? topicRagColor(row.latest_score) : scoreColor(row.latest_score) }}>
                       {row.latest_score != null ? `${row.latest_score}%` : '—'}
                     </td>
                     <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 700, fontSize: 12, color: row.delta == null ? '#9ca3af' : row.delta > 0 ? '#16a34a' : row.delta < 0 ? '#dc2626' : '#6b7280' }}>
@@ -371,7 +406,11 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
           <Paginator />
         </>
       )}
-      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>Δ = score change across assessments in this batch. Green = improved, Red = regressed.</div>
+      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 8 }}>
+        {bySpec
+          ? `${drill.specialty} % = accuracy on ${drill.specialty} questions in the latest paper; Δ = change from the first paper. Green = improved, Red = regressed.`
+          : 'Δ = score change across assessments in this batch. Green = improved, Red = regressed.'}
+      </div>
     </div>
   )
 }

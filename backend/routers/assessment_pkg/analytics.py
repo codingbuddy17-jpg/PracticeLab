@@ -39,34 +39,96 @@ PASS_THRESHOLD = DEFAULT_PASS_THRESHOLD          # legacy alias
 
 class AFilters:
     """
-    The window a trainer is looking through: a date range and a batch.
+    The window a trainer is looking through: a date range, a batch and a
+    specialty.
 
-    Deliberately NOT a specialty. A paper carries a specialty MIX — a 50/50
-    IP-DRG and E&M assessment is not "an IP-DRG assessment", and specialty
-    lives per-question inside questions_json rather than on the session, so a
-    session-level specialty filter would be both unexpressible in SQL and
-    wrong in meaning. The tabs that group BY specialty already answer that
-    question at the level where it is well defined: the response.
+    A paper carries a specialty MIX — a 50/50 IP-DRG and E&M assessment is not
+    "an IP-DRG assessment" — so the specialty filter works at two levels and
+    never at the paper's score:
+      * sessions: only those whose own paper carried a question of it (so
+        completion and head counts describe the people who were tested on it);
+      * answers: only that specialty's answers count toward any accuracy.
+    Pass rate and paper score belong to the whole paper, so with a specialty
+    set they are withheld (None) rather than shown as if they were about it
+    (user, 2026-12).
     """
 
     def __init__(self, date_from: Optional[str] = None, date_to: Optional[str] = None,
-                 batch_name: Optional[str] = None):
+                 batch_name: Optional[str] = None, specialty: Optional[str] = None):
         self.date_from = date_from
         self.date_to = date_to
         self.batch_name = batch_name
+        self.specialty = (specialty or "").strip() or None
 
     @property
     def active(self) -> bool:
-        return bool(self.date_from or self.date_to or self.batch_name)
+        return bool(self.date_from or self.date_to or self.batch_name or self.specialty)
+
+    def keeps(self, specialty: Optional[str]) -> bool:
+        """Does an answer/question of this specialty count in this window?"""
+        return not self.specialty or (specialty or "Unknown") == self.specialty
+
+    def without_specialty(self) -> "AFilters":
+        return AFilters(self.date_from, self.date_to, self.batch_name)
 
 
 def filters(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     batch_name: Optional[str] = None,
+    specialty: Optional[str] = None,
 ) -> AFilters:
     """FastAPI dependency — one filter contract for every analytics endpoint."""
-    return AFilters(date_from, date_to, batch_name)
+    return AFilters(date_from, date_to, batch_name, specialty)
+
+
+def q_specialty(q: dict) -> str:
+    """A served question's specialty, the way every reader here spells a blank."""
+    return q.get("specialty", "") or "Unknown"
+
+
+def assessments_carrying(db: Session, specialty: str) -> set:
+    """
+    Ids of the assessments where at least one paper carried the specialty.
+    The text match only narrows which papers are read; each candidate is then
+    confirmed by parsing, stopping at its first paper that carries it.
+    """
+    from sqlalchemy import Text, cast
+    like = "%" + specialty.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    rows = (db.query(GeneratedAssessmentStudent.assessment_id, GeneratedAssessmentStudent.questions_json)
+            .filter(cast(GeneratedAssessmentStudent.questions_json, Text).like(like, escape="\\"))
+            .yield_per(200))
+    out: set = set()
+    for aid, raw in rows:
+        if aid not in out and any(q_specialty(q) == specialty for q in _parse_questions(raw)):
+            out.add(aid)
+    return out
+
+
+def sessions_carrying(db: Session, session_rows, specialty: str) -> List[int]:
+    """
+    Ids of the sessions whose own paper carried at least one question of the
+    specialty. `session_rows` are (id, student_slot_id, assessment_id). A
+    session with no slot falls back to its assessment's papers, as the
+    response meta does.
+    """
+    rows = list(session_rows)
+    slot_ids = {r[1] for r in rows if r[1]}
+    no_slot_aids = {r[2] for r in rows if not r[1]}
+    has_slot: set = set()
+    has_aid: set = set()
+    if slot_ids:
+        for sid, raw in (db.query(GeneratedAssessmentStudent.id, GeneratedAssessmentStudent.questions_json)
+                         .filter(GeneratedAssessmentStudent.id.in_(slot_ids)).all()):
+            if any(q_specialty(q) == specialty for q in _parse_questions(raw)):
+                has_slot.add(sid)
+    if no_slot_aids:
+        for aid, raw in (db.query(GeneratedAssessmentStudent.assessment_id,
+                                  GeneratedAssessmentStudent.questions_json)
+                         .filter(GeneratedAssessmentStudent.assessment_id.in_(no_slot_aids)).all()):
+            if aid not in has_aid and any(q_specialty(q) == specialty for q in _parse_questions(raw)):
+                has_aid.add(aid)
+    return [r[0] for r in rows if (r[1] in has_slot if r[1] else r[2] in has_aid)]
 
 
 def _session_q(db: Session, f: AFilters):
@@ -112,6 +174,11 @@ def _session_q(db: Session, f: AFilters):
             q = q.filter(when < dt_cls(d.year, d.month, d.day, tzinfo=timezone.utc) + timedelta(days=1))
         except ValueError:
             pass
+    if f.specialty:
+        ids = sessions_carrying(db, q.with_entities(
+            AssessmentSession.id, AssessmentSession.student_slot_id, AssessmentSession.assessment_id).all(),
+            f.specialty)
+        q = q.filter(AssessmentSession.id.in_(ids or [-1]))
     return q
 
 
@@ -219,6 +286,26 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
     overall_pass_rate = round(passed / len(results) * 100, 1) if results else 0.0
     avg_score = round(sum(r.score_pct for r in results) / len(results), 1) if results else 0.0
 
+    # With a specialty set, a paper's score and pass are about the whole mixed
+    # paper, not this specialty: withheld, and accuracy on its answers stands
+    # in their place — overall and per assessment.
+    spec_acc = None
+    spec_by_assessment: Dict[int, List[int]] = {}
+    if f.specialty:
+        overall_pass_rate = avg_score = None
+        spec_of, _t, sub_ids = _build_response_meta(db, f)
+        c = t = 0
+        for resp in (db.query(AssessmentResponse)
+                     .filter(AssessmentResponse.session_id.in_(sub_ids or [-1])).all()):
+            if not answered(resp) or not f.keeps(spec_of(resp)):
+                continue
+            ok = int(bool(effective_correct(resp)))
+            c, t = c + ok, t + 1
+            pa = spec_by_assessment.setdefault(sess_assessment.get(resp.session_id), [0, 0])
+            pa[0] += ok
+            pa[1] += 1
+        spec_acc = {"correct": c, "total": t, "accuracy_pct": round(c / t * 100, 1) if t else None}
+
     # Completion rate — submitted out of every session issued in this window,
     # which now includes the lapsed ones as their own status rather than as
     # perpetual "pending".
@@ -248,6 +335,8 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
                     specialty_counts[sp] = specialty_counts.get(sp, 0) + 1
 
     top_specialties = sorted(specialty_counts.items(), key=lambda x: -x[1])[:3]
+    if f.specialty:
+        top_specialties = []     # one specialty is selected; nothing to rank
 
     # Per-assessment pass rates for bar chart (last 10 assessments with results
     # IN THIS WINDOW — an unscoped list would chart papers the rest of the page
@@ -281,12 +370,18 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
         if not a_results:      # belt and braces; the query already excludes these
             continue
         a_passed = sum(1 for r in a_results if r.score_pct >= marks.get(a.id, DEFAULT_PASS_THRESHOLD))
-        per_assessment.append({
+        row = {
             "assessment_id": a.id,
             "assessment_name": a.assessment_name,
             "pass_rate": round(a_passed / len(a_results) * 100, 1),
             "submitted_count": len(a_results),
-        })
+        }
+        if f.specialty:
+            c, t = spec_by_assessment.get(a.id, [0, 0])
+            if not t:
+                continue
+            row.update(pass_rate=None, correct=c, total=t, accuracy_pct=round(c / t * 100, 1))
+        per_assessment.append(row)
 
     # Unique coders assessed
     unique_coders = len({coder_key(s) for s in submitted_sessions})
@@ -310,6 +405,8 @@ def analytics_overview(db: Session = Depends(get_db), f: AFilters = Depends(filt
         "auto_submit_rate": auto_submit_rate,
         "top_specialties": [{"specialty": s, "count": c} for s, c in top_specialties],
         "per_assessment_pass_rates": per_assessment,
+        "specialty": f.specialty,
+        "specialty_accuracy": spec_acc,
     }
 
 
@@ -845,8 +942,12 @@ def _build_response_meta(db: Session, f: Optional[AFilters] = None) -> tuple:
 
 @router.get("/analytics/by-specialty")
 def analytics_by_specialty(db: Session = Depends(get_db), f: AFilters = Depends(filters)):
-    """Aggregate accuracy and volume metrics grouped by specialty across all assessments."""
-    spec_of, _topic_of, submitted_session_ids = _build_response_meta(db, f)
+    """Aggregate accuracy and volume metrics grouped by specialty across all assessments.
+
+    The specialty filter does not narrow this tab: it IS the per-specialty
+    view, so every specialty stays listed and the screen marks the selected
+    one. It also feeds the filter's own list of specialties."""
+    spec_of, _topic_of, submitted_session_ids = _build_response_meta(db, f.without_specialty())
 
     if not submitted_session_ids:
         return {"specialties": []}
@@ -927,8 +1028,10 @@ def analytics_by_topic(db: Session = Depends(get_db), f: AFilters = Depends(filt
     for resp in responses:
         if not answered(resp):
             continue
-        tp = topic_of(resp)
         sp = spec_of(resp)
+        if not f.keeps(sp):
+            continue
+        tp = topic_of(resp)
         if tp not in topic_map:
             topic_map[tp] = {"correct": 0, "total": 0, "coders": set(), "specialties": set()}
         topic_map[tp]["total"] += 1
@@ -965,7 +1068,7 @@ def analytics_by_topic(db: Session = Depends(get_db), f: AFilters = Depends(filt
 
 
 @router.get("/analytics/by-batch")
-def analytics_by_batch(db: Session = Depends(get_db)):
+def analytics_by_batch(db: Session = Depends(get_db), specialty: Optional[str] = None):
     """
     Every batch, with its assessments and their scores.
 
@@ -975,8 +1078,16 @@ def analytics_by_batch(db: Session = Depends(get_db)):
     from, and the comment there still explains why: fine on a few hundred rows
     and fatal on a year of them. Only SUBMITTED sessions with a result can
     contribute a score, so only those are fetched.
+
+    With `specialty`, only batches and assessments whose papers carried it are
+    listed, and score and pass rate are withheld — they belong to the whole
+    mixed paper. Its accuracy is in the batch's own drill-down.
     """
+    specialty = (specialty or "").strip() or None
     assessments = db.query(GeneratedAssessment).order_by(GeneratedAssessment.generated_at.desc()).all()
+    if specialty:
+        carrying = assessments_carrying(db, specialty)
+        assessments = [a for a in assessments if a.id in carrying]
 
     # One pass over the rows that can actually contribute, keyed by assessment.
     rows = (db.query(AssessmentSession, AssessmentResult)
@@ -1040,6 +1151,8 @@ def analytics_by_batch(db: Session = Depends(get_db)):
 
         a_pass_rate = round(sum(a_passes) / len(a_passes) * 100, 1) if a_passes else None
         a_avg = round(sum(a_scores) / len(a_scores), 1) if a_scores else None
+        if specialty:
+            a_pass_rate = a_avg = None
         batch_map[bkey]["all_scores"].extend(a_scores)
         batch_map[bkey].setdefault("all_passes", []).extend(a_passes)
         batch_map[bkey]["assessments"].append({
@@ -1072,22 +1185,32 @@ def analytics_by_batch(db: Session = Depends(get_db)):
             "expired_count": d["expired"],
             "completion_rate": round(submitted / issued_count * 100, 1)
             if issued_count else None,
-            "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
+            "avg_score": (round(sum(scores) / len(scores), 1) if scores else None) if not specialty else None,
             "pass_rate": (round(sum(d.get("all_passes", [])) / len(d["all_passes"]) * 100, 1)
-                          if d.get("all_passes") else None),
+                          if d.get("all_passes") and not specialty else None),
             "assessments": d["assessments"],
         })
 
     batches.sort(key=lambda b: b["batch_key"] == "__ungrouped__")  # null batch last
-    return {"batches": batches}
+    return {"batches": batches, "specialty": specialty}
 
 
 @router.get("/analytics/batch-drill")
 def analytics_batch_drill(
     batch_name: Optional[str] = Query(default=None),
     batch_key: Optional[str] = Query(default=None),
+    specialty: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    """
+    One batch: TNI, coder x topic matrix, scores.
+
+    With `specialty`, only the papers carrying it and only its answers count;
+    a paper's score and pass belong to the whole mixed paper, so pass rate and
+    average score are withheld and each coder's figures become their accuracy
+    on that specialty's answers, first paper to latest (`score_basis`).
+    """
+    specialty = (specialty or "").strip() or None
     if batch_key == "__ungrouped__" or (batch_key is None and batch_name == "Ungrouped"):
         assessments = db.query(GeneratedAssessment).filter(
             GeneratedAssessment.batch_name.is_(None)).all()
@@ -1110,6 +1233,10 @@ def analytics_batch_drill(
         AssessmentSession.assessment_id.in_(assessment_ids),
         AssessmentSession.status == "submitted"
     ).order_by(AssessmentSession.submitted_at.asc()).all()
+    if specialty:
+        keep = set(sessions_carrying(
+            db, [(s.id, s.student_slot_id, s.assessment_id) for s in sessions], specialty))
+        sessions = [s for s in sessions if s.id in keep]
 
     session_ids = [s.id for s in sessions]
     responses = db.query(AssessmentResponse).filter(AssessmentResponse.session_id.in_(session_ids)).all()
@@ -1134,6 +1261,9 @@ def analytics_batch_drill(
             if qid and key not in qid_topic:
                 qid_topic[key] = q.get("topic", "") or "Unknown"
                 qid_specialty[key] = q.get("specialty", "") or "Unknown"
+    if specialty:
+        # Only this specialty's questions: its topics, its answers.
+        qid_topic = {k: v for k, v in qid_topic.items() if qid_specialty.get(k) == specialty}
 
     canon = canonical_topics(qid_topic.values())
     qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
@@ -1144,6 +1274,9 @@ def analytics_batch_drill(
     coder_sessions: Dict[str, List] = {}
 
     session_map = {s.id: s for s in sessions}
+    # Per session, correct/total on the answers counted — under a specialty,
+    # that specialty's accuracy is what stands in for the paper's score.
+    spec_by_session: Dict[int, List[int]] = {}
     for resp in responses:
         if not answered(resp):
             continue
@@ -1154,20 +1287,34 @@ def analytics_batch_drill(
         # coder_key is the employee id where there is one, so it identifies but
         # does not NAME. Carry the readable label alongside, or the matrix shows
         # a column of bare ids nobody can match to a person.
+        qk = _qkey(s.assessment_id, resp.question_id)
+        if specialty and qk not in qid_topic:
+            continue
         coder_label.setdefault(coder, {"coder_name": s.coder_name, "employee_id": s.employee_id})
-        topic = qid_topic.get(_qkey(s.assessment_id, resp.question_id), "Unknown")
+        topic = qid_topic.get(qk, "Unknown")
         coder_topic.setdefault(coder, {}).setdefault(topic, {"correct": 0, "total": 0})
         coder_topic[coder][topic]["total"] += 1
-        if effective_correct(resp):
+        ok = bool(effective_correct(resp))
+        if ok:
             coder_topic[coder][topic]["correct"] += 1
+        sa = spec_by_session.setdefault(s.id, [0, 0])
+        sa[0] += int(ok)
+        sa[1] += 1
 
     for s in sessions:
         r = result_map.get(s.id)
+        if specialty:
+            c, t = spec_by_session.get(s.id, [0, 0])
+            if not (r and t):
+                continue
+            pct = c / t * 100
+        else:
+            pct = r.score_pct if r else None
         if r:
             coder_label.setdefault(coder_key(s),
                                    {"coder_name": s.coder_name, "employee_id": s.employee_id})
             coder_sessions.setdefault(coder_key(s), []).append({
-                "score_pct": r.score_pct,
+                "score_pct": pct,
                 "submitted_at": r.submitted_at,
                 "assessment_name": next((a.assessment_name for a in assessments if a.id == s.assessment_id), ""),
             })
@@ -1229,7 +1376,7 @@ def analytics_batch_drill(
     # The TNI bands topics on the RAG bands (85 / 75) and tags those resting on
     # too few answers as limited. weak/strong come from it so the boxes, the
     # PDF and the TNI agree; limited topics sort after the ones to act on.
-    tni = build_tni(db, assessments)
+    tni = build_tni(db, assessments, specialty=specialty)
     tni_by_key = {t["topic_key"]: t for t in tni["topics"]}
     for t in topic_summary:
         bt = tni_by_key.get(topic_key(t["topic"])) or {}
@@ -1245,6 +1392,13 @@ def analytics_batch_drill(
     topic_marks = _thresholds(db)
     all_passes = [result_map[s.id].score_pct >= topic_marks.get(s.assessment_id, DEFAULT_PASS_THRESHOLD)
                   for s in sessions if s.id in result_map]
+    spec_acc = None
+    if specialty:
+        # Whole-paper figures say nothing about one specialty: withheld.
+        all_scores, all_passes = [], []
+        c = sum(v[0] for v in spec_by_session.values())
+        t = sum(v[1] for v in spec_by_session.values())
+        spec_acc = {"correct": c, "total": t, "accuracy_pct": round(c / t * 100, 1) if t else None}
 
     return {
         "batch_name": out_name,
@@ -1267,12 +1421,16 @@ def analytics_batch_drill(
         "amber_at": AMBER_AT,
         "tni": tni,
         "assessments": [{"id": a.id, "name": a.assessment_name, "generated_at": a.generated_at.isoformat() if a.generated_at else None} for a in assessments],
+        "specialty": specialty,
+        "specialty_accuracy": spec_acc,
+        # What a coder row's latest/first/delta are measured in.
+        "score_basis": "specialty_accuracy" if specialty else "paper_score",
     }
 
 
 @router.get("/analytics/batch-drill/{batch_name}")
 def analytics_batch_drill_legacy(batch_name: str, db: Session = Depends(get_db)):
-    return analytics_batch_drill(batch_name=batch_name, batch_key=None, db=db)
+    return analytics_batch_drill(batch_name=batch_name, batch_key=None, specialty=None, db=db)
 
 
 @router.get("/analytics/coder-matrix.xlsx")
@@ -1302,6 +1460,7 @@ def coder_matrix_export(db: Session = Depends(get_db), f: AFilters = Depends(fil
         "Coder Matrix", "Coder",
         [{"key": sp, "label": sp, "sub": None} for sp in specialties],
         rows,
+        overall=not f.specialty,
     )
     return StreamingResponse(
         io.BytesIO(payload),
@@ -1348,11 +1507,12 @@ def assessment_coder_report_pdf(
 def assessment_batch_report_pdf(
     batch_name: str,
     batch_key: Optional[str] = None,
+    specialty: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     from fastapi.responses import StreamingResponse
     import io
-    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
+    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, specialty=specialty, db=db)
     from services.pdf_report_service import generate_assessment_batch_report_pdf
     pdf_bytes = generate_assessment_batch_report_pdf(data)
     safe_name = batch_name.replace(" ", "_")
@@ -1367,13 +1527,14 @@ def assessment_batch_report_pdf(
 def assessment_batch_tni_xlsx(
     batch_name: str,
     batch_key: Optional[str] = None,
+    specialty: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     """The batch TNI as a workbook: topics, questions, per-coder actions and progress."""
     from fastapi.responses import StreamingResponse
     import io
     from services.assessment_tni_export import tni_workbook
-    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
+    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, specialty=specialty, db=db)
     payload = tni_workbook(data)
     safe_name = batch_name.replace(" ", "_")
     return StreamingResponse(
@@ -1524,6 +1685,8 @@ def analytics_question_signals(
             continue
         qid = r.question_id
         key = _question_signal_key(session_assessment.get(r.session_id), qid)
+        if f.specialty and not f.keeps(meta.get(key, {}).get("specialty")):
+            continue
         d = stats.setdefault(key, {"question_id": qid, "attempts": 0, "correct": 0, "blank": 0,
                                    "options": {}, "coders": set()})
         d["attempts"] += 1
@@ -1633,9 +1796,11 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
         s = session_map.get(resp.session_id)
         if not s:
             continue
+        sp = spec_of(resp)
+        if not f.keeps(sp):
+            continue
         key = coder_key(s)
         coder_label.setdefault(key, {"coder_name": s.coder_name, "employee_id": s.employee_id})
-        sp = spec_of(resp)
         coder_spec.setdefault(key, {}).setdefault(sp, {"correct": 0, "total": 0})
         coder_spec[key][sp]["total"] += 1
         if effective_correct(resp):
@@ -1664,7 +1829,9 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
                 {"correct": d["correct"], "total": d["total"]} if d and d["total"] else None
             )
         scores = coder_overall.get(coder, [])
-        row["avg_score"] = round(sum(scores) / len(scores), 1) if scores else None
+        # A paper's score is about the whole mixed paper — withheld under a
+        # specialty, where the one column is the figure that applies.
+        row["avg_score"] = (round(sum(scores) / len(scores), 1) if scores else None) if not f.specialty else None
         row["assessments_taken"] = len(scores)
         gaps = [
             {"specialty": sp, "accuracy_pct": acc, "correct": row["specialty_counts"][sp]["correct"],
@@ -1677,10 +1844,15 @@ def analytics_coder_matrix(db: Session = Depends(get_db), f: AFilters = Depends(
         row["weakest_specialty"] = gaps[0] if gaps else None
         coders.append(row)
 
-    coders.sort(key=lambda x: (-(x["gap_count"] or 0), x["avg_score"] if x["avg_score"] is not None else 999))
+    if f.specialty:
+        coders.sort(key=lambda x: (x["specialties"].get(f.specialty) if x["specialties"].get(f.specialty)
+                                   is not None else 999, (x["coder_name"] or "").casefold()))
+    else:
+        coders.sort(key=lambda x: (-(x["gap_count"] or 0), x["avg_score"] if x["avg_score"] is not None else 999))
     return {
         "coders": coders,
         "specialties": all_specialties,
+        "specialty": f.specialty,
         # The bar the UI should mark "below threshold" against.
         "default_pass_threshold": DEFAULT_PASS_THRESHOLD,
     }

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { X } from 'lucide-react'
-import { getAssessmentAnalyticsByBatch } from '../../../api'
+import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBySpecialty } from '../../../api'
 import type { AFilters } from '../../../api'
 
 const PRESETS: { label: string; days: number | null }[] = [
@@ -23,24 +23,35 @@ function daysAgo(n: number): string {
  * returns nothing still leaves the trainer a way back — a control placed
  * inside the region its own value can empty is how a filter becomes a trap.
  *
- * There is no specialty filter here on purpose: a paper carries a specialty
- * MIX, so "this is an IP-DRG assessment" is not a fact about a session. The
- * By Specialty and By Topic tabs answer that at the level where it is well
- * defined — the individual response.
+ * Specialty works on ANSWERS, because a paper carries a specialty mix: only
+ * that specialty's answers count toward any accuracy, and a paper's score and
+ * pass rate — which belong to the whole paper — are withheld (the server
+ * returns them empty). Its options are the specialties that have answers, so
+ * the list cannot drift from the enum the way a hardcoded one would.
+ *
+ * `specialtyOnly` is the Batches tab, which lists every batch whatever the
+ * period, so only the specialty applies there.
  */
-export function FilterBar({ value, onChange }: {
+export function FilterBar({ value, onChange, specialtyOnly = false }: {
   value: AFilters
   onChange: (f: AFilters) => void
+  specialtyOnly?: boolean
 }) {
   const [batches, setBatches] = useState<string[]>([])
+  const [specialties, setSpecialties] = useState<string[]>([])
 
   useEffect(() => {
     getAssessmentAnalyticsByBatch()
       .then((d: any) => setBatches((d.batches || []).map((b: any) => b.batch_name).filter(Boolean)))
       .catch(() => {})   // the filter still works without the batch list
+    getAssessmentAnalyticsBySpecialty({})
+      .then((d: any) => setSpecialties((d.specialties || []).map((x: any) => x.specialty).filter(Boolean).sort()))
+      .catch(() => {})
   }, [])
 
-  const active = !!(value.dateFrom || value.dateTo || value.batchName)
+  const active = specialtyOnly
+    ? !!value.specialty
+    : !!(value.dateFrom || value.dateTo || value.batchName || value.specialty)
   // A preset owns BOTH ends of the range. Matching on dateFrom alone left
   // "30 days" lit after someone typed a custom end date, so the chip and the
   // data disagreed.
@@ -59,6 +70,7 @@ export function FilterBar({ value, onChange }: {
       WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.6)',
       borderRadius: 12, padding: '10px 14px', marginBottom: 18,
     }}>
+      {!specialtyOnly && <>
       <span style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.4 }}>
         Period
       </span>
@@ -99,9 +111,26 @@ export function FilterBar({ value, onChange }: {
           {batches.map(b => <option key={b} value={b}>{b}</option>)}
         </select>
       )}
+      </>}
+
+      {(specialties.length > 0 || value.specialty) && (
+        <select value={value.specialty || ''}
+          onChange={e => set({ specialty: e.target.value || undefined })}
+          title="Counts only this specialty's answers. Pass rate and paper scores belong to the whole paper, so they are hidden while one is picked."
+          style={{ ...inputStyle, minWidth: 150, ...(value.specialty ? { border: '1px solid #7c3aed', color: '#7c3aed', fontWeight: 700 } : {}) }}>
+          <option value="">All specialties</option>
+          {[...new Set([...specialties, ...(value.specialty ? [value.specialty] : [])])].map(sp =>
+            <option key={sp} value={sp}>{sp}</option>)}
+        </select>
+      )}
+      {value.specialty && (
+        <span style={{ fontSize: 11, color: '#6b7280' }}>
+          {value.specialty} answers only · pass rate and paper scores hidden
+        </span>
+      )}
 
       {active && (
-        <button onClick={() => onChange({})}
+        <button onClick={() => onChange(specialtyOnly ? { ...value, specialty: undefined } : {})}
           style={{
             display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto',
             padding: '5px 10px', borderRadius: 8, border: '1px solid #e5e7eb',

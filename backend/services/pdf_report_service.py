@@ -7,6 +7,7 @@ the top of each report so a leadership reader gets the headline in one glance.
 import io
 from datetime import datetime
 from typing import Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -1277,7 +1278,8 @@ def _batch_tni_section(elements, tni: dict):
     from xml.sax.saxutils import escape
     topics = tni.get("topics") or []
     ev = tni.get("evidence") or {}
-    _section_heading(elements, "Training Need Identification")
+    _section_heading(elements, "Training Need Identification"
+                     + (f" — {tni['specialty']}" if tni.get("specialty") else ""))
     elements.append(Paragraph(
         f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
         f"{AMBER_AT:g}%, from this batch's answers only. A topic with fewer than {ev.get('min_answers', 5)} answers or "
@@ -1384,16 +1386,67 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
     # target the verdict above is judged on. Two different questions.
     pass_threshold = data.get("default_pass_threshold") or 90
 
+    specialty = data.get("specialty")
     _header(elements, "Batch Performance Report", [
-        f"Batch: {batch_name}  |  {assessment_count} Assessments  |  {total_coders} Coders",
+        f"Batch: {batch_name}  |  {assessment_count} Assessments  |  {total_coders} Coders"
+        + (f"  |  Specialty: {specialty}" if specialty else ""),
     ])
 
-    if pass_rate >= rate_target:
+    if specialty:
+        # A specialty view: pass rate and paper score are about the whole mixed
+        # paper, so the verdict is that specialty's accuracy on the topic bands.
+        from services.assessment_tni import GREEN_AT, AMBER_AT, rag
+        sa = data.get("specialty_accuracy") or {}
+        acc = sa.get("accuracy_pct")
+        band = rag(acc)
+        headline, color, bg, border = {
+            "green": ("STRONG", GREEN, GREEN_BG, GREEN_BORDER),
+            "amber": ("WATCH", AMBER, AMBER_BG, AMBER_BORDER),
+            "red": ("NEEDS TRAINING", RED, RED_BG, RED_BORDER),
+        }.get(band, ("NO ANSWERS", GRAY, GREEN_BG, GREEN_BORDER))
+        detail = (f"{specialty}: {acc}% correct — {sa.get('correct', 0)} of {sa.get('total', 0)} answers on "
+                  f"{specialty} questions, against the topic bands (green {GREEN_AT:g}%+, amber {AMBER_AT:g}%+). "
+                  f"Pass rate and paper score are whole-paper figures and are not shown for one specialty."
+                  if acc is not None else f"No {specialty} questions were answered in this batch.")
+        elements.append(_verdict_box(headline, detail, color, bg, border))
+        elements.append(Spacer(1, 12))
+        elements.append(_stat_row([
+            (str(assessment_count), "Assessments"), (str(total_coders), "Coders"),
+            (str(submitted_count), "Submitted"),
+            (f"{acc}%" if acc is not None else "NA", f"{specialty} accuracy"),
+            (f"{sa.get('correct', 0)}/{sa.get('total', 0)}", "Answers correct"),
+        ]))
+        elements.append(Spacer(1, 12))
+        _batch_tni_section(elements, data.get("tni") or {})
+        coder_rows = data.get("coder_rows") or []
+        if coder_rows:
+            _section_heading(elements, f"Coder Accuracy on {specialty}")
+            rows = []
+            for c in sorted(coder_rows, key=lambda c: (c.get("latest_score") is None, c.get("latest_score") or 0)):
+                d = c.get("delta")
+                rows.append([
+                    Paragraph(_xml_escape(c.get("coder_name") or "—"), NORMAL),
+                    _rag_cell(c.get("latest_score")),
+                    Paragraph("—" if d is None else (f"+{d}" if d > 0 else str(d)), NORMAL),
+                    Paragraph(str(c.get("assessment_count", 0)), NORMAL),
+                ])
+            elements.append(_data_table(["Coder", "Latest paper", "Change from first", "Papers"],
+                                        rows, [3, 1.2, 1.2, 1]))
+            elements.append(Paragraph(
+                f"Accuracy on {specialty} questions only, per paper; change is first paper to latest.", SMALL_GRAY))
+            elements.append(Spacer(1, 12))
+    elif pass_rate >= rate_target:
         headline, color, bg, border = "STRONG BATCH", GREEN, GREEN_BG, GREEN_BORDER
     elif pass_rate >= acceptable_floor:
         headline, color, bg, border = "ACCEPTABLE", AMBER, AMBER_BG, AMBER_BORDER
     else:
         headline, color, bg, border = "BELOW TARGET", RED, RED_BG, RED_BORDER
+
+    if specialty:
+        _batch_assessment_list(elements, data)
+        _footer_note(elements)
+        doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
+        return buf.getvalue()
 
     detail = (f"{pass_rate}% pass rate across {submitted_count} submissions, against a "
               f"{rate_target:g}% target. Average score: {avg_score}%.")
@@ -1439,6 +1492,14 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
         elements.append(_data_table(["Coder", "Score", "Delta Change", "Assessments"], cr_rows, [3, 1.2, 1, 1]))
         elements.append(Spacer(1, 12))
 
+    _batch_assessment_list(elements, data)
+
+    _footer_note(elements)
+    doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
+    return buf.getvalue()
+
+
+def _batch_assessment_list(elements, data: dict):
     assessments = data.get("assessments") or []
     if assessments:
         _section_heading(elements, "Assessments in Batch")
@@ -1450,7 +1511,3 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
             for a in assessments
         ]
         elements.append(_data_table(["Assessment", "Date"], a_rows, [3, 1]))
-
-    _footer_note(elements)
-    doc.build(elements, onFirstPage=_draw_background, onLaterPages=_draw_background)
-    return buf.getvalue()

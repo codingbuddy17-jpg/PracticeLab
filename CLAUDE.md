@@ -435,6 +435,20 @@ suspect question. It uses only existing fields — no new question layers, at th
 user's request. The per-coder action list is trainer only; nothing from it is
 sent to a coder. Insight sentences must state the count they rest on.
 
+**Assessment analytics filter by specialty on ANSWERS, never on a paper's
+score** (user, 2026-12). A paper carries a specialty mix, so `AFilters.specialty`
+keeps only sessions whose own paper carried it (`sessions_carrying`) and only
+its answers (`f.keeps(spec)`) in every accuracy. Pass rate, average score and
+a coder's paper score are whole-paper figures: under a specialty the server
+returns them as None and the screens, the batch PDF and the matrix export
+hide them, putting that specialty's accuracy (topic bands) in their place.
+By Specialty is never narrowed by its own filter — it marks the pick. The
+Batches tab takes the specialty alone (list, drill, TNI via
+`build_tni(specialty=)`, batch PDF, TNI workbook); Coder History, the
+single-paper drill-down and the per-coder PDFs/ZIP stay whole-paper. A new
+analytics endpoint taking `AFilters` must apply `f.keeps` to its answers;
+`tests/test_assessment_specialty_filter.py` holds each reader to it.
+
 ## Reference code sets are loaded by hand
 
 `scripts/ingest_code_sets.py --write` loads ICD-10-CM, ICD-10-PCS, HCPCS

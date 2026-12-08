@@ -33,7 +33,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
   const [search, setSearch] = useState('')
   const [minAttempts, setMinAttempts] = useState(5)
   const [topic, setTopic] = useState('')
-  const [specialty, setSpecialty] = useState('')
 
   useEffect(() => {
     setLoading(true)
@@ -50,7 +49,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
   const all: any[] = data?.questions || []
   const summary = data?.summary || {}
   const topics = useMemo(() => Array.from(new Set(all.map((row: any) => row.topic || 'Unknown'))).sort(), [all])
-  const specialties = useMemo(() => Array.from(new Set(all.map((row: any) => row.specialty || 'Unknown'))).sort(), [all])
 
   // Below every hook this component owns. usePagination lives in QuestionList,
   // a separate component with its own hook order, so it is unaffected.
@@ -62,7 +60,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
   const questions = all.filter((row: any) => {
     if (signal && row.signal !== signal) return false
     if (topic && (row.topic || 'Unknown') !== topic) return false
-    if (specialty && (row.specialty || 'Unknown') !== specialty) return false
     if (q && !`${row.question_text} ${row.topic} ${row.question_id}`.toLowerCase().includes(q)) return false
     return true
   })
@@ -89,11 +86,6 @@ export function QuestionSignalsTab({ filters = NO_FILTERS }: { filters?: AFilter
         <select value={minAttempts} onChange={e => setMinAttempts(Number(e.target.value))}
           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
           {[3, 5, 10, 20, 50].map(n => <option key={n} value={n}>Min {n} attempts</option>)}
-        </select>
-        <select value={specialty} onChange={e => setSpecialty(e.target.value)}
-          style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 180 }}>
-          <option value="">All specialties</option>
-          {specialties.map(sp => <option key={sp} value={sp}>{sp}</option>)}
         </select>
         <select value={topic} onChange={e => setTopic(e.target.value)}
           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff', maxWidth: 220 }}>

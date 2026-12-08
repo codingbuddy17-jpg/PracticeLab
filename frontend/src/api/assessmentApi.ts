@@ -378,6 +378,8 @@ export interface AFilters {
   dateFrom?: string
   dateTo?: string
   batchName?: string
+  /** Counts only this specialty's answers; whole-paper scores are withheld. */
+  specialty?: string
 }
 
 /** AFilters -> query params, omitting anything unset. */
@@ -386,6 +388,7 @@ export function afp(f: AFilters = {}) {
     ...(f.dateFrom ? { date_from: f.dateFrom } : {}),
     ...(f.dateTo ? { date_to: f.dateTo } : {}),
     ...(f.batchName ? { batch_name: f.batchName } : {}),
+    ...(f.specialty ? { specialty: f.specialty } : {}),
   }
 }
 
@@ -467,14 +470,16 @@ export async function getAssessmentAnalyticsByTopic(f: AFilters = {}) {
   return data
 }
 
-export async function getAssessmentAnalyticsByBatch() {
-  const { data } = await api.get('/assessment/analytics/by-batch')
+export async function getAssessmentAnalyticsByBatch(specialty?: string) {
+  const { data } = await api.get('/assessment/analytics/by-batch', {
+    params: { specialty: specialty || undefined },
+  })
   return data
 }
 
-export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string) {
+export async function getAssessmentAnalyticsBatchDrill(batchName: string, batchKey?: string, specialty?: string) {
   const { data } = await api.get('/assessment/analytics/batch-drill', {
-    params: { batch_name: batchName, batch_key: batchKey || undefined },
+    params: { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
   })
   return data
 }
@@ -514,7 +519,7 @@ export async function overrideAssessmentAnswer(
 
 export function downloadAssessmentCoderMatrixXlsx(f: AFilters = {}) {
   return downloadFile('/assessment/analytics/coder-matrix.xlsx',
-                      'Assessment_Coder_Matrix.xlsx', afp(f))
+                      `Assessment_Coder_Matrix${specSuffix(f.specialty)}.xlsx`, afp(f))
 }
 
 export function downloadAssessmentCoderReport(
@@ -539,19 +544,24 @@ export function downloadAssessmentCoderReport(
   )
 }
 
-export function downloadAssessmentBatchReport(batchName: string, batchKey?: string) {
+/** File-name part for a specialty-scoped download, so it cannot pass for the whole batch. */
+function specSuffix(specialty?: string) {
+  return specialty ? `_${specialty.replace(/[^A-Za-z0-9]+/g, '')}` : ''
+}
+
+export function downloadAssessmentBatchReport(batchName: string, batchKey?: string, specialty?: string) {
   return downloadFile(
     '/assessment/analytics/batch-report.pdf',
-    `${batchName.replace(/\s+/g, '_')}_Batch_Report.pdf`,
-    { batch_name: batchName, batch_key: batchKey || undefined },
+    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_Batch_Report.pdf`,
+    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
   )
 }
 
-export function downloadAssessmentBatchTni(batchName: string, batchKey?: string) {
+export function downloadAssessmentBatchTni(batchName: string, batchKey?: string, specialty?: string) {
   return downloadFile(
     '/assessment/analytics/batch-tni.xlsx',
-    `${batchName.replace(/\s+/g, '_')}_TNI.xlsx`,
-    { batch_name: batchName, batch_key: batchKey || undefined },
+    `${batchName.replace(/\s+/g, '_')}${specSuffix(specialty)}_TNI.xlsx`,
+    { batch_name: batchName, batch_key: batchKey || undefined, specialty: specialty || undefined },
   )
 }
 

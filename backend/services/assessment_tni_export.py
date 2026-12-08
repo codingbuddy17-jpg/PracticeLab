@@ -58,6 +58,10 @@ def _wrap(ws, cols):
 def tni_workbook(drill: dict) -> bytes:
     tni = drill["tni"]
     name = drill.get("batch_name") or "Batch"
+    if drill.get("specialty"):
+        # Every sheet title carries it, so a filtered workbook cannot be read
+        # as the whole batch.
+        name = f"{name} — {drill['specialty']} only"
     bands_note = (f"RAG: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below {AMBER_AT:g}%. "
                   f"Every answered topic is banded from this batch's answers; one with fewer than "
                   f"{tni['evidence']['min_answers']} answers or {tni['evidence']['min_questions']} questions is "

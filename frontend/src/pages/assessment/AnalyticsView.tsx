@@ -17,7 +17,9 @@ type AnalyticsTab = 'overview' | 'drill' | 'coder' | 'specialty' | 'topic' | 'ba
  * Tabs that read the shared window. The others answer a question the window
  * does not apply to — Batch Analysis IS the batch view, and the drill and coder
  * tabs are already scoped to one paper or one person — so showing the bar there
- * would imply a filter that does nothing.
+ * would imply a filter that does nothing. Batches takes the specialty alone
+ * (it lists every batch whatever the period); the drill and coder tabs show a
+ * person's or a paper's own results, which are whole-paper by nature.
  */
 const FILTERED: AnalyticsTab[] = ['overview', 'specialty', 'topic', 'matrix', 'questions']
 
@@ -101,9 +103,10 @@ export function AnalyticsView() {
       {/* Above the tab content, never inside it: a filter that empties the view
           must not take its own control down with it. */}
       {FILTERED.includes(tab) && <FilterBar value={filters} onChange={setFilters} />}
+      {tab === 'batch' && <FilterBar value={filters} onChange={setFilters} specialtyOnly />}
 
       {tab === 'overview' && <OverviewTab filters={filters} />}
-      {tab === 'batch' && <BatchAnalysisTab />}
+      {tab === 'batch' && <BatchAnalysisTab specialty={filters.specialty} />}
       {tab === 'drill' && <AssessmentDrillTab />}
       {tab === 'specialty' && <BySpecialtyTab filters={filters} />}
       {tab === 'topic' && <ByTopicTab filters={filters} />}

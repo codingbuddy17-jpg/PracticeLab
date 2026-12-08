@@ -32,8 +32,17 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
     data.total_responses ? Math.round((data.total_correct / data.total_responses) * 1000) / 10 : null
   )
 
+  // This tab IS the per-specialty view: a picked specialty is marked, never
+  // filtered away, so it can still be read against the others.
+  const picked = filters.specialty
+
   return (
     <div>
+      {picked && (
+        <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 12 }}>
+          Every specialty stays listed here; {picked} is highlighted.
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
         <KpiCard label="Specialties Covered" value={String(specialties.length)} icon={<Layers size={14} />} />
         <KpiCard label="Best Specialty" value={fmt(best?.accuracy_pct)} color={scoreColor(best?.accuracy_pct)} icon={<Award size={14} />} sub={`${best?.specialty || '—'} · ${best?.correct ?? 0}/${best?.total_responses ?? 0}`} />
@@ -50,7 +59,8 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
             <Tooltip formatter={(v: any) => [`${v}%`, 'Accuracy']} />
             <Bar dataKey="accuracy_pct" radius={[0, 4, 4, 0]}>
               {(ranked as any[]).map((entry: any, i: number) => (
-                <Cell key={i} fill={scoreColor(entry.accuracy_pct)} />
+                <Cell key={i} fill={scoreColor(entry.accuracy_pct)}
+                  fillOpacity={picked && entry.specialty !== picked ? 0.35 : 1} />
               ))}
             </Bar>
           </BarChart>
@@ -69,7 +79,7 @@ export function BySpecialtyTab({ filters = NO_FILTERS }: { filters?: AFilters })
             </thead>
             <tbody>
               {specialties.map((s: any, i: number) => (
-                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
+                <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', background: s.specialty === picked ? 'rgba(124,58,237,0.07)' : undefined }}>
                   <td style={{ padding: '10px 14px', fontWeight: 700, color: '#111' }}>{s.specialty}</td>
                   <td style={{ padding: '10px 14px', fontWeight: 800, color: scoreColor(s.accuracy_pct), fontSize: 15 }}>{s.accuracy_pct != null ? `${s.accuracy_pct}%` : '—'}</td>
                   <td style={{ padding: '10px 14px', color: '#6b7280' }}>{s.correct} / {s.total_responses}</td>

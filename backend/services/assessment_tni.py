@@ -206,9 +206,13 @@ def chart_matches(db: Session, topic_labels: List[str]) -> Dict[str, dict]:
 
 # ── the build ───────────────────────────────────────────────────────────────
 
-def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
+def build_tni(db: Session, assessments: list, with_charts: bool = True,
+              specialty: Optional[str] = None) -> dict:
     """
     Everything the TNI shows for one batch (a list of Assessment rows).
+
+    With `specialty`, only questions of that specialty are read, so every
+    topic, question, coder action and progress cell is about it alone.
 
     Counting follows the module's rules: submitted sessions only, a trainer's
     correction is the verdict, a voided question counts for no one, and an
@@ -255,6 +259,8 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
         for q in paper:
             qid = q.get("question_id")
             if not qid or is_voided(q):
+                continue
+            if specialty and (q.get("specialty") or UNKNOWN) != specialty:
                 continue
             # Label by the commonest spelling across distinct questions (as
             # canonical_topics does), not across answers, so this and the
@@ -496,6 +502,7 @@ def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
 
     counts = Counter(t["band"] for t in topics)
     return {
+        "specialty": specialty,
         "bands": {"green_at": GREEN_AT, "amber_at": AMBER_AT},
         "evidence": {"min_answers": MIN_ANSWERS, "min_questions": MIN_QUESTIONS,
                      "min_coder_answers": MIN_CODER_ANSWERS, "min_cell_answers": MIN_CELL_ANSWERS},

@@ -1035,7 +1035,8 @@ def export_batch_analytics(rows: list) -> bytes:
     return buf.getvalue()
 
 
-def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) -> bytes:
+def export_grid(sheet_title: str, row_header: str, columns: list, rows: list,
+                overall: bool = True) -> bytes:
     """
     A wide grid: one row per entity, one column per column, values in between.
 
@@ -1046,6 +1047,9 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
 
     columns: [{"key": ..., "label": ..., "sub": ...}]
     rows:    [{"label": ..., "sub": ..., "values": {key: value}, "overall": ...}]
+    overall: False leaves the Overall column out, for a view where no overall
+             figure applies (a specialty-filtered matrix: a paper's score is
+             about the whole paper, not one specialty).
     """
     wb = Workbook()
     ws = wb.active
@@ -1058,8 +1062,9 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
         _header(ws, i, 1, label)
         ws.column_dimensions[get_column_letter(i)].width = 16
     overall_col = len(columns) + 2
-    _header(ws, overall_col, 1, "Overall")
-    ws.column_dimensions[get_column_letter(overall_col)].width = 12
+    if overall:
+        _header(ws, overall_col, 1, "Overall")
+        ws.column_dimensions[get_column_letter(overall_col)].width = 12
 
     ws.row_dimensions[1].height = 30
     # Both panes: the row labels and the header must survive scrolling in a
@@ -1078,7 +1083,7 @@ def export_grid(sheet_title: str, row_header: str, columns: list, rows: list) ->
             # nothing, and a 0 would drag any average taken over the column.
             if v is not None:
                 ws.cell(r, i, v)
-        if row.get("overall") is not None:
+        if overall and row.get("overall") is not None:
             ws.cell(r, overall_col, row["overall"])
 
     buf = io.BytesIO()

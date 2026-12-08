@@ -45,19 +45,23 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
   if (!data || rawCoders.length === 0)
     return <EmptyState message="No coder matrix data yet. Submit some assessments first." />
 
+  // With a specialty picked there is one column, and the paper score is a
+  // whole-paper figure the server withholds: score sorts use that column.
+  const picked: string | undefined = data.specialty || undefined
+  const scoreOf = (c: any) => picked ? c.specialties?.[picked] : c.avg_score
   const q = search.trim().toLowerCase()
   const coders: any[] = rawCoders
     .filter((c: any) => {
       if (q && !`${c.coder_name} ${c.employee_id || ''}`.toLowerCase().includes(q)) return false
-      if (belowOnly && !((c.gap_count || 0) > 0 || (c.avg_score != null && c.avg_score < bar))) return false
+      if (belowOnly && !((c.gap_count || 0) > 0 || (scoreOf(c) != null && scoreOf(c) < bar))) return false
       return true
     })
     .sort((a: any, b: any) => {
       if (sortMode === 'name') return String(a.coder_name || '').localeCompare(String(b.coder_name || ''))
       if (sortMode === 'assessments') return (b.assessments_taken || 0) - (a.assessments_taken || 0)
-      if (sortMode === 'score_desc') return (b.avg_score ?? -1) - (a.avg_score ?? -1)
-      if (sortMode === 'score_asc') return (a.avg_score ?? 999) - (b.avg_score ?? 999)
-      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((a.avg_score ?? 999) - (b.avg_score ?? 999))
+      if (sortMode === 'score_desc') return (scoreOf(b) ?? -1) - (scoreOf(a) ?? -1)
+      if (sortMode === 'score_asc') return (scoreOf(a) ?? 999) - (scoreOf(b) ?? 999)
+      return ((b.gap_count || 0) - (a.gap_count || 0)) || ((scoreOf(a) ?? 999) - (scoreOf(b) ?? 999))
     })
 
   const narrowed = coders.length !== rawCoders.length
@@ -107,21 +111,21 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
 
         <select value={sortMode} onChange={e => setSortMode(e.target.value as SortMode)}
           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
-          <option value="gap">Sort by gap count</option>
-          <option value="score_asc">Sort by low score</option>
-          <option value="score_desc">Sort by high score</option>
+          <option value="gap">{picked ? 'Sort by weakest first' : 'Sort by gap count'}</option>
+          <option value="score_asc">{picked ? `Sort by low ${picked} accuracy` : 'Sort by low score'}</option>
+          <option value="score_desc">{picked ? `Sort by high ${picked} accuracy` : 'Sort by high score'}</option>
           <option value="assessments">Sort by assessments</option>
           <option value="name">Sort by coder</option>
         </select>
 
-        <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
+        {!picked && <select value={columnMode} onChange={e => setColumnMode(e.target.value as ColumnMode)}
           style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #e5e7eb', fontSize: 12, color: '#374151', background: '#fff' }}>
           <option value="gaps">Gap specialties</option>
           <option value="all">All specialties</option>
           <option value="selected">Selected specialties</option>
-        </select>
+        </select>}
 
-        {columnMode === 'selected' && (
+        {!picked && columnMode === 'selected' && (
           <select value="" onChange={e => {
               const sp = e.target.value
               if (sp && !selectedSpecialties.includes(sp)) setSelectedSpecialties(prev => [...prev, sp])
@@ -166,13 +170,13 @@ export function CoderMatrixTab({ filters = NO_FILTERS }: { filters?: AFilters })
           ? <EmptyState message={belowOnly && !q
               ? `No coder has a specialty gap below ${bar}%.`
               : `No coder matches “${search}”.`} />
-          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} />}
+          : <MatrixTable coders={coders} specialties={visibleSpecialties} bar={bar} hideScore={!!picked} />}
       </Panel>
     </div>
   )
 }
 
-function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties: string[]; bar: number }) {
+function MatrixTable({ coders, specialties, bar, hideScore }: { coders: any[]; specialties: string[]; bar: number; hideScore: boolean }) {
   const { pageData, Paginator } = usePagination(coders, PAGE_SIZE)
 
   return (
@@ -182,10 +186,12 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
           <thead>
             <tr style={{ borderBottom: '2px solid #e5e7eb' }}>
               <th style={{ textAlign: 'left', padding: '10px 14px', color: '#6b7280', fontWeight: 700, fontSize: 11, whiteSpace: 'nowrap' as const, minWidth: 140 }}>Coder</th>
-              <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>
+              {!hideScore && <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Avg Score</th>}
               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Assessments</th>
+              {!hideScore && <>
               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'center', whiteSpace: 'nowrap' as const }}>Gap Count</th>
               <th style={{ padding: '10px 12px', color: '#6b7280', fontWeight: 700, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap' as const }}>Weakest Specialty</th>
+              </>}
               {specialties.map((sp: string) => (
                 <th key={sp} title={sp} style={{ padding: '10px 10px', color: '#6b7280', fontWeight: 700, fontSize: 10, textAlign: 'center', whiteSpace: 'nowrap' as const }}>
                   <div style={{ maxWidth: 100, overflow: 'hidden', textOverflow: 'ellipsis', margin: '0 auto' }}>{sp}</div>
@@ -210,8 +216,9 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
                     </div>
                   </div>
                 </td>
-                <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>
+                {!hideScore && <td style={{ padding: '8px 12px', textAlign: 'center', fontWeight: 800, fontSize: 14, color: scoreColor(coder.avg_score) }}>{fmt(coder.avg_score)}</td>}
                 <td style={{ padding: '8px 12px', textAlign: 'center', color: '#6b7280', fontWeight: 600 }}>{coder.assessments_taken}</td>
+                {!hideScore && <>
                 <td style={{ padding: '8px 12px', textAlign: 'center', color: (coder.gap_count || 0) > 0 ? '#dc2626' : '#16a34a', fontWeight: 800 }}>{coder.gap_count || 0}</td>
                 <td style={{ padding: '8px 12px', color: '#374151', minWidth: 130 }}>
                   {coder.weakest_specialty ? (
@@ -221,6 +228,7 @@ function MatrixTable({ coders, specialties, bar }: { coders: any[]; specialties:
                     </div>
                   ) : <span style={{ color: '#d1d5db' }}>—</span>}
                 </td>
+                </>}
                 {specialties.map((sp: string) => {
                   const acc: number | null = coder.specialties[sp]
                   const counts = coder.specialty_counts?.[sp]

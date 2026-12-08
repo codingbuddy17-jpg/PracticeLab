@@ -6,7 +6,7 @@ import { getAssessmentAnalyticsOverview } from '../../../api'
 import type { AFilters } from '../../../api'
 
 const NO_FILTERS: AFilters = {}
-import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET } from './helpers'
+import { rateColor, scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, PASS_RATE_TARGET, topicRagColor, TOPIC_AMBER, TOPIC_GREEN } from './helpers'
 
 export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
   const [data, setData] = useState<any>(null)
@@ -22,6 +22,7 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
 
   if (loading) return <LoadingSpinner />
   if (!data) return <EmptyState message="No analytics data available yet." />
+  if (data.specialty) return <SpecialtyOverview data={data} />
 
   return (
     <div>
@@ -105,6 +106,57 @@ export function OverviewTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
               </div>
             ))}
           </div>
+        </Panel>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The overview with one specialty picked. A paper's score and pass belong to
+ * the whole mixed paper, so they give way to that specialty's accuracy — on
+ * the topic bands, the same scale the TNI uses — and the counts describe only
+ * the people whose papers carried it.
+ */
+function SpecialtyOverview({ data }: { data: any }) {
+  const sp = data.specialty as string
+  const sa = data.specialty_accuracy || {}
+  const bars: any[] = data.per_assessment_pass_rates || []
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 22 }}>
+        <KpiCard label={`${sp} Accuracy`} value={fmt(sa.accuracy_pct)} color={topicRagColor(sa.accuracy_pct)}
+          sub={`${sa.correct ?? 0} of ${sa.total ?? 0} answers correct`} icon={<Award size={14} />} />
+        <KpiCard label="Assessments" value={String(data.total_assessments)} sub={`carrying ${sp} questions`} icon={<BarChart2 size={14} />} />
+        <KpiCard label="Coders Assessed" value={String(data.unique_coders_assessed)} icon={<User size={14} />} />
+        <KpiCard label="Completion Rate" value={fmt(data.completion_rate)}
+          sub={`${data.total_submitted} of ${data.total_sessions} sessions${data.expired_sessions ? ` · ${data.expired_sessions} lapsed unstarted` : ''}`}
+          icon={<CheckCircle size={14} />} />
+      </div>
+      <div style={{ fontSize: 11, color: '#6b7280', marginTop: -10, marginBottom: 18 }}>
+        Only {sp} answers count, and only papers that carried {sp} questions. Pass rate and average score are
+        hidden: they belong to the whole paper, not to one specialty's questions. Accuracy is coloured on the topic
+        bands — green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
+      </div>
+      {bars.length > 0 ? (
+        <Panel title={`${sp} Accuracy by Assessment (Recent 10)`}>
+          <ResponsiveContainer width="100%" height={240}>
+            <BarChart data={bars} margin={{ top: 5, right: 20, left: 0, bottom: 60 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.06)" />
+              <XAxis dataKey="assessment_name" tick={{ fontSize: 11 }} angle={-35} textAnchor="end" interval={0} />
+              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
+              <Tooltip formatter={(v: any, _n: any, p: any) => [`${v}% (${p.payload.correct}/${p.payload.total})`, `${sp} accuracy`]} />
+              <Bar dataKey="accuracy_pct" radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                {bars.map((entry: any, i: number) => (
+                  <Cell key={i} fill={topicRagColor(entry.accuracy_pct)} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </Panel>
+      ) : (
+        <Panel title={`${sp} Accuracy by Assessment`}>
+          <EmptyState message={`No submitted papers carried ${sp} questions in this window.`} />
         </Panel>
       )}
     </div>
