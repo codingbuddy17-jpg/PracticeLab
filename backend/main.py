@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from database import init_db
 from config import settings
-from routers import codes, charts, upload, reports, feedback, practicelab, resources, assessment, auditor
+from routers import codes, charts, upload, reports, feedback, practicelab, resources, assessment, auditor, join
 
 
 @asynccontextmanager
@@ -28,7 +28,7 @@ FRONTEND_DIR = Path(os.getenv("FRONTEND_DIST", "/app/static"))
 # rather than fall through to the single-page app.
 API_PREFIXES = (
     "/charts", "/upload", "/reports", "/feedback", "/practicelab",
-    "/resources", "/assessment", "/auditor", "/codes", "/health",
+    "/resources", "/assessment", "/auditor", "/codes", "/joining", "/health",
     "/docs", "/redoc", "/openapi.json",
 )
 
@@ -107,6 +107,7 @@ app.include_router(resources.router)
 app.include_router(assessment.router)
 app.include_router(auditor.router)
 app.include_router(codes.router)
+app.include_router(join.router)
 
 
 @app.get("/health")

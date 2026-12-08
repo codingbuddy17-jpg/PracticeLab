@@ -16,6 +16,7 @@ const TakeAssessmentEntry   = lazy(() => import('./pages/TakeAssessmentEntry').t
 const TakeAssessmentSession = lazy(() => import('./pages/TakeAssessmentSession').then(m => ({ default: m.TakeAssessmentSession })))
 const PracticeEntry         = lazy(() => import('./pages/PracticeEntry').then(m => ({ default: m.PracticeEntry })))
 const PracticeSession       = lazy(() => import('./pages/PracticeSession').then(m => ({ default: m.PracticeSession })))
+const JoinPage              = lazy(() => import('./pages/JoinPage').then(m => ({ default: m.JoinPage })))
 const AuditSession          = lazy(() => import('./pages/AuditSession').then(m => ({ default: m.AuditSession })))
 const TrainerAuditor        = lazy(() => import('./pages/TrainerAuditor').then(m => ({ default: m.TrainerAuditor })))
 
@@ -52,6 +53,7 @@ export default function App() {
           <Route path="/practice" element={<PracticeEntry />} />
           <Route path="/practice/:token" element={<PracticeSession />} />
           <Route path="/audit/:token" element={<AuditSession />} />
+          <Route path="/join/:code" element={<JoinPage />} />
         </Routes>
       </Suspense>
     </BrowserRouter>

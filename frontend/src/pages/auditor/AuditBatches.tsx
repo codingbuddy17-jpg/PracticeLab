@@ -18,6 +18,7 @@ import {
 import { CoderPicker } from '../../components/CoderPicker'
 import { AddLatePerson } from '../../components/AddLatePerson'
 import { SessionActivity } from '../../components/SessionActivity'
+import { JoinPanel } from '../../components/JoinPanel'
 import { DIFFICULTIES } from '../practicelab/shared'
 import s from './styles'
 import { AUDITABLE } from './constants'
@@ -1272,6 +1273,8 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
             Access codes are grouped by allocation cycle. Emp ID is shown here so
             same-name auditors can be distributed and tracked without ambiguity.
           </div>
+          <JoinPanel module="auditor" batchId={batchId} trainer={trainer}
+            batchOpen={batch.status === 'Open'} reloadKey={batch} />
           {codes.length > 12 && (
             <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
               <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />

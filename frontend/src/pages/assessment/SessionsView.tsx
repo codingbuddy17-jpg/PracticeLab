@@ -17,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
 const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
 import { AddLatePerson } from '../../components/AddLatePerson'
 import { SessionActivity } from '../../components/SessionActivity'
+import { JoinPanel } from '../../components/JoinPanel'
 import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
 
 const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
@@ -419,6 +420,7 @@ export function SessionsView() {
             ))}
           </div>
 
+          {selectedId && <JoinPanel module="assessment" batchId={selectedId as number} trainer={trainerName()} reloadKey={sessions} />}
           <div style={s.tableWrap}>
             <table style={s.table}>
               <thead>

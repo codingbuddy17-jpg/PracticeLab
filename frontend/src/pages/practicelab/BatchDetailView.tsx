@@ -16,6 +16,7 @@ import api from '../../api/client'
 import { SPECIALTY_COLORS } from '../../theme'
 import { trainerName } from './shared'
 import { SessionActivity } from '../../components/SessionActivity'
+import { JoinPanel } from '../../components/JoinPanel'
 import { InsightsPanel } from './InsightsPanel'
 import styles from './styles'
 import { vocab } from './directVocab'
@@ -1081,6 +1082,9 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
         </div>
       </div>
 
+      {existing.length > 0 && (
+        <JoinPanel module="practicelab" batchId={batchId} trainer={trainerName()} batchOpen={batchOpen} reloadKey={existing} />
+      )}
       {expanded && existing.length > 12 && (
         <input value={who} onChange={e => setWho(e.target.value)}
           placeholder={`Find a coder among ${existing.length}`}

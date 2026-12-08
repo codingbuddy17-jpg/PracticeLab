@@ -37,3 +37,32 @@ class SessionEvent(Base):
 
     __table_args__ = (Index("ix_session_events_batch", "module", "batch_id"),)
 
+
+class JoinWindow(Base):
+    """
+    One opening of the join link for one batch.
+
+    The link carries `link_code`, never the PIN; the PIN is said in the room.
+    Each opening gets a NEW link code and PIN, so closing and reopening kills
+    every copy of the old link. Open until a trainer closes it or `expires_at`
+    passes (12 hours), whichever is first.
+
+    The link only LOOKS UP a session that already exists, by employee ID. It
+    never creates, changes or reissues one — codes are generated exactly as
+    before, and handing them out by hand keeps working if the link has trouble.
+    """
+
+    __tablename__ = "join_windows"
+
+    id = Column(Integer, primary_key=True)
+    module = Column(String(20), nullable=False)
+    batch_id = Column(Integer, nullable=False)
+    link_code = Column(String(16), nullable=False, unique=True, index=True)
+    pin = Column(String(12), nullable=False)
+    opened_by = Column(Text, nullable=True)
+    opened_at = Column(DateTime(timezone=True), server_default=func.now())
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    closed_by = Column(Text, nullable=True)
+
+    __table_args__ = (Index("ix_join_windows_batch", "module", "batch_id"),)

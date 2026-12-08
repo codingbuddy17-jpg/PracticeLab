@@ -549,6 +549,18 @@ exclude that cycle or rotation hands them the next version; a late assessment
 candidate's paper is drawn from the questions already on that assessment's
 papers, so a rekey or void already applied comes with it.
 
+**The join link only LOOKS UP a code; it never makes or changes one** (user,
+2026-12). Employee ID + a PIN said in the room shows a person their own
+existing code (`services/join_link`, page `/join/{link}`, API `/joining/...`
+— not `/join`, which the single-container SPA route would collide with).
+A new link and PIN each time joining opens; 12 hours at most; no joining by
+name. Every attempt is logged against its window (`window_id`), and a second
+join for one employee ID from another browser is flagged. Codes handed out by
+hand remain the fallback and must keep working whatever happens to the link.
+The user decided (2026-12) that release, reissue, add-late and opening/closing
+joining need NO passphrase; the trainer's name is recorded instead. The link is
+built from the browser's own origin, so it follows whatever host serves the app.
+
 **A coder or auditor sees their own results only when the batch allows it —
 the user's standing rule (2026-12).** Two switches, the same for both roles:
 results are released per batch (`show_results_to_coder` on the access codes,

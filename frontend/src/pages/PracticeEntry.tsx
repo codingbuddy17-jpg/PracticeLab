@@ -79,7 +79,8 @@ export function PracticeEntry() {
   )
 }
 
-const s: Record<string, React.CSSProperties> = {
+// Exported for the join page, which is the same kind of front door.
+export const entryStyles: Record<string, React.CSSProperties> = {
   page: { minHeight: '100vh', background: 'linear-gradient(135deg, #d1fae5 0%, #dbeafe 50%, #ede9fe 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui, sans-serif', position: 'relative', overflow: 'hidden' },
   blob1: { position: 'absolute', top: -100, left: -100, width: 400, height: 400, borderRadius: '50%', background: 'radial-gradient(circle, #6ee7b7, #059669, transparent)', opacity: 0.18, filter: 'blur(70px)', pointerEvents: 'none' },
   blob2: { position: 'absolute', bottom: -60, right: -60, width: 300, height: 300, borderRadius: '50%', background: 'radial-gradient(circle, #60a5fa, #3b82f6, transparent)', opacity: 0.15, filter: 'blur(60px)', pointerEvents: 'none' },
@@ -92,3 +93,4 @@ const s: Record<string, React.CSSProperties> = {
   btn: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'center', width: '100%', padding: '13px', background: 'linear-gradient(135deg, #059669, #0d9488)', color: '#fff', border: 'none', borderRadius: 10, cursor: 'pointer', fontSize: 15, fontWeight: 700 },
   note: { fontSize: 12, color: '#9ca3af', textAlign: 'center', lineHeight: 1.6 },
 }
+const s = entryStyles

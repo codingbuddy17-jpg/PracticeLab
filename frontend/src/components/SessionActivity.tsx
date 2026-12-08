@@ -4,7 +4,7 @@ import api from '../api/client'
 
 /**
  * Everything done to a batch's access: devices released, codes reissued,
- * and people added late.
+ * people added late, and joins through the link (including refused ones).
  * Newest first, paged from the server and scrolling inside its own height,
  * because on a batch of hundreds this list is long.
  */
@@ -17,6 +17,11 @@ const LABEL: Record<string, { text: string; colour: string }> = {
   release: { text: 'Device released', colour: '#c2410c' },
   reissue: { text: 'New code', colour: '#4f46e5' },
   add: { text: 'Added late', colour: '#059669' },
+  join: { text: 'Joined via link', colour: '#0369a1' },
+  'join-again': { text: 'Joined again', colour: '#b45309' },
+  'join-refused': { text: 'Join refused', colour: '#dc2626' },
+  'join-open': { text: 'Joining opened', colour: '#6b7280' },
+  'join-close': { text: 'Joining closed', colour: '#6b7280' },
 }
 
 const PAGE = 20
