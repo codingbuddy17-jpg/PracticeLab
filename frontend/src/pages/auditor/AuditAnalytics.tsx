@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import toast from 'react-hot-toast'
 import { AlertTriangle, Download, FileText, KeyRound, Search, X } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -1719,11 +1719,21 @@ function MatrixTab({ data, by, setBy, threshold }: {
       ))}
     </div>
   )
+  // One row per auditor, so it grows with the team: searchable and shown a
+  // page at a time. Hooks sit above the early return (React error #310).
+  const [find, setFind] = useState('')
+  const matched = useMemo(() => (data?.rows || []).filter((r: any) =>
+    !find.trim() || String(r.auditor || '').toLowerCase().includes(find.trim().toLowerCase())), [data, find])
+  const { shown, control } = useShowMore(matched)
   if (!data || !data.rows?.length) return <div style={stackStyle}>{toggle}<div style={s.empty}>No matrix data yet.</div></div>
   return (
     <div style={stackStyle}>
       <Panel title={`Auditors by ${by} — Audit Score`}>
         {toggle}
+        {data.rows.length > 12 && (
+          <input value={find} onChange={e => setFind(e.target.value)} placeholder={`Find an auditor among ${data.rows.length}`}
+            style={{ ...s.input, width: 260, marginBottom: 10 }} />
+        )}
         <div style={{ overflowX: 'auto' }}>
           <table style={tableStyle}>
             <thead><tr>
@@ -1732,7 +1742,7 @@ function MatrixTab({ data, by, setBy, threshold }: {
               <th style={th}>Overall</th>
             </tr></thead>
             <tbody>
-              {data.rows.map((r: any, i: number) => (
+              {shown.map((r: any, i: number) => (
                 <tr key={i}>
                   <td style={td}><strong>{r.auditor}</strong></td>
                   {data.columns.map((c: string) => {
@@ -1751,6 +1761,7 @@ function MatrixTab({ data, by, setBy, threshold }: {
             </tbody>
           </table>
         </div>
+        {control}
       </Panel>
     </div>
   )
