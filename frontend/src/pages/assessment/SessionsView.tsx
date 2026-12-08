@@ -94,6 +94,9 @@ export function SessionsView() {
   const [correcting, setCorrecting] = useState<number | null>(null)
   const [reason, setReason] = useState('')
   const [correctionPassphrase, setCorrectionPassphrase] = useState('')
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletePassphrase, setDeletePassphrase] = useState('')
+  const [deleting, setDeleting] = useState(false)
   const [saving, setSaving] = useState(false)
 
   async function loadAssessments() {
@@ -171,16 +174,23 @@ export function SessionsView() {
 
   async function handleDelete() {
     if (!selectedId) return
-    if (!confirm('Delete all sessions for this assessment? This cannot be undone if no submissions exist.')) return
+    const passphrase = getPassphrase() || deletePassphrase.trim()
+    if (!passphrase) { toast.error('Enter the trainer passphrase.'); return }
+    setDeleting(true)
     try {
-      await deleteAssessmentSessions(selectedId as number)
+      const out = await deleteAssessmentSessions(selectedId as number, passphrase, trainerName())
+      if (deletePassphrase.trim()) rememberPassphrase(deletePassphrase.trim())
       setSessions([])
       setSessionTotal(0)
       setSessionCounts(EMPTY_COUNTS)
-      toast.success('Sessions deleted')
+      setDeleteOpen(false)
+      setDeletePassphrase('')
+      toast.success(`Deleted ${out.sessions} codes`)
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } }
       toast.error(err?.response?.data?.detail || 'Failed to delete sessions')
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -303,6 +313,12 @@ export function SessionsView() {
   const inProgress = sessionCounts.in_progress
   const submitted = sessionCounts.submitted + (sessionCounts.auto_submitted || 0)
   const selectedAssessment = assessments.find(a => a.id === selectedId) ?? null
+  // Whole-assessment counts from the server, never the loaded page or the
+  // search. "expired" is left out: it also counts codes that lapsed unused,
+  // which may still be deleted — the server decides those, and refuses
+  // anything that was started.
+  const issuedCodes = Object.values(sessionCounts).reduce((a, b) => a + (b || 0), 0)
+  const anyoneStarted = inProgress + submitted > 0
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -352,7 +368,13 @@ export function SessionsView() {
                     title="The answer key for this assessment">
                     <Download size={13} /> Answer Key
                   </button>
-                  <button style={s.btnDanger} onClick={handleDelete}>
+                  <button
+                    style={anyoneStarted ? { ...s.btnDanger, opacity: 0.45, cursor: 'not-allowed' } : s.btnDanger}
+                    disabled={anyoneStarted}
+                    onClick={() => setDeleteOpen(o => !o)}
+                    title={anyoneStarted
+                      ? 'Someone has already started this assessment, so its codes can no longer be deleted'
+                      : 'Delete every issued code for this assessment'}>
                     <Trash2 size={13} /> Delete Sessions
                   </button>
                 </>
@@ -360,6 +382,35 @@ export function SessionsView() {
             </>
           )}
         </div>
+        {deleteOpen && !anyoneStarted && (
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid #fca5a5', background: '#fef2f2' }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#991b1b' }}>
+              Delete all {issuedCodes} issued codes for this assessment?
+            </div>
+            <div style={{ fontSize: 12, color: '#7f1d1d', marginTop: 4 }}>
+              This cannot be undone. Codes already handed out will stop working.
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' as const }}>
+              {!getPassphrase() && (
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={deletePassphrase}
+                  onChange={e => setDeletePassphrase(e.target.value)}
+                  placeholder="Trainer passphrase"
+                  style={{ width: 220, padding: '7px 10px', borderRadius: 8, border: '1px solid #fca5a5', fontSize: 12 }}
+                />
+              )}
+              <button style={s.btnDanger} onClick={handleDelete}
+                disabled={deleting || (!getPassphrase() && !deletePassphrase.trim())}>
+                <Trash2 size={13} /> {deleting ? 'Deleting…' : 'Delete codes'}
+              </button>
+              <button style={s.btnOutline} onClick={() => { setDeleteOpen(false); setDeletePassphrase('') }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {(hasSessions || (selectedId && (search || statusFilter))) && (

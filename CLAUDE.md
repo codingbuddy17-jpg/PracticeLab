@@ -237,12 +237,18 @@ changing one is gated.
 
 It records **five gaps and asymmetries** — pairs where the app
 gates one action and leaves its twin open, so one of the two is wrong today
-whatever the role model becomes. The worst: `GET /auditor/batches/{id}/plantings`
-is ungated, which does not merely leak answers but voids the restraint
-measurement the auditor module exists to produce; `POST /practicelab/em/answer-key`
-edits a key with no gate while the IP/OP equivalent needs the passphrase; and
-`GET /practicelab/answer-key/{id}/detail` reads per-chart keys ungated while the
-bulk export is gated, which protects nothing. Fix those regardless of roles.
+whatever the role model becomes. Three are open. CR-013-Dec closed two:
+deleting an assessment's sessions (passphrase, refused once anyone has started
+— a status past pending/expired, a start time or a saved answer — and logged),
+and editing an E/M key (passphrase to change an existing key, as IP/OP, and the
+edit now re-grades scored work — `regrade_chart_everywhere` returned early for
+E/M before, so old results kept the old key's scores). The worst still open:
+`GET /auditor/batches/{id}/plantings` is ungated, which does not merely leak
+answers but voids the restraint measurement the auditor module exists to
+produce; and `GET /practicelab/answer-key/{id}/detail` reads per-chart keys
+ungated while the bulk export is gated, which protects nothing. Fix those
+regardless of roles. Neither bulk key upload (IP/OP or E/M) re-grades on
+replace; only the one-chart edit does.
 
 Two earlier claims were WITHDRAWN on checking the code: allocation and batch
 close are ungated in BOTH PracticeLab and Auditor, so neither was an asymmetry.
@@ -865,6 +871,43 @@ reasoning error reads as equally costly.
 PCS Score, Query Score. IP leads with PCS Score rather than DRG accuracy.
 
 ---
+
+## Where things stand (updated 2026-12-08)
+
+**Shipped to `main`, in apply order:** CR-001-Dec to CR-013-Dec. IT is sent a
+table of CR · Title · spec link · short commit link (`/commit/<7-char sha>`),
+plus the order and, per step, backend-first, schema change and score impact.
+The user wants exactly that format for every handover. CR-013-Dec deliberately
+carries two changes at the user's request (2026-12-08) — the delete-sessions
+fix and the E/M key re-grade — although the second moves scores; the spec says so.
+
+**IT's environment (user, 2026-12-08):** IT built SSO and role-based access.
+Unconfirmed whether the API checks the ROLE on each request or only that the
+user is logged in (screens hidden by role). Only the first closes the open
+gaps; the test is an auditor, signed in, pasting
+`<API>/auditor/batches/<id>/plantings` into the browser and getting 403. If IT
+confirms it, record gaps 1, 3 and 4 as closed by their access control rather
+than building passphrase fixes. Python vs .NET backend is still unconfirmed.
+The repository is public, so every route name and the scoring logic are
+readable by anyone; raised with the user, not decided.
+
+**Open, not started:**
+- Gaps 1 (auditor plantings/review), 3 (per-chart key read) and 4 (assessment
+  answer-key PDF), plus the ungated responses workbook and paper ZIP — waiting
+  on IT's answer above.
+- Bulk key upload with replace re-grades nothing, in IP/OP and E/M alike.
+- Access-control design document: not issued; finish before it goes.
+- ICD descriptions in Assessment (discussed, not built): recommended first
+  step is a trainer-side check of codes in questions and keys against the
+  loaded code set, plus a re-check when the yearly code set loads; then
+  descriptions in the post-submit review only — never during a sitting.
+- Cohort / programme layer (raised 2026-12-08, discussion stage): track a
+  cohort end to end across PracticeLab and Assessment, week on week, with
+  recurring activities and possibly separate question pools. Today a cohort is
+  only a free-text `batch_name` on assessments and a batch name/tags in
+  PracticeLab; nothing links them.
+- Backlog from earlier: topic trend over time, hiding chart numbers, the leave
+  start window, the coding-aids record, OCR (B-002).
 
 ## Tests: three traps specific to this suite
 

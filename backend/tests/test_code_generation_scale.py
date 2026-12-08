@@ -153,7 +153,8 @@ def test_assessment_session_create_costs_the_same_for_3_or_40(db, client, engine
 
     def fresh(n, name):
         gen = _generate_assessment(client, n, name)
-        r = client.delete(f"/assessment/{gen['assessment_id']}/sessions")
+        r = client.delete(f"/assessment/{gen['assessment_id']}/sessions",
+                          headers={"X-Admin-Passphrase": "test-passphrase"})
         assert r.status_code == 200, r.text
         return gen["assessment_id"]
 

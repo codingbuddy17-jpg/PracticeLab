@@ -823,6 +823,11 @@ class EMAnswerKeyPayload(BaseModel):
     dx_codes: list = []
     procedure_cpts: list = []
     entered_by: str
+    # The IP/OP key edit's two fields, for the same reasons: changing a key
+    # that exists re-grades work, so it needs the passphrase, and closed
+    # batches are rewritten only when the trainer says so.
+    passphrase: str = ""
+    regrade_closed: bool = False
 
 
 class EMScoringConfigPayload(BaseModel):
@@ -996,9 +1001,39 @@ def get_em_answer_key(chart_id: int, db: Session = Depends(get_db)):
 
 @router.post("/em/answer-key")
 def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_db)):
+    """
+    Create or edit one E/M key, then re-grade everything already scored on it.
+
+    The same rules as the IP/OP key edit (CR-013-Dec): changing an existing key
+    needs the master passphrase, creating one does not; closed batches that used
+    the key are rewritten only with regrade_closed. Before this an edit needed
+    nothing and re-graded nothing, so results graded on the old key kept their
+    scores while later submits were graded on the new one.
+    """
+    from .chart_grading import regrade_chart_everywhere, chart_regrade_impact
+    from services.chart_service import log_audit
+
     d = payload.dict()
     chart_id = d.pop("chart_id")
     entered_by = d.pop("entered_by")
+    passphrase = d.pop("passphrase")
+    regrade_closed = d.pop("regrade_closed")
+
+    if not db.query(Chart.id).filter(Chart.id == chart_id).first():
+        raise HTTPException(status_code=404, detail="Chart not found")
+    had_key = db.execute(
+        text("SELECT id FROM em_answer_keys WHERE chart_id = :c"), {"c": chart_id}
+    ).first()
+    if had_key and passphrase != MASTER_PASSPHRASE:
+        raise HTTPException(status_code=403,
+                            detail="Editing an existing answer key requires the master passphrase")
+    impact = chart_regrade_impact(db, chart_id) if had_key else None
+    if impact and impact["closed_batches"] > 0 and not regrade_closed:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"{impact['closed_batches']} closed batch(es) already used this key. "
+                    "Re-grading rewrites closed history — resend with regrade_closed=true to proceed."),
+        )
 
     # Derive levels (or use override)
     copa_level = d.pop("copa_level_override") or derive_copa_level(d)
@@ -1016,11 +1051,7 @@ def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_
     _category = resolve_category(d.pop("em_category", None), payload.em_code)
     d.pop("critical_care_minutes", None)
 
-    existing = db.execute(
-        text("SELECT id FROM em_answer_keys WHERE chart_id = :c"), {"c": chart_id}
-    ).first()
-
-    if existing:
+    if had_key:
         db.execute(text("""
             UPDATE em_answer_keys SET
                 copa_self_limited=:copa_self_limited,
@@ -1125,10 +1156,20 @@ def upsert_em_answer_key(payload: EMAnswerKeyPayload, db: Session = Depends(get_
                                          if _category == CRITICAL_CARE else None),
                "dx_codes": dx_codes, "procedure_cpts": procedure_cpts})
     db.commit()
+
+    # IP/OP configs are unused on an E/M chart; the E/M engine reads its own.
+    regrade = regrade_chart_everywhere(db, chart_id, None, None,
+                                       include_closed=regrade_closed)
+    log_audit(db, chart_id=chart_id, action="answer_key_saved", actor=entered_by,
+              details=(f"E/M key {'edited' if had_key else 'created'} via interface; "
+                      f"re-graded {regrade['regraded']} result(s), "
+                      f"skipped {regrade['skipped_closed']} in closed batches"))
+    db.commit()
     return {"status": "ok", "copa_level": copa_level, "dr_level": dr_level,
             "risk_level": risk_level, "em_category": _category,
             "em_category_label": EM_CATEGORY_LABELS.get(_category, "Other"),
-            "uses_mdm": category_uses_mdm(_category)}
+            "uses_mdm": category_uses_mdm(_category),
+            "saved": True, "created": not had_key, **regrade}
 
 
 @router.delete("/em/answer-key/{chart_id}")

@@ -288,8 +288,10 @@ export function downloadAssessmentResponsesXlsx(assessmentId: number) {
     `Assessment_${assessmentId}_Responses.xlsx`)
 }
 
-export async function deleteAssessmentSessions(assessmentId: number) {
-  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`)
+export async function deleteAssessmentSessions(assessmentId: number, passphrase: string, deletedBy: string) {
+  const { data } = await api.delete(`/assessment/${assessmentId}/sessions`, {
+    params: { deleted_by: deletedBy }, ...adminAuth(passphrase),
+  })
   return data
 }
 

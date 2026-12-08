@@ -413,7 +413,10 @@ export async function listEMAnswerKeys(opts: { search?: string; page?: number; p
 
 export async function upsertEMAnswerKey(payload: Record<string, any>) {
   const { data } = await api.post('/practicelab/em/answer-key', payload)
-  return data as { status: string; copa_level: string; dr_level: string; risk_level: string }
+  return data as {
+    status: string; copa_level: string; dr_level: string; risk_level: string
+    created: boolean; regraded: number; skipped_closed: number; sessions: number
+  }
 }
 
 /** One E/M key in full, including the element ticks the list omits. */

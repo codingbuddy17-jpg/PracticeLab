@@ -276,8 +276,14 @@ def test_manual_em_key_edit_replaces_the_existing_row(client, db):
     assert client.post("/practicelab/em/answer-key",
                        json=_em_payload(chart.id, Specialty.EM)).status_code == 200
 
+    # Changing an existing key needs the passphrase, as it does for IP/OP.
+    refused = client.post("/practicelab/em/answer-key",
+                          json=_em_payload(chart.id, Specialty.EM, em_code="99215"))
+    assert refused.status_code == 403
+
     r = client.post("/practicelab/em/answer-key",
-                    json=_em_payload(chart.id, Specialty.EM, em_code="99215"))
+                    json={**_em_payload(chart.id, Specialty.EM, em_code="99215"),
+                          "passphrase": PASS})
     assert r.status_code == 200, r.text
 
     rows = db.execute(text(

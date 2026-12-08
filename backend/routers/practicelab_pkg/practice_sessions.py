@@ -163,6 +163,35 @@ def _em_answer_key(db, chart_id: int):
     return dict(row) if row else None
 
 
+def _grade_em_entry(db, chart_id: int, em_data):
+    """
+    Grade one E/M chart exactly as a re-grade does, or None when it has no key.
+
+    One place for both re-grade paths — one session, and every session after a
+    key edit — so the two cannot drift. Returns (result_kwargs, feedback_items)
+    for _upsert_practice_result.
+    """
+    from .em_grading import grade_em_chart
+    em_ak = _em_answer_key(db, chart_id)
+    if not em_ak:
+        return None
+    em_cfg = _em_scoring_cfg(db)
+    scoring = grade_em_chart(em_ak, _em_submission_dict(em_data),
+                             em_cfg, em_cfg["overcoding_penalty"])
+    # The grader's own total: a hand-rolled sum of components dropped TIME.
+    total = round(scoring["total_score"], 1)
+    result_kwargs = {
+        "weighted_score": total,
+        "pass_fail": "PASS" if total >= em_cfg["pass_threshold"] else "FAIL",
+        "drg_flag": False,
+        # Stored as submit stores them, or a re-graded result keeps its score
+        # but loses the key's codes from the review.
+        "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
+        "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
+    }
+    return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
+
+
 def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
     """Per-chart E/M feedback rows. Shared by submit and re-grade."""
     items = []
@@ -1657,7 +1686,7 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
     specialty = Specialty(sess[1])
     if _is_ed(specialty):
         raise HTTPException(status_code=400, detail="E&D sessions use rubric scoring, not auto-regrade")
-    from .em_grading import _is_em as _is_em_spec, grade_em_chart
+    from .em_grading import _is_em as _is_em_spec
     is_em_session = _is_em_spec(specialty)
 
     ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
@@ -1710,25 +1739,10 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
             "profee_level": entry.profee_level or "",
         }
         if is_em_session:
-            em_ak = _em_answer_key(db, chart_id)
-            if not em_ak:
+            graded = _grade_em_entry(db, chart_id, entry.em_data)
+            if graded is None:
                 continue
-            em_cfg = _em_scoring_cfg(db)
-            scoring = grade_em_chart(em_ak, _em_submission_dict(entry.em_data),
-                                     em_cfg, em_cfg["overcoding_penalty"])
-            # Same fault as the batch path: the hand-rolled sum drops the
-            # TIME component. grade_em_chart already returns the total.
-            total = round(scoring["total_score"], 1)
-            result_kwargs = {
-                "weighted_score": total,
-                "pass_fail": "PASS" if total >= em_cfg["pass_threshold"] else "FAIL",
-                "drg_flag": False,
-                # Stored as submit stores them, or a re-graded result keeps
-                # its score but loses the key's codes from the review.
-                "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
-                "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
-            }
-            feedback_items = _em_feedback_items(scoring, em_ak, entry.em_data or {}, em_cfg)
+            result_kwargs, feedback_items = graded
         else:
             result_kwargs, feedback_items = _grade_chart_for_sp(
                 chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)

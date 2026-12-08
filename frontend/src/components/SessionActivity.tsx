@@ -22,6 +22,7 @@ const LABEL: Record<string, { text: string; colour: string }> = {
   'join-refused': { text: 'Join refused', colour: '#dc2626' },
   'join-open': { text: 'Joining opened', colour: '#6b7280' },
   'join-close': { text: 'Joining closed', colour: '#6b7280' },
+  'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
 }
 
 const PAGE = 20

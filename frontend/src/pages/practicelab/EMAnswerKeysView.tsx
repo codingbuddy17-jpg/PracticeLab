@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { Download, Plus, Trash2, Pencil, ChevronDown, ChevronUp, CheckCircle, Upload } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { listEMAnswerKeys, upsertEMAnswerKey, deleteEMAnswerKey, getEMAnswerKey, downloadEMAnswerKeyTemplate, uploadEMAnswerKeys } from '../../api'
-import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys } from '../../api'
+import { searchCharts, getAnswerKeyStatus, getChartsMissingKeys, getAnswerKeyImpact, type AnswerKeyImpact } from '../../api'
+import { KeyImpactNotice } from '../../components/KeyImpactNotice'
 import { CodeSuggest } from '../../components/CodeSuggest'
 import { CodeCaption } from '../../components/CodeCaption'
 import { useCodeDescriptions } from '../../hooks/useCodeDescriptions'
@@ -126,6 +127,13 @@ export function EMAnswerKeysView() {
   const [chartResults, setChartResults] = useState<any[]>([])
   const [selectedChart, setSelectedChart] = useState<any>(null)
   const [saving, setSaving] = useState(false)
+  // Whether the chosen chart already has an E/M key, and what changing it
+  // would re-grade. Changing one needs the passphrase (CR-013-Dec); a first
+  // key does not, the same rule as IP/OP.
+  const [keyExists, setKeyExists] = useState(false)
+  const [impact, setImpact] = useState<AnswerKeyImpact | null>(null)
+  const [keyPassphrase, setKeyPassphrase] = useState('')
+  const [regradeClosed, setRegradeClosed] = useState(false)
   const [deleteDialog, setDeleteDialog] = useState<{ chartId: number; chartNumber: string } | null>(null)
   const [deletePassphrase, setDeletePassphrase] = useState('')
   const [deleting, setDeleting] = useState(false)
@@ -230,6 +238,27 @@ export function EMAnswerKeysView() {
     if (!steps.some(s => s.key === expandedSection)) setExpandedSection(steps[0].key)
   }, [category])
 
+  // Every way of choosing a chart — Edit on a row, the chart search, the
+  // missing-keys list — lands here, so the check cannot be skipped by one.
+  const selectedChartId = selectedChart?.id as number | undefined
+  useEffect(() => {
+    setKeyPassphrase(''); setRegradeClosed(false); setImpact(null); setKeyExists(false)
+    if (!selectedChartId) return
+    let alive = true
+    ;(async () => {
+      try {
+        await getEMAnswerKey(selectedChartId)
+        if (!alive) return
+        setKeyExists(true)
+        const i = await getAnswerKeyImpact(selectedChartId)
+        if (alive) setImpact(i)
+      } catch {
+        /* 404: no key yet, so this save creates one */
+      }
+    })()
+    return () => { alive = false }
+  }, [selectedChartId])
+
   /**
    * Open an existing key for editing.
    *
@@ -288,6 +317,9 @@ export function EMAnswerKeysView() {
   async function handleSave() {
     if (!selectedChart) { toast.error('Select a chart first'); return }
     if (!form.em_code) { toast.error('E/M code is required'); return }
+    if (keyExists && !keyPassphrase.trim()) {
+      toast.error('Editing an existing key requires the master passphrase'); return
+    }
     setSaving(true)
     try {
       const payload = {
@@ -316,9 +348,14 @@ export function EMAnswerKeysView() {
         critical_care_minutes: category === 'critical_care' && form.critical_care_minutes
           ? parseInt(form.critical_care_minutes, 10) : null,
         entered_by: trainerName(),
+        passphrase: keyPassphrase,
+        regrade_closed: regradeClosed,
       }
       const res = await upsertEMAnswerKey(payload)
-      toast.success(`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`)
+      const bits = [`Saved — COPA: ${res.copa_level}, Data Review: ${res.dr_level}, Risk: ${res.risk_level}`]
+      if (res.regraded) bits.push(`${res.regraded} result(s) re-graded`)
+      if (res.skipped_closed) bits.push(`${res.skipped_closed} left untouched in closed batches`)
+      toast.success(bits.join(' · '))
       setShowForm(false)
       setForm(emptyForm())
       setSelectedChart(null)
@@ -329,7 +366,17 @@ export function EMAnswerKeysView() {
       setChartSearch('')
       setChartResults([])
       loadList()
-    } catch (e) { toast.error(errorMessage(e, 'Save failed')) }
+    } catch (e: any) {
+      if (e?.response?.status === 409) {
+        // Closed batches would be rewritten — make it an explicit second choice
+        setRegradeClosed(true)
+        toast((e.response.data?.detail || 'Closed batches used this key.') +
+              '  Tick the closed-batch box and save again if you intend to.',
+              { duration: 10000, icon: '⚠️' })
+      } else {
+        toast.error(errorMessage(e, 'Save failed'))
+      }
+    }
     finally { setSaving(false) }
   }
 
@@ -835,11 +882,22 @@ export function EMAnswerKeysView() {
             </div>
           )}
 
+          {/* Changing an existing key: what it re-grades, and the same gate as IP/OP */}
+          {keyExists && (
+            <div style={{ marginTop: 16 }}>
+              <KeyImpactNotice impact={impact} regradeClosed={regradeClosed} onRegradeClosed={setRegradeClosed} />
+              <div style={{ fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>Master passphrase</div>
+              <input type="password" autoComplete="new-password" style={{ ...styles.input, maxWidth: 320 }}
+                placeholder="Required to change an existing key"
+                value={keyPassphrase} onChange={e => setKeyPassphrase(e.target.value)} />
+            </div>
+          )}
+
           {/* Form actions */}
           <div style={{ display: 'flex', gap: 10, marginTop: 16, paddingTop: 16, borderTop: '1px solid #e5e7eb' }}>
             <button style={saving ? { ...styles.primaryBtn, opacity: 0.6 } : styles.primaryBtn}
               onClick={handleSave} disabled={saving}>
-              <CheckCircle size={14} /> {saving ? 'Saving...' : 'Save Answer Key'}
+              <CheckCircle size={14} /> {saving ? 'Saving...' : keyExists ? 'Save & re-grade' : 'Save Answer Key'}
             </button>
             <button style={styles.outlineBtn} onClick={() => { setShowForm(false); setForm(emptyForm()); setSelectedChart(null); setChartSearch(''); setChartResults([]) }}>
               Cancel

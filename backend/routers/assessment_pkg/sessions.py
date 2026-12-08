@@ -25,6 +25,7 @@ from models import (
     AssessmentResult, AssessmentResponse,
 )
 from services import session_claim, session_events
+from routers.assessment_pkg.security import require_passphrase
 
 router = APIRouter()
 
@@ -386,32 +387,53 @@ def add_late_people(assessment_id: int, payload: AddPeople, db: Session = Depend
 
 
 @router.delete("/{assessment_id}/sessions")
-def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
-    """Delete all sessions for an assessment (only if none submitted yet)."""
-    sessions = db.query(AssessmentSession).filter(
-        AssessmentSession.assessment_id == assessment_id
-    ).all()
-    submitted = sum(1 for s in sessions if s.status == "submitted")
+def delete_sessions(assessment_id: int,
+                    deleted_by: str = Query(default="Trainer"),
+                    _: None = Depends(require_passphrase),
+                    db: Session = Depends(get_db)):
+    """
+    Delete every issued code for an assessment — only before anyone has started.
 
-    # A scored session is a result regardless of what its status column says —
-    # status is one flag and can be stale, while an AssessmentResult row is the
-    # work itself. Checking only the status would delete graded work whose
-    # status had not been written for any reason.
-    graded = db.query(AssessmentResult).filter(
-        AssessmentResult.session_id.in_([s.id for s in sessions] or [-1])
+    Refusing only once someone had SUBMITTED left a live sitting deletable: with
+    people mid-paper and nobody finished, the codes and every answer saved so far
+    vanished. So any sign of a start refuses it — a status past pending, a start
+    time, or a saved answer, because each is one flag and any can be stale.
+    Codes that lapsed unused are not starts and may still be deleted.
+    Passphrase-gated like deleting the assessment itself, and logged in the
+    access activity list, which outlives the sessions it records.
+    """
+    in_assessment = AssessmentSession.assessment_id == assessment_id
+    ids = db.query(AssessmentSession.id).filter(in_assessment)
+    issued = ids.count()
+    if not issued:
+        raise HTTPException(status_code=404, detail="No sessions to delete for this assessment")
+
+    started = db.query(AssessmentSession.id).filter(
+        in_assessment,
+        # "expired" is written only to codes whose start window lapsed UNUSED
+        # (assessment_scoring), so it is not a start; a timed-out sitting
+        # becomes submitted.
+        or_(AssessmentSession.status.notin_(("pending", "expired")),
+            AssessmentSession.started_at.isnot(None)),
     ).count()
-
-    if submitted or graded:
+    answered = db.query(AssessmentResponse.session_id).filter(
+        AssessmentResponse.session_id.in_(ids)).distinct().count()
+    graded = db.query(AssessmentResult.session_id).filter(
+        AssessmentResult.session_id.in_(ids)).distinct().count()
+    blocking = max(started, answered, graded)
+    if blocking:
         raise HTTPException(
             status_code=409,
-            detail=(f"Cannot delete — {max(submitted, graded)} session(s) have results. "
-                    "Deleting would lose them."),
+            detail=(f"Cannot delete — {blocking} of {issued} people have already started "
+                    "this assessment. Deleting would remove their paper and every answer "
+                    "saved so far. Sessions can be deleted only before anyone starts."),
         )
-    db.query(AssessmentSession).filter(
-        AssessmentSession.assessment_id == assessment_id
-    ).delete(synchronize_session=False)
+    db.query(AssessmentSession).filter(in_assessment).delete(synchronize_session=False)
+    session_events.record(
+        db, "assessment", assessment_id, "delete-sessions", actor=deleted_by,
+        details=f"Deleted all {issued} issued codes before anyone started.")
     db.commit()
-    return {"deleted": True}
+    return {"deleted": True, "sessions": issued}
 
 
 @router.get("/{assessment_id}/session-events")

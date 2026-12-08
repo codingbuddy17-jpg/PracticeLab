@@ -251,11 +251,17 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
     from .practice_sessions import _upsert_practice_result
 
     chart = db.query(Chart).filter(Chart.id == chart_id).first()
+    if not chart:
+        return {"regraded": 0, "skipped_closed": 0, "sessions": 0}
+    from .em_grading import _is_em
+    if _is_em(chart.specialty):
+        # E/M keys live in em_answer_keys and use the MDM engine. Before
+        # CR-013-Dec this returned here, so an edited E/M key left every result
+        # already graded on the old key while later submits used the new one.
+        return _regrade_em_chart(db, chart_id, include_closed)
     ak_rec = db.query(AnswerKey).filter(AnswerKey.chart_id == chart_id).first()
-    # E/M charts key off em_answer_keys and need the MDM engine, so they have no
-    # AnswerKey row and fall out here. Explicit so it reads as intent, not luck.
-    if not chart or not ak_rec:
-        return {"regraded": 0, "skipped_closed": 0, "sessions": 0, "unsupported_em": True}
+    if not ak_rec:
+        return {"regraded": 0, "skipped_closed": 0, "sessions": 0}
 
     rows = db.execute(text("""
         SELECT ps.id, ps.batch_id, ps.coder_name, ps.specialty
@@ -319,6 +325,72 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
                            GradingResult.chart_id == chart_id).first())
             if gr2:
                 gr2.drg_reviewed, gr2.drg_override, gr2.drg_reviewed_by, gr2.drg_reviewed_at = keep
+        regraded += 1
+
+    db.commit()
+    return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+
+
+def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
+    """
+    The E/M half of regrade_chart_everywhere: every submitted result on this
+    chart, re-graded on its current E/M key with the coder's stored entry.
+
+    Closed batches are skipped unless the trainer chose to rewrite them, the
+    same rule the IP/OP path follows.
+    """
+    import json
+    from sqlalchemy import text
+    from models import Batch, BatchStatus, Specialty
+    from .practice_sessions import _upsert_practice_result, _grade_em_entry
+
+    rows = db.execute(text("""
+        SELECT ps.id, ps.batch_id, ps.specialty
+        FROM practice_results pr
+        JOIN practice_sessions ps ON ps.id = pr.session_id
+        WHERE pr.chart_id = :c AND ps.status = 'submitted'
+    """), {"c": chart_id}).fetchall()
+    batches = {b.id: b for b in db.query(Batch).filter(
+        Batch.id.in_({r[1] for r in rows} or {-1})).all()}
+
+    regraded = skipped = 0
+    for session_id, batch_id, spec in rows:
+        batch = batches.get(batch_id)
+        if batch and batch.status == BatchStatus.CLOSED and not include_closed:
+            skipped += 1
+            continue
+        # The same columns the one-session re-grade reads, so a result
+        # re-graded either way is stored identically.
+        draft = db.execute(text("""
+            SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
+                   facility_level, profee_level, query_flag
+            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
+        """), {"s": session_id, "c": chart_id}).fetchone()
+        if not draft:
+            continue
+
+        def _j(v):
+            return json.loads(v) if isinstance(v, str) else (v or [])
+
+        em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
+        graded = _grade_em_entry(db, chart_id, em_data)
+        if graded is None:          # key deleted meanwhile: nothing to grade against
+            continue
+
+        class _Entry:
+            pass
+        entry = _Entry()
+        entry.chart_id = chart_id
+        entry.em_data = em_data
+        entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
+        entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
+        entry.flagged, entry.coder_notes = draft[6], draft[7]
+        entry.facility_level, entry.profee_level = draft[8], draft[9]
+        entry.query_flag = bool(draft[10])
+        result_kwargs, feedback_items = graded
+        _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
+                                result_kwargs=result_kwargs, feedback_items=feedback_items,
+                                ak_rec=None)
         regraded += 1
 
     db.commit()
