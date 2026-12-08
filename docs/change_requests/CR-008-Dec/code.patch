@@ -1,0 +1,1054 @@
+From f35d8eb7036cd23b0b2b10e45f24abde1af2ae5a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:20:41 +0000
+Subject: [PATCH] CR-008-Dec: Join link with Employee ID and PIN
+
+A trainer opens joining on a batch (PracticeLab, Auditor or Assessment)
+and gets a link and a PIN to say in the room. A person opens the link,
+enters their Employee ID and the PIN, and is shown their OWN existing
+access code. The link only looks a code up: it never creates, changes or
+reissues one, and codes handed out by hand keep working whatever happens
+to the link.
+
+- A new link and PIN each time joining opens; open until closed or 12
+  hours, whichever is first. No joining by name.
+- Every attempt is logged against its window (session_events.window_id)
+  and shows in the batch's access activity; a second join for one
+  Employee ID from another browser is flagged.
+- Page /join/{link}; API under /joining (not /join, which the single-
+  container SPA route would collide with). The link is built from the
+  browser's own origin, so it follows whatever host serves the app.
+- No passphrase to open or close joining; the trainer's name is recorded.
+
+Schema: new table join_windows (create_all). Backend before frontend;
+a web server in front of the SPA must route /join/* to index.html.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/main.py                               |   5 +-
+ backend/models/__init__.py                    |   4 +-
+ backend/models/access.py                      |  29 ++
+ backend/routers/join.py                       |  54 ++++
+ backend/services/join_link.py                 | 282 ++++++++++++++++++
+ backend/tests/test_join_link.py               | 152 ++++++++++
+ frontend/src/App.tsx                          |   2 +
+ frontend/src/api.ts                           |   1 +
+ frontend/src/api/joinApi.ts                   |  46 +++
+ frontend/src/components/JoinPanel.tsx         | 100 +++++++
+ frontend/src/components/SessionActivity.tsx   |   7 +-
+ frontend/src/pages/JoinPage.tsx               | 105 +++++++
+ frontend/src/pages/PracticeEntry.tsx          |   4 +-
+ .../src/pages/assessment/SessionsView.tsx     |   2 +
+ frontend/src/pages/auditor/AuditBatches.tsx   |   3 +
+ .../src/pages/practicelab/BatchDetailView.tsx |   4 +
+ 16 files changed, 794 insertions(+), 6 deletions(-)
+ create mode 100644 backend/routers/join.py
+ create mode 100644 backend/services/join_link.py
+ create mode 100644 backend/tests/test_join_link.py
+ create mode 100644 frontend/src/api/joinApi.ts
+ create mode 100644 frontend/src/components/JoinPanel.tsx
+ create mode 100644 frontend/src/pages/JoinPage.tsx
+
+diff --git a/backend/main.py b/backend/main.py
+index 55ee71e..1cce651 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
+ from contextlib import asynccontextmanager
+ from database import init_db
+ from config import settings
+-from routers import codes, charts, upload, reports, feedback, practicelab, resources, assessment, auditor
++from routers import codes, charts, upload, reports, feedback, practicelab, resources, assessment, auditor, join
+ 
+ 
+ @asynccontextmanager
+@@ -28,7 +28,7 @@ FRONTEND_DIR = Path(os.getenv("FRONTEND_DIST", "/app/static"))
+ # rather than fall through to the single-page app.
+ API_PREFIXES = (
+     "/charts", "/upload", "/reports", "/feedback", "/practicelab",
+-    "/resources", "/assessment", "/auditor", "/codes", "/health",
++    "/resources", "/assessment", "/auditor", "/codes", "/joining", "/health",
+     "/docs", "/redoc", "/openapi.json",
+ )
+ 
+@@ -107,6 +107,7 @@ app.include_router(resources.router)
+ app.include_router(assessment.router)
+ app.include_router(auditor.router)
+ app.include_router(codes.router)
++app.include_router(join.router)
+ 
+ 
+ @app.get("/health")
+diff --git a/backend/models/__init__.py b/backend/models/__init__.py
+index 975839f..9433806 100644
+--- a/backend/models/__init__.py
++++ b/backend/models/__init__.py
+@@ -18,7 +18,7 @@ from models.assessment import (
+ from models.codes import (
+     CcExclusion, CodeDescription, CodeSetVersion, DrgWeight, PcsCodeAxis,
+ )
+-from models.access import SessionEvent
++from models.access import JoinWindow, SessionEvent
+ from models.auditor import (
+     AuditSource, AuditAction,
+     AuditKeySet, AuditBatch, AuditBatchAuditor, AuditAllocationCycle,
+@@ -42,6 +42,6 @@ __all__ = [
+     "AuditKeySet", "AuditBatch", "AuditBatchAuditor", "AuditAllocationCycle",
+     "AuditAssignment", "AuditSession", "AuditChartDraft", "AuditResult",
+     "AuditScoringConfig",
+-    "SessionEvent",
++    "SessionEvent", "JoinWindow",
+     "CodeSetVersion", "CodeDescription", "PcsCodeAxis", "CcExclusion", "DrgWeight",
+ ]
+diff --git a/backend/models/access.py b/backend/models/access.py
+index f699a54..84f6597 100644
+--- a/backend/models/access.py
++++ b/backend/models/access.py
+@@ -37,3 +37,32 @@ class SessionEvent(Base):
+ 
+     __table_args__ = (Index("ix_session_events_batch", "module", "batch_id"),)
+ 
++
++class JoinWindow(Base):
++    """
++    One opening of the join link for one batch.
++
++    The link carries `link_code`, never the PIN; the PIN is said in the room.
++    Each opening gets a NEW link code and PIN, so closing and reopening kills
++    every copy of the old link. Open until a trainer closes it or `expires_at`
++    passes (12 hours), whichever is first.
++
++    The link only LOOKS UP a session that already exists, by employee ID. It
++    never creates, changes or reissues one — codes are generated exactly as
++    before, and handing them out by hand keeps working if the link has trouble.
++    """
++
++    __tablename__ = "join_windows"
++
++    id = Column(Integer, primary_key=True)
++    module = Column(String(20), nullable=False)
++    batch_id = Column(Integer, nullable=False)
++    link_code = Column(String(16), nullable=False, unique=True, index=True)
++    pin = Column(String(12), nullable=False)
++    opened_by = Column(Text, nullable=True)
++    opened_at = Column(DateTime(timezone=True), server_default=func.now())
++    expires_at = Column(DateTime(timezone=True), nullable=False)
++    closed_at = Column(DateTime(timezone=True), nullable=True)
++    closed_by = Column(Text, nullable=True)
++
++    __table_args__ = (Index("ix_join_windows_batch", "module", "batch_id"),)
+diff --git a/backend/routers/join.py b/backend/routers/join.py
+new file mode 100644
+index 0000000..ffc1287
+--- /dev/null
++++ b/backend/routers/join.py
+@@ -0,0 +1,54 @@
++"""
++Join link (services/join_link): trainer opens and closes joining per batch;
++a person looks up their own existing code with employee ID + PIN.
++
++Public routes take only the link code; the trainer routes are by module and
++batch. Nothing here creates or changes an access code.
++"""
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel
++from sqlalchemy.orm import Session
++
++from database import get_db
++from services import join_link
++
++# "/joining", not "/join": the page is /join/{code}, and in the one-container
++# deployment an API route on the same path would answer the browser first.
++router = APIRouter(prefix="/joining", tags=["join"])
++
++
++class By(BaseModel):
++    by: str = ""
++
++
++class JoinRequest(BaseModel):
++    emp_id: str = ""
++    pin: str = ""
++    device: str = ""
++
++
++@router.get("/manage/{module}/{batch_id}")
++def join_status(module: str, batch_id: int, db: Session = Depends(get_db)):
++    return join_link.status(db, module, batch_id)
++
++
++@router.post("/manage/{module}/{batch_id}/open")
++def join_open(module: str, batch_id: int, payload: By, db: Session = Depends(get_db)):
++    join_link.open_window(db, module, batch_id, payload.by)
++    return join_link.status(db, module, batch_id)
++
++
++@router.post("/manage/{module}/{batch_id}/close")
++def join_close(module: str, batch_id: int, payload: By, db: Session = Depends(get_db)):
++    join_link.close_window(db, module, batch_id, payload.by)
++    return join_link.status(db, module, batch_id)
++
++
++@router.get("/{link_code}")
++def join_info(link_code: str, db: Session = Depends(get_db)):
++    return join_link.info(db, link_code)
++
++
++@router.post("/{link_code}")
++def join_lookup(link_code: str, payload: JoinRequest, db: Session = Depends(get_db)):
++    return join_link.join(db, link_code, payload.emp_id, payload.pin, payload.device)
+diff --git a/backend/services/join_link.py b/backend/services/join_link.py
+new file mode 100644
+index 0000000..81c13ee
+--- /dev/null
++++ b/backend/services/join_link.py
+@@ -0,0 +1,282 @@
++"""
++The join link: a person opens one link for their batch, types their employee
++ID and the PIN the trainer says in the room, and is shown THEIR OWN existing
++access code.
++
++An add-on for big batches, never a replacement. It only LOOKS UP a session
++that already exists — it never creates, changes or reissues a code — so codes
++are generated exactly as before and handing them out by hand keeps working
++whenever the link has trouble. People without an employee ID use their code.
++
++What protects it, in order:
++  * the link carries a random link code, never the PIN, and both are new each
++    time joining is opened, so a closed window's link and PIN are dead;
++  * it is open only while the trainer leaves it open, and 12 hours at most;
++  * the PIN is compared in constant time, and a window that collects too many
++    wrong PINs stops answering until the trainer opens it again (new PIN);
++  * every join and every refusal is logged with the browser that asked, and a
++    second join for one employee ID from a different browser is flagged —
++    the tell of someone fetching a colleague's code. The one-device lock on
++    the session itself (services/session_claim) then refuses the second
++    browser at the work, whichever got there first.
++"""
++import secrets
++import string
++from datetime import datetime, timedelta, timezone
++from typing import Optional
++
++from fastapi import HTTPException
++from sqlalchemy import func, text
++from sqlalchemy.orm import Session
++
++from models import (
++    AssessmentSession, AuditBatch, AuditBatchAuditor, AuditSession, Batch, BatchStatus,
++    GeneratedAssessment, JoinWindow, SessionEvent,
++)
++from services import session_events
++from services.timeutil import as_utc
++
++MODULES = ("practicelab", "auditor", "assessment")
++OPEN_HOURS = 12
++PIN_DIGITS = 6
++# Wrong PINs one window tolerates before it stops answering. Reopening gives a
++# new PIN and a fresh count, so a mistyping room costs the trainer one click.
++MAX_WRONG_PINS = 25
++ROUTE = {"practicelab": "/practice/", "auditor": "/audit/", "assessment": "/take-assessment/"}
++_LINK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # nothing to misread
++
++
++def _now() -> datetime:
++    return datetime.now(timezone.utc)
++
++
++def _norm(emp: Optional[str]) -> str:
++    return (emp or "").strip().lower()
++
++
++def _check_module(module: str) -> None:
++    if module not in MODULES:
++        raise HTTPException(404, "Unknown module")
++
++
++def batch_label(db: Session, module: str, batch_id: int) -> Optional[dict]:
++    """The batch's name and whether it can still be worked, or None if it does not exist."""
++    if module == "practicelab":
++        b = db.query(Batch).filter(Batch.id == batch_id).first()
++        return b and {"name": b.name, "open": b.status == BatchStatus.OPEN}
++    if module == "auditor":
++        b = db.query(AuditBatch).filter(AuditBatch.id == batch_id).first()
++        return b and {"name": b.name, "open": b.status == BatchStatus.OPEN}
++    a = db.query(GeneratedAssessment).filter(GeneratedAssessment.id == batch_id).first()
++    return a and {"name": a.assessment_name, "open": True}
++
++
++def current_window(db: Session, module: str, batch_id: int) -> Optional[JoinWindow]:
++    """The window open right now, if any (closed or past expiry is not open)."""
++    w = (db.query(JoinWindow)
++         .filter(JoinWindow.module == module, JoinWindow.batch_id == batch_id,
++                 JoinWindow.closed_at.is_(None))
++         .order_by(JoinWindow.id.desc()).first())
++    if w and as_utc(w.expires_at) > _now():
++        return w
++    return None
++
++
++def _close_all(db: Session, module: str, batch_id: int, by: str) -> None:
++    now = _now()
++    for w in db.query(JoinWindow).filter(JoinWindow.module == module,
++                                         JoinWindow.batch_id == batch_id,
++                                         JoinWindow.closed_at.is_(None)).all():
++        w.closed_at, w.closed_by = now, by
++
++
++def open_window(db: Session, module: str, batch_id: int, by: str) -> JoinWindow:
++    """Open joining with a NEW link and PIN; any earlier window for the batch closes."""
++    _check_module(module)
++    label = batch_label(db, module, batch_id)
++    if not label:
++        raise HTTPException(404, "Batch not found")
++    if not label["open"]:
++        raise HTTPException(400, "The batch is closed — reopen it before opening joining.")
++    by = (by or "").strip() or "Trainer"
++    _close_all(db, module, batch_id, by)
++    for _ in range(20):
++        code = "".join(secrets.choice(_LINK_ALPHABET) for _ in range(10))
++        if not db.query(JoinWindow.id).filter(JoinWindow.link_code == code).first():
++            break
++    else:
++        raise HTTPException(500, "Could not open joining. Please retry.")
++    w = JoinWindow(module=module, batch_id=batch_id, link_code=code,
++                   pin="".join(secrets.choice(string.digits) for _ in range(PIN_DIGITS)),
++                   opened_by=by, expires_at=_now() + timedelta(hours=OPEN_HOURS))
++    db.add(w)
++    db.flush()
++    session_events.record(db, module, batch_id, "join-open", actor=by, window_id=w.id,
++                          details=f"Joining opened for {OPEN_HOURS} hours with a new link and PIN.")
++    db.commit()
++    return w
++
++
++def close_window(db: Session, module: str, batch_id: int, by: str) -> None:
++    _check_module(module)
++    by = (by or "").strip() or "Trainer"
++    if current_window(db, module, batch_id):
++        session_events.record(db, module, batch_id, "join-close", actor=by,
++                              details="Joining closed; the link and PIN no longer work.")
++    _close_all(db, module, batch_id, by)
++    db.commit()
++
++
++def _sessions_with_emp(db: Session, module: str, batch_id: int):
++    """(employee-id expression, query) over sessions of the batch that carry one."""
++    if module == "practicelab":
++        return None
++    if module == "auditor":
++        return func.lower(func.trim(AuditSession.emp_id)), db.query(AuditSession).filter(
++            AuditSession.batch_id == batch_id, func.coalesce(AuditSession.emp_id, "") != "")
++    return func.lower(func.trim(AssessmentSession.employee_id)), db.query(AssessmentSession).filter(
++        AssessmentSession.assessment_id == batch_id,
++        func.coalesce(AssessmentSession.employee_id, "") != "")
++
++
++def status(db: Session, module: str, batch_id: int) -> dict:
++    """What the trainer's join panel shows: the open window and who has used it."""
++    _check_module(module)
++    w = current_window(db, module, batch_id)
++    out = {"open": bool(w), "link_code": w.link_code if w else None,
++           "pin": w.pin if w else None,
++           "opened_by": w.opened_by if w else None,
++           "opened_at": w.opened_at.isoformat() if (w and w.opened_at) else None,
++           "expires_at": as_utc(w.expires_at).isoformat() if w else None}
++    # People who can use the link at all: those whose session carries an employee ID.
++    if module == "practicelab":
++        row = db.execute(text(
++            "SELECT COUNT(DISTINCT LOWER(TRIM(bc.emp_id))), "
++            "(SELECT COUNT(DISTINCT coder_name) FROM practice_sessions WHERE batch_id=:b) "
++            "FROM practice_sessions ps JOIN batch_coders bc "
++            "ON bc.batch_id=ps.batch_id AND bc.coder_name=ps.coder_name "
++            "WHERE ps.batch_id=:b AND COALESCE(bc.emp_id,'')<>''"), {"b": batch_id}).fetchone()
++        with_emp, people = row[0] or 0, row[1] or 0
++    else:
++        expr, q = _sessions_with_emp(db, module, batch_id)
++        with_emp = q.with_entities(func.count(func.distinct(expr))).scalar() or 0
++        if module == "auditor":
++            people = db.query(func.count(func.distinct(func.coalesce(
++                func.nullif(AuditSession.emp_id, ""), AuditSession.auditor_name)))).filter(
++                AuditSession.batch_id == batch_id).scalar() or 0
++        else:
++            people = db.query(func.count(AssessmentSession.id)).filter(
++                AssessmentSession.assessment_id == batch_id).scalar() or 0
++    # Counts for the window open now; with none open, for the most recent one.
++    last = w or (db.query(JoinWindow).filter(JoinWindow.module == module,
++                                             JoinWindow.batch_id == batch_id)
++                 .order_by(JoinWindow.id.desc()).first())
++    ev = db.query(SessionEvent).filter(SessionEvent.window_id == (last.id if last else -1))
++    joined = ev.filter(SessionEvent.action.in_(("join", "join-again"))).with_entities(
++        func.count(func.distinct(SessionEvent.session_id))).scalar() or 0
++    refused = ev.filter(SessionEvent.action == "join-refused").count()
++    flagged = ev.filter(SessionEvent.action == "join-again",
++                        SessionEvent.details.like("%different browser%")).count()
++    out.update({"people": people, "with_employee_id": with_emp,
++                "without_employee_id": max(0, people - with_emp),
++                "joined": joined, "not_joined": max(0, with_emp - joined),
++                "refused": refused, "flagged": flagged})
++    return out
++
++
++def _find(db: Session, module: str, batch_id: int, emp: str):
++    """(session id, token, name) for this employee ID in the batch; or an error text."""
++    if module == "practicelab":
++        rows = db.execute(text(
++            "SELECT ps.id, ps.token, ps.coder_name FROM practice_sessions ps "
++            "JOIN batch_coders bc ON bc.batch_id=ps.batch_id AND bc.coder_name=ps.coder_name "
++            "WHERE ps.batch_id=:b AND LOWER(TRIM(bc.emp_id))=:e ORDER BY ps.id DESC"),
++            {"b": batch_id, "e": emp}).fetchall()
++        on_roster = db.execute(text(
++            "SELECT 1 FROM batch_coders WHERE batch_id=:b AND LOWER(TRIM(emp_id))=:e"),
++            {"b": batch_id, "e": emp}).fetchone()
++        rows = [(r[0], r[1], r[2]) for r in rows]
++    elif module == "auditor":
++        rows = [(s.id, s.token, s.auditor_name) for s in db.query(AuditSession).filter(
++            AuditSession.batch_id == batch_id,
++            func.lower(func.trim(AuditSession.emp_id)) == emp).order_by(AuditSession.id.desc())]
++        on_roster = db.query(AuditBatchAuditor.id).filter(
++            AuditBatchAuditor.batch_id == batch_id,
++            func.lower(func.trim(AuditBatchAuditor.emp_id)) == emp).first()
++    else:
++        rows = [(s.id, s.session_token, s.coder_name) for s in db.query(AssessmentSession).filter(
++            AssessmentSession.assessment_id == batch_id,
++            func.lower(func.trim(AssessmentSession.employee_id)) == emp)
++            .order_by(AssessmentSession.id.desc())]
++        on_roster = bool(rows)
++    if not rows:
++        return None, ("Your access code has not been issued yet — ask your trainer."
++                      if on_roster else
++                      "That employee ID is not on this batch. Check it, or ask your trainer for your code.")
++    if len({r[2].strip().lower() for r in rows}) > 1:
++        return None, "That employee ID belongs to more than one person here — ask your trainer for your code."
++    return rows[0], None   # newest first: the latest cycle's code
++
++
++def info(db: Session, link_code: str) -> dict:
++    """What the join page shows before anything is typed. Never the PIN."""
++    w = db.query(JoinWindow).filter(JoinWindow.link_code == (link_code or "").strip().upper()).first()
++    if not w:
++        raise HTTPException(404, "This join link is not valid. Use the access code your trainer gave you.")
++    label = batch_label(db, w.module, w.batch_id) or {"name": "", "open": False}
++    live = w.closed_at is None and as_utc(w.expires_at) > _now() and label["open"]
++    return {"module": w.module, "batch_name": label["name"], "open": live}
++
++
++def join(db: Session, link_code: str, emp_id: str, pin: str, device: str = "") -> dict:
++    """Return the caller's own existing code, or refuse — and log either way."""
++    w = db.query(JoinWindow).filter(JoinWindow.link_code == (link_code or "").strip().upper()).first()
++    if not w:
++        raise HTTPException(404, "This join link is not valid. Use the access code your trainer gave you.")
++    emp = _norm(emp_id)
++    device = (device or "")[:64]
++
++    def refuse(code: int, why: str, log: bool = True):
++        if log:
++            session_events.record(db, w.module, w.batch_id, "join-refused", actor="join link",
++                                  window_id=w.id, emp_id=(emp_id or "").strip()[:50] or None,
++                                  details=f"{why} (browser {device[:8] or 'unknown'})")
++            db.commit()
++        raise HTTPException(code, why)
++
++    label = batch_label(db, w.module, w.batch_id)
++    if w.closed_at is not None or as_utc(w.expires_at) <= _now() or not (label and label["open"]):
++        refuse(410, "Joining is closed for this batch. Use the access code your trainer gave you.", log=False)
++    if not emp:
++        refuse(400, "Enter your employee ID.", log=False)
++
++    wrong = db.query(func.count(SessionEvent.id)).filter(
++        SessionEvent.window_id == w.id, SessionEvent.action == "join-refused",
++        SessionEvent.details.like("Wrong PIN%")).scalar() or 0
++    if wrong >= MAX_WRONG_PINS:
++        refuse(429, "Too many wrong PINs on this link. Ask your trainer for a new PIN.", log=False)
++    if not secrets.compare_digest((pin or "").strip(), w.pin):
++        refuse(403, "Wrong PIN. Check the PIN your trainer gave out.")
++
++    found, why = _find(db, w.module, w.batch_id, emp)
++    if not found:
++        refuse(404, why)
++    session_id, token, name = found
++
++    earlier = db.query(SessionEvent).filter(
++        SessionEvent.module == w.module, SessionEvent.batch_id == w.batch_id,
++        SessionEvent.window_id == w.id,
++        SessionEvent.action.in_(("join", "join-again")), SessionEvent.session_id == session_id).all()
++    if earlier:
++        other = device and any(device[:8] not in (e.details or "") for e in earlier)
++        details = (f"Joined again from a different browser ({device[:8]}) — check this is the same person."
++                   if other else f"Joined again from the same browser ({device[:8] or 'unknown'}).")
++        action = "join-again"
++    else:
++        details, action = f"Shown their code via the join link (browser {device[:8] or 'unknown'}).", "join"
++    session_events.record(db, w.module, w.batch_id, action, actor="join link",
++                          window_id=w.id, session_id=session_id, person=name, emp_id=(emp_id or "").strip()[:50],
++                          details=details)
++    db.commit()
++    return {"name": name, "token": token, "module": w.module,
++            "path": ROUTE[w.module] + token}
+diff --git a/backend/tests/test_join_link.py b/backend/tests/test_join_link.py
+new file mode 100644
+index 0000000..e7e7414
+--- /dev/null
++++ b/backend/tests/test_join_link.py
+@@ -0,0 +1,152 @@
++"""
++The join link (services/join_link): an add-on that LOOKS UP a person's own
++existing code by employee ID + PIN. It never creates or changes a code.
++"""
++import json
++from datetime import timedelta
++
++from sqlalchemy import text
++
++from conftest import seed_question_pool
++from models import AssessmentSession, JoinWindow, SessionEvent
++from services import join_link
++from test_practice_submission_phase3a import _audit_batch, _audit_chart
++
++
++def _assessment(client, db, people=(("Ann", "E1"), ("Ben", "E2"), ("Cal", None))):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Join", "batch_name": "W1",
++        "coders": [{"coder_name": n, "employee_id": e} for n, e in people],
++        "duration_minutes": 30, "total_questions": 5,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False, "randomise": True,
++    }).json()
++    return gen["assessment_id"], {s["coder_name"]: s["session_token"] for s in gen["sessions"]}
++
++
++def _open(client, module, bid):
++    st = client.post(f"/joining/manage/{module}/{bid}/open", json={"by": "Tess"}).json()
++    assert st["open"] and len(st["pin"]) == 6 and st["link_code"]
++    return st
++
++
++def test_assessment_join_returns_the_persons_own_code_and_nothing_else(client, db):
++    aid, tokens = _assessment(client, db)
++    before = {s.id: s.session_token for s in db.query(AssessmentSession).filter_by(assessment_id=aid)}
++    st = _open(client, "assessment", aid)
++    info = client.get(f"/joining/{st['link_code']}").json()
++    assert info == {"module": "assessment", "batch_name": "Join", "open": True}
++    assert "pin" not in json.dumps(info)
++
++    r = client.post(f"/joining/{st['link_code']}", json={"emp_id": " e1 ", "pin": st["pin"], "device": "dev-ann1"})
++    assert r.status_code == 200, r.text
++    assert r.json() == {"name": "Ann", "token": tokens["Ann"], "module": "assessment",
++                        "path": f"/take-assessment/{tokens['Ann']}"}
++    # Codes are looked up, never made or changed.
++    db.expire_all()
++    assert {s.id: s.session_token for s in db.query(AssessmentSession).filter_by(assessment_id=aid)} == before
++
++
++def test_refusals_are_specific_and_logged(client, db):
++    aid, _ = _assessment(client, db)
++    st = _open(client, "assessment", aid)
++    link = st["link_code"]
++    assert client.post(f"/joining/{link}", json={"emp_id": "E1", "pin": "000000x"}).status_code == 403
++    assert client.post(f"/joining/{link}", json={"emp_id": "NOPE", "pin": st["pin"]}).status_code == 404
++    assert client.post(f"/joining/{link}", json={"emp_id": "", "pin": st["pin"]}).status_code == 400
++    ev = db.query(SessionEvent).filter_by(module="assessment", batch_id=aid, action="join-refused").all()
++    assert len(ev) == 2 and ev[0].details.startswith("Wrong PIN") and "not on this batch" in ev[1].details
++    status = client.get(f"/joining/manage/assessment/{aid}").json()
++    assert status["refused"] == 2
++    # Cal has no employee ID: counted as needing a code by hand.
++    assert status["with_employee_id"] == 2 and status["without_employee_id"] == 1
++    assert status["joined"] == 0 and status["not_joined"] == 2
++
++
++def test_a_second_join_from_another_browser_is_flagged(client, db):
++    aid, tokens = _assessment(client, db)
++    st = _open(client, "assessment", aid)
++    for dev in ("dev-ann1", "dev-ann1", "dev-other"):
++        assert client.post(f"/joining/{st['link_code']}",
++                           json={"emp_id": "E1", "pin": st["pin"], "device": dev}).status_code == 200
++    acts = [(e.action, "different browser" in (e.details or "")) for e in
++            db.query(SessionEvent).filter(SessionEvent.module == "assessment",
++                                          SessionEvent.action.in_(("join", "join-again")))
++            .order_by(SessionEvent.id)]
++    assert acts == [("join", False), ("join-again", False), ("join-again", True)]
++    status = client.get(f"/joining/manage/assessment/{aid}").json()
++    assert status["joined"] == 1 and status["flagged"] == 1
++
++
++def test_closing_or_reopening_kills_the_old_link_and_pin(client, db):
++    aid, _ = _assessment(client, db)
++    first = _open(client, "assessment", aid)
++    second = _open(client, "assessment", aid)
++    assert first["link_code"] != second["link_code"]
++    assert client.post(f"/joining/{first['link_code']}",
++                       json={"emp_id": "E1", "pin": first["pin"]}).status_code == 410
++    client.post(f"/joining/manage/assessment/{aid}/close", json={"by": "Tess"})
++    assert client.get(f"/joining/{second['link_code']}").json()["open"] is False
++    assert client.post(f"/joining/{second['link_code']}",
++                       json={"emp_id": "E1", "pin": second["pin"]}).status_code == 410
++    assert client.get(f"/joining/manage/assessment/{aid}").json()["open"] is False
++
++
++def test_it_expires_on_its_own_after_12_hours(client, db):
++    aid, _ = _assessment(client, db)
++    st = _open(client, "assessment", aid)
++    w = db.query(JoinWindow).filter_by(link_code=st["link_code"]).one()
++    w.expires_at = w.expires_at - timedelta(hours=join_link.OPEN_HOURS, minutes=1)
++    db.commit()
++    assert client.post(f"/joining/{st['link_code']}",
++                       json={"emp_id": "E1", "pin": st["pin"]}).status_code == 410
++    assert client.get(f"/joining/manage/assessment/{aid}").json()["open"] is False
++
++
++def test_guessing_the_pin_stops_working(client, db, monkeypatch):
++    monkeypatch.setattr(join_link, "MAX_WRONG_PINS", 3)
++    aid, _ = _assessment(client, db)
++    st = _open(client, "assessment", aid)
++    for _ in range(3):
++        client.post(f"/joining/{st['link_code']}", json={"emp_id": "E1", "pin": "999999x"})
++    r = client.post(f"/joining/{st['link_code']}", json={"emp_id": "E1", "pin": st["pin"]})
++    assert r.status_code == 429
++
++
++def test_an_unknown_link_is_404(client, db):
++    assert client.get("/joining/NOSUCHLINK").status_code == 404
++    assert client.post("/joining/NOSUCHLINK", json={"emp_id": "E1", "pin": "1"}).status_code == 404
++
++
++def test_auditor_join_gives_the_current_cycles_code(client, db):
++    chart = _audit_chart(db, 120)
++    opened = _audit_batch(client, [chart.id], clean_share=0)
++    bid = opened["batch_id"]
++    st = _open(client, "auditor", bid)
++    r = client.post(f"/joining/{st['link_code']}", json={"emp_id": "aud-1", "pin": st["pin"]})
++    assert r.status_code == 200, r.text
++    assert r.json()["name"] == "Auditor One" and r.json()["path"].startswith("/audit/AUD-")
++
++
++def test_practicelab_join_reads_the_emp_id_from_the_roster(client, db):
++    from models import Batch, BatchCoder, BatchStatus, Specialty
++    b = Batch(name="PL", specialty=Specialty.IP_DRG, status=BatchStatus.OPEN, created_by="t",
++              charts_per_coder=1, is_direct_assignment=False, use_weighted=True, use_dpo=False,
++              force_closed=False)
++    db.add(b); db.flush()
++    db.add_all([BatchCoder(batch_id=b.id, coder_name="Asha", emp_id="E77"),
++                BatchCoder(batch_id=b.id, coder_name="Bo", emp_id="E78")])
++    db.commit()
++    db.execute(text("INSERT INTO practice_sessions (batch_id, coder_name, specialty, token, chart_ids, status) "
++                    "VALUES (:b,'Asha','IP-DRG','PRC-ASHA0001','[]','pending')"), {"b": b.id})
++    db.commit()
++    st = _open(client, "practicelab", b.id)
++    r = client.post(f"/joining/{st['link_code']}", json={"emp_id": "E77", "pin": st["pin"]})
++    assert r.json()["token"] == "PRC-ASHA0001" and r.json()["path"] == "/practice/PRC-ASHA0001"
++    # On the roster but no code issued yet: told so, not "not on this batch".
++    r = client.post(f"/joining/{st['link_code']}", json={"emp_id": "E78", "pin": st["pin"]})
++    assert r.status_code == 404 and "not been issued" in r.json()["detail"]
++    # A closed batch cannot open joining.
++    b.status = BatchStatus.CLOSED; db.commit()
++    assert client.post(f"/joining/manage/practicelab/{b.id}/open", json={}).status_code == 400
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index a61d15c..7b134de 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -16,6 +16,7 @@ const TakeAssessmentEntry   = lazy(() => import('./pages/TakeAssessmentEntry').t
+ const TakeAssessmentSession = lazy(() => import('./pages/TakeAssessmentSession').then(m => ({ default: m.TakeAssessmentSession })))
+ const PracticeEntry         = lazy(() => import('./pages/PracticeEntry').then(m => ({ default: m.PracticeEntry })))
+ const PracticeSession       = lazy(() => import('./pages/PracticeSession').then(m => ({ default: m.PracticeSession })))
++const JoinPage              = lazy(() => import('./pages/JoinPage').then(m => ({ default: m.JoinPage })))
+ const AuditSession          = lazy(() => import('./pages/AuditSession').then(m => ({ default: m.AuditSession })))
+ const TrainerAuditor        = lazy(() => import('./pages/TrainerAuditor').then(m => ({ default: m.TrainerAuditor })))
+ 
+@@ -52,6 +53,7 @@ export default function App() {
+           <Route path="/practice" element={<PracticeEntry />} />
+           <Route path="/practice/:token" element={<PracticeSession />} />
+           <Route path="/audit/:token" element={<AuditSession />} />
++          <Route path="/join/:code" element={<JoinPage />} />
+         </Routes>
+       </Suspense>
+     </BrowserRouter>
+diff --git a/frontend/src/api.ts b/frontend/src/api.ts
+index eaba20a..86970f5 100644
+--- a/frontend/src/api.ts
++++ b/frontend/src/api.ts
+@@ -4,3 +4,4 @@ export * from './api/practicelabApi'
+ export * from './api/reportsApi'
+ export * from './api/assessmentApi'
+ export * from './api/auditorApi'
++export * from './api/joinApi'
+diff --git a/frontend/src/api/joinApi.ts b/frontend/src/api/joinApi.ts
+new file mode 100644
+index 0000000..d76812f
+--- /dev/null
++++ b/frontend/src/api/joinApi.ts
+@@ -0,0 +1,46 @@
++import api from './client'
++import { deviceId } from '../hooks/useDeviceId'
++
++/** The join link (backend services/join_link): looks up a person's OWN existing code. */
++export type JoinModule = 'practicelab' | 'auditor' | 'assessment'
++
++export interface JoinStatus {
++  open: boolean
++  link_code: string | null
++  pin: string | null
++  opened_by: string | null
++  opened_at: string | null
++  expires_at: string | null
++  people: number
++  with_employee_id: number
++  without_employee_id: number
++  joined: number
++  not_joined: number
++  refused: number
++  flagged: number
++}
++
++export async function getJoinStatus(module: JoinModule, batchId: number) {
++  const { data } = await api.get(`/joining/manage/${module}/${batchId}`)
++  return data as JoinStatus
++}
++
++export async function openJoining(module: JoinModule, batchId: number, by: string) {
++  const { data } = await api.post(`/joining/manage/${module}/${batchId}/open`, { by })
++  return data as JoinStatus
++}
++
++export async function closeJoining(module: JoinModule, batchId: number, by: string) {
++  const { data } = await api.post(`/joining/manage/${module}/${batchId}/close`, { by })
++  return data as JoinStatus
++}
++
++export async function getJoinInfo(linkCode: string) {
++  const { data } = await api.get(`/joining/${linkCode}`)
++  return data as { module: JoinModule; batch_name: string; open: boolean }
++}
++
++export async function joinWithPin(linkCode: string, empId: string, pin: string) {
++  const { data } = await api.post(`/joining/${linkCode}`, { emp_id: empId, pin, device: deviceId() })
++  return data as { name: string; token: string; module: JoinModule; path: string }
++}
+diff --git a/frontend/src/components/JoinPanel.tsx b/frontend/src/components/JoinPanel.tsx
+new file mode 100644
+index 0000000..756a579
+--- /dev/null
++++ b/frontend/src/components/JoinPanel.tsx
+@@ -0,0 +1,100 @@
++import { useCallback, useEffect, useState } from 'react'
++import { Copy, Link2, RefreshCw, X } from 'lucide-react'
++import toast from 'react-hot-toast'
++import { closeJoining, getJoinStatus, JoinModule, JoinStatus, openJoining } from '../api/joinApi'
++
++/**
++ * The trainer's switch for the join link on one batch. An add-on: codes are
++ * issued and work exactly as before, and handing them out by hand is the
++ * fallback whenever the link has trouble.
++ */
++export function JoinPanel({ module, batchId, trainer, batchOpen = true, reloadKey }: {
++  module: JoinModule; batchId: number; trainer: string; batchOpen?: boolean; reloadKey?: unknown
++}) {
++  const [st, setSt] = useState<JoinStatus | null>(null)
++  const [busy, setBusy] = useState(false)
++
++  const load = useCallback(() => {
++    getJoinStatus(module, batchId).then(setSt).catch(() => {})
++  }, [module, batchId])
++  useEffect(() => { load() }, [load, reloadKey])
++  // While open, the counts are the point: people are joining as the trainer watches.
++  useEffect(() => {
++    if (!st?.open) return
++    const t = setInterval(load, 20000)
++    return () => clearInterval(t)
++  }, [st?.open, load])
++
++  async function act(kind: 'open' | 'renew' | 'close') {
++    if (kind === 'renew' && !window.confirm('Issue a new link and PIN? The current link and PIN stop working at once.')) return
++    if (kind === 'close' && !window.confirm('Close joining? The link and PIN stop working; access codes are unaffected.')) return
++    setBusy(true)
++    try {
++      setSt(kind === 'close' ? await closeJoining(module, batchId, trainer) : await openJoining(module, batchId, trainer))
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not change joining')
++    } finally { setBusy(false) }
++  }
++
++  if (!st) return null
++  const link = st.link_code ? `${window.location.origin}/join/${st.link_code}` : ''
++  const btn = { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '5px 11px', borderRadius: 7,
++                fontSize: 12, fontWeight: 700, cursor: 'pointer', border: '1px solid #e5e7eb', background: '#fff' }
++  const stat = (n: number, label: string, colour = '#374151') => (
++    <span style={{ fontSize: 12, color: '#6b7280' }}><strong style={{ color: colour }}>{n}</strong> {label}</span>
++  )
++
++  return (
++    <div style={{ border: '1px solid #e0e7ff', background: st.open ? '#f5f7ff' : '#fafafa', borderRadius: 10,
++                  padding: '10px 14px', margin: '10px 0' }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
++        <Link2 size={14} color="#4f46e5" />
++        <span style={{ fontWeight: 700, fontSize: 13, color: '#374151' }}>Join link</span>
++        {!st.open && (
++          <>
++            <span style={{ fontSize: 12, color: '#9ca3af' }}>
++              Off. People with an employee ID can fetch their own code with a PIN; codes themselves do not change.
++            </span>
++            <button style={{ ...btn, color: '#4f46e5', marginLeft: 'auto', opacity: batchOpen ? 1 : 0.5,
++                             cursor: batchOpen ? 'pointer' : 'not-allowed' }}
++              disabled={busy || !batchOpen} title={batchOpen ? undefined : 'Reopen the batch first'}
++              onClick={() => act('open')}>
++              Open joining
++            </button>
++          </>
++        )}
++        {st.open && (
++          <>
++            <code style={{ fontSize: 12, background: '#fff', border: '1px solid #e0e7ff', borderRadius: 6, padding: '3px 8px', color: '#4338ca' }}>{link}</code>
++            <button style={{ ...btn, padding: '3px 8px', color: '#6b7280' }} title="Copy link"
++              onClick={() => { navigator.clipboard?.writeText(link); toast.success('Link copied') }}>
++              <Copy size={12} />
++            </button>
++            <span style={{ fontSize: 12, color: '#6b7280' }}>PIN</span>
++            <span style={{ fontSize: 18, fontWeight: 800, letterSpacing: 3, fontFamily: 'monospace', color: '#111' }}>{st.pin}</span>
++            <span style={{ fontSize: 11, color: '#9ca3af' }}>
++              closes {st.expires_at ? new Date(st.expires_at).toLocaleString() : ''}
++            </span>
++            <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
++              <button style={{ ...btn, color: '#4f46e5' }} disabled={busy} onClick={() => act('renew')}>
++                <RefreshCw size={12} /> New PIN
++              </button>
++              <button style={{ ...btn, color: '#dc2626' }} disabled={busy} onClick={() => act('close')}>
++                <X size={12} /> Close joining
++              </button>
++            </span>
++          </>
++        )}
++      </div>
++      {(st.open || st.joined > 0 || st.refused > 0) && (
++        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8 }}>
++          {stat(st.joined, `of ${st.with_employee_id} joined`, '#059669')}
++          {stat(st.not_joined, 'not yet')}
++          {st.without_employee_id > 0 && stat(st.without_employee_id, 'have no employee ID — give them their code', '#b45309')}
++          {st.refused > 0 && stat(st.refused, 'refused attempts', '#dc2626')}
++          {st.flagged > 0 && stat(st.flagged, 'joined again from another browser — check the activity list', '#dc2626')}
++        </div>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index cb7fd5a..8f962b8 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -4,7 +4,7 @@ import api from '../api/client'
+ 
+ /**
+  * Everything done to a batch's access: devices released, codes reissued,
+- * and people added late.
++ * people added late, and joins through the link (including refused ones).
+  * Newest first, paged from the server and scrolling inside its own height,
+  * because on a batch of hundreds this list is long.
+  */
+@@ -17,6 +17,11 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   release: { text: 'Device released', colour: '#c2410c' },
+   reissue: { text: 'New code', colour: '#4f46e5' },
+   add: { text: 'Added late', colour: '#059669' },
++  join: { text: 'Joined via link', colour: '#0369a1' },
++  'join-again': { text: 'Joined again', colour: '#b45309' },
++  'join-refused': { text: 'Join refused', colour: '#dc2626' },
++  'join-open': { text: 'Joining opened', colour: '#6b7280' },
++  'join-close': { text: 'Joining closed', colour: '#6b7280' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/JoinPage.tsx b/frontend/src/pages/JoinPage.tsx
+new file mode 100644
+index 0000000..06b34fc
+--- /dev/null
++++ b/frontend/src/pages/JoinPage.tsx
+@@ -0,0 +1,105 @@
++import { useEffect, useState } from 'react'
++import { useNavigate, useParams } from 'react-router-dom'
++import { AlertCircle, ArrowRight, Copy, KeyRound } from 'lucide-react'
++import toast from 'react-hot-toast'
++import { getJoinInfo, joinWithPin, JoinModule } from '../api/joinApi'
++import { entryStyles } from './PracticeEntry'
++
++/**
++ * The join link: employee ID + the PIN said in the room shows a person THEIR
++ * OWN access code. It never makes or changes one, so the code a trainer hands
++ * out by hand is the same code, and still works if this page does not.
++ */
++const MODULE_LABEL: Record<JoinModule, string> = {
++  practicelab: 'PracticeLab', auditor: 'Audit', assessment: 'Assessment',
++}
++const CODE_PAGE: Record<JoinModule, string> = {
++  practicelab: '/practice', auditor: '/practice', assessment: '/take-assessment',
++}
++const s: Record<string, React.CSSProperties> = {
++  ...entryStyles,
++  label: { fontSize: 12, fontWeight: 700, color: '#374151', alignSelf: 'flex-start', marginBottom: -10 },
++  code: { fontSize: 26, fontWeight: 800, fontFamily: 'monospace', letterSpacing: 2, color: '#059669',
++          background: '#ecfdf5', border: '2px dashed #6ee7b7', borderRadius: 12, padding: '12px 20px' },
++}
++
++export function JoinPage() {
++  const { code = '' } = useParams()
++  const navigate = useNavigate()
++  const [info, setInfo] = useState<{ module: JoinModule; batch_name: string; open: boolean } | null>(null)
++  const [missing, setMissing] = useState(false)
++  const [emp, setEmp] = useState('')
++  const [pin, setPin] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [error, setError] = useState('')
++  const [found, setFound] = useState<{ name: string; token: string; path: string } | null>(null)
++
++  useEffect(() => {
++    getJoinInfo(code).then(setInfo).catch(() => setMissing(true))
++  }, [code])
++
++  async function submit() {
++    if (!emp.trim() || !pin.trim()) return
++    setBusy(true); setError('')
++    try {
++      setFound(await joinWithPin(code, emp.trim(), pin.trim()))
++    } catch (e: any) {
++      setError(e?.response?.data?.detail || 'Could not look up your code. Use the code your trainer gave you.')
++    } finally { setBusy(false) }
++  }
++
++  const fallback = info ? CODE_PAGE[info.module] : '/practice'
++  return (
++    <div style={s.page}>
++      <div style={s.blob1} />
++      <div style={s.blob2} />
++      <div style={s.card}>
++        <div style={s.iconWrap}><KeyRound size={30} color="#059669" /></div>
++        <div style={s.title}>{info ? `Join ${MODULE_LABEL[info.module]}` : 'Join'}</div>
++        {info && <div style={s.sub}><strong>{info.batch_name}</strong></div>}
++
++        {missing && (
++          <div style={s.errorBox}><AlertCircle size={14} /><span>This join link is not valid. Use the access code your trainer gave you.</span></div>
++        )}
++        {info && !info.open && !found && (
++          <div style={s.errorBox}><AlertCircle size={14} /><span>Joining is closed for this batch. Use the access code your trainer gave you.</span></div>
++        )}
++
++        {info?.open && !found && (
++          <>
++            <div style={s.label}>Employee ID</div>
++            <input style={s.input} value={emp} autoFocus autoComplete="off"
++              onChange={e => { setEmp(e.target.value); setError('') }} />
++            <div style={s.label}>PIN from your trainer</div>
++            <input style={s.input} value={pin} inputMode="numeric" autoComplete="off" maxLength={12}
++              onChange={e => { setPin(e.target.value.replace(/\s/g, '')); setError('') }}
++              onKeyDown={e => e.key === 'Enter' && submit()} />
++            {error && <div style={s.errorBox}><AlertCircle size={14} color="#dc2626" /><span>{error}</span></div>}
++            <button style={{ ...s.btn, opacity: busy || !emp.trim() || !pin.trim() ? 0.65 : 1 }}
++              disabled={busy || !emp.trim() || !pin.trim()} onClick={submit}>
++              {busy ? 'Checking…' : <><ArrowRight size={15} /> Show my code</>}
++            </button>
++            <div style={s.note}>No employee ID? Use the access code your trainer gives you.</div>
++          </>
++        )}
++
++        {found && (
++          <>
++            <div style={s.sub}>{found.name}, your access code is</div>
++            <div style={s.code}>{found.token}</div>
++            <button style={{ ...s.btn, background: '#fff', color: '#059669', border: '1px solid #a7f3d0' }}
++              onClick={() => { navigator.clipboard?.writeText(found.token); toast.success('Code copied') }}>
++              <Copy size={14} /> Copy code
++            </button>
++            <button style={s.btn} onClick={() => navigate(found.path)}>
++              <ArrowRight size={15} /> Open my session
++            </button>
++            <div style={s.note}>
++              Keep this code. If this link is closed later, enter it at {window.location.origin}{fallback}.
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/PracticeEntry.tsx b/frontend/src/pages/PracticeEntry.tsx
+index 200a1f9..3acb00f 100644
+--- a/frontend/src/pages/PracticeEntry.tsx
++++ b/frontend/src/pages/PracticeEntry.tsx
+@@ -79,7 +79,8 @@ export function PracticeEntry() {
+   )
+ }
+ 
+-const s: Record<string, React.CSSProperties> = {
++// Exported for the join page, which is the same kind of front door.
++export const entryStyles: Record<string, React.CSSProperties> = {
+   page: { minHeight: '100vh', background: 'linear-gradient(135deg, #d1fae5 0%, #dbeafe 50%, #ede9fe 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui, sans-serif', position: 'relative', overflow: 'hidden' },
+   blob1: { position: 'absolute', top: -100, left: -100, width: 400, height: 400, borderRadius: '50%', background: 'radial-gradient(circle, #6ee7b7, #059669, transparent)', opacity: 0.18, filter: 'blur(70px)', pointerEvents: 'none' },
+   blob2: { position: 'absolute', bottom: -60, right: -60, width: 300, height: 300, borderRadius: '50%', background: 'radial-gradient(circle, #60a5fa, #3b82f6, transparent)', opacity: 0.15, filter: 'blur(60px)', pointerEvents: 'none' },
+@@ -92,3 +93,4 @@ const s: Record<string, React.CSSProperties> = {
+   btn: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'center', width: '100%', padding: '13px', background: 'linear-gradient(135deg, #059669, #0d9488)', color: '#fff', border: 'none', borderRadius: 10, cursor: 'pointer', fontSize: 15, fontWeight: 700 },
+   note: { fontSize: 12, color: '#9ca3af', textAlign: 'center', lineHeight: 1.6 },
+ }
++const s = entryStyles
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index ea5d9d2..f97d331 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -17,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
+ import { AddLatePerson } from '../../components/AddLatePerson'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+ 
+ const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
+@@ -419,6 +420,7 @@ export function SessionsView() {
+             ))}
+           </div>
+ 
++          {selectedId && <JoinPanel module="assessment" batchId={selectedId as number} trainer={trainerName()} reloadKey={sessions} />}
+           <div style={s.tableWrap}>
+             <table style={s.table}>
+               <thead>
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index 1f1599d..b836c5a 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -18,6 +18,7 @@ import {
+ import { CoderPicker } from '../../components/CoderPicker'
+ import { AddLatePerson } from '../../components/AddLatePerson'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import { DIFFICULTIES } from '../practicelab/shared'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+@@ -1272,6 +1273,8 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+             Access codes are grouped by allocation cycle. Emp ID is shown here so
+             same-name auditors can be distributed and tracked without ambiguity.
+           </div>
++          <JoinPanel module="auditor" batchId={batchId} trainer={trainer}
++            batchOpen={batch.status === 'Open'} reloadKey={batch} />
+           {codes.length > 12 && (
+             <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
+               <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index a002866..95221ce 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -16,6 +16,7 @@ import api from '../../api/client'
+ import { SPECIALTY_COLORS } from '../../theme'
+ import { trainerName } from './shared'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import { InsightsPanel } from './InsightsPanel'
+ import styles from './styles'
+ import { vocab } from './directVocab'
+@@ -1081,6 +1082,9 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       </div>
+ 
++      {existing.length > 0 && (
++        <JoinPanel module="practicelab" batchId={batchId} trainer={trainerName()} batchOpen={batchOpen} reloadKey={existing} />
++      )}
+       {expanded && existing.length > 12 && (
+         <input value={who} onChange={e => setWho(e.target.value)}
+           placeholder={`Find a coder among ${existing.length}`}
+-- 
+2.43.0
+

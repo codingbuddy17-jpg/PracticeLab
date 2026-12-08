@@ -210,6 +210,52 @@ CRS.append({
                 "now always show it; coders see theirs only when the batch allows."),
 })
 
+CRS.append({
+    "id": "CR-005-Dec", "title": "Assessment question results, and correcting a question's key for the whole assessment",
+    "kind": "C", "module": "Assessment drill-down, session review, responses export", "score_impact": "Yes",
+    "schema": "assessment_responses.voided", "commits": "40920df", "date": "2026-12-08", "order": "After CR-004-Dec; backend first",
+    "spec": "change_requests/CR-005-Dec/CR-005-Dec.md",
+    "summary": ("Who answered each question right or wrong; re-key (by option text) or void a question across every "
+                "paper of an assessment, re-grading what was submitted. Scores move only when a trainer does it."),
+})
+
+CRS.append({
+    "id": "CR-006-Dec", "title": "Auditor Matrix tab bounded for large batches",
+    "kind": "A", "module": "Auditor analytics, Matrix tab", "score_impact": "No",
+    "schema": "None", "commits": "73fa587", "date": "2026-12-08", "order": "Any time",
+    "spec": "change_requests/CR-006-Dec/CR-006-Dec.md",
+    "summary": "Search past a dozen auditors and a page at a time, so the tab no longer grows with the batch.",
+})
+
+CRS.append({
+    "id": "CR-007-Dec", "title": "Access management in all three modules",
+    "kind": "C", "module": "PracticeLab, Auditor and Assessment batches; session screens", "score_impact": "No",
+    "schema": "session_events (new table); assessment_sessions.active_device, last_seen_at",
+    "commits": "66b11cd", "date": "2026-12-08", "order": "After CR-005-Dec; backend first",
+    "spec": "change_requests/CR-007-Dec/CR-007-Dec.md",
+    "summary": ("Release a browser, reissue a code and add someone late, in all three modules, every action logged; "
+                "the assessment one-device lock; the claim now covers save and submit."),
+})
+
+CRS.append({
+    "id": "CR-008-Dec", "title": "Join link with Employee ID and PIN",
+    "kind": "C", "module": "PracticeLab, Auditor and Assessment batches; public page /join/{link}", "score_impact": "No",
+    "schema": "join_windows (new table)", "commits": "f35d8eb", "date": "2026-12-08",
+    "order": "After CR-007-Dec; backend first; route /join/* to index.html",
+    "spec": "change_requests/CR-008-Dec/CR-008-Dec.md",
+    "summary": ("A link and a PIN said in the room show a person their own existing access code. Looks up only; "
+                "never creates or changes a code."),
+})
+
+CRS.append({
+    "id": "CR-009-Dec", "title": "Assessment batch TNI revamp, and the batch TNI workbook",
+    "kind": "C", "module": "Assessment analytics, batch PDF, coder PDF", "score_impact": "No",
+    "schema": "None", "commits": "ae97e6b", "date": "2026-12-08", "order": "After CR-005-Dec; backend first",
+    "spec": "change_requests/CR-009-Dec/CR-009-Dec.md",
+    "summary": ("TNI built once server-side: RAG 85/75, minimum evidence, merged topic spellings, why and what to do, "
+                "progress across papers, trainer-only coder actions, and a six-sheet workbook."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -230,6 +276,11 @@ SAME_BACKEND = {
     "CR-002-Dec": "git am code.patch; deploy. Re-grade a session to see it under the new rule.",
     "CR-003-Dec": "git am code.patch; deploy (2 columns added at startup); check logs for 'Migration DDL failed'.",
     "CR-004-Dec": "git am code.patch; deploy.",
+    "CR-005-Dec": "git am code.patch; deploy (1 column added at startup); check logs for 'Migration DDL failed'.",
+    "CR-006-Dec": "git am code.patch; deploy.",
+    "CR-007-Dec": "git am code.patch; deploy (table and 2 columns added at startup); check logs for 'Migration DDL failed'.",
+    "CR-008-Dec": "git am code.patch; deploy (table added at startup); route /join/* to index.html if a web server fronts the SPA.",
+    "CR-009-Dec": "git am code.patch; deploy.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -492,6 +543,73 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-009-Dec ──
+    ("CR-009-Dec", "Backend", "backend/services/assessment_tni.py · assessment_tni_export.py", "build_tni · tni_workbook", "Added",
+     "One server-side TNI: bands, evidence, merged topics, suspect questions, gap type, coder actions, progress; workbook.",
+     "—", "One build feeds screen, PDF and workbook.", "Implement in .NET", "No", "CR-009-Dec"),
+    ("CR-009-Dec", "Backend", "backend/routers/assessment_pkg/analytics.py", "batch-drill/{batch_name} · GET /analytics/batch-tni.xlsx", "Modified",
+     "Drill returns tni and amber_at; weak/strong at 85; topic names merged in every topic reader; new workbook route.",
+     "Coaching bands; topics split by spelling.", "RAG 85/75 from the TNI.", "Implement in .NET", "No", "CR-009-Dec"),
+    ("CR-009-Dec", "Backend", "backend/services/pdf_report_service.py", "_batch_tni_section · _rag_cell · coder strong/weak", "Modified",
+     "Batch PDF TNI section replaces TNI and Topic Accuracy; coder PDF on 85/75.", "Pass mark / 80 thresholds.", "RAG bands.",
+     "Implement in .NET", "No", "CR-009-Dec"),
+    ("CR-009-Dec", "Frontend", "frontend/src/pages/assessment/analytics/TniPanel.tsx · BatchAnalysisTab · ByTopicTab · CoderHistoryTab · AssessmentDrillTab · helpers",
+     "TNI panel · topic colours · TNI (.xlsx) button", "Added/Modified", "New TNI panel; every topic colour on 85/75.",
+     "Topic colours on the score scale.", "RAG bands.", "Apply patch", "No", "CR-009-Dec"),
+    ("CR-009-Dec", "Test", "backend/tests/test_assessment_tni.py", "14 tests", "Added",
+     "Bands, evidence, merging, suspect questions, gaps, actions, progress, workbook, PDF.", "—", "—", "None (reference)", "No", "CR-009-Dec"),
+    # ── CR-008-Dec ──
+    ("CR-008-Dec", "Database", "backend/models/access.py", "join_windows", "Added",
+     "New ORM table, built by create_all.", "—", "Created at startup.", "Run DDL", "No", "CR-008-Dec"),
+    ("CR-008-Dec", "Backend", "backend/routers/join.py · services/join_link.py · main.py", "/joining/manage/{module}/{batch_id} (open, close) · /joining/{link_code}", "Added",
+     "Open/close joining (new link and PIN each time, 12 h max); look up a person's own code by Employee ID + PIN; every attempt logged.",
+     "Codes handed out by hand only.", "Link + PIN shows the person their own code.", "Implement in .NET", "No", "CR-008-Dec"),
+    ("CR-008-Dec", "Frontend", "frontend/src/pages/JoinPage.tsx · components/JoinPanel.tsx · api/joinApi.ts · App.tsx · three batch screens",
+     "/join/:code page · Join panel", "Added", "Public join page; trainer panel in all three batch screens.", "—", "—",
+     "Apply patch; route /join/* to index.html", "No", "CR-008-Dec"),
+    ("CR-008-Dec", "Test", "backend/tests/test_join_link.py", "join link", "Added",
+     "Lookup, wrong PIN, closed/expired, new link on reopen, second browser flagged, nothing created.", "—", "—", "None (reference)", "No", "CR-008-Dec"),
+    # ── CR-007-Dec ──
+    ("CR-007-Dec", "Database", "backend/models/access.py · database.py · models/assessment.py",
+     "session_events · assessment_sessions.active_device, last_seen_at", "Added",
+     "New ORM table; two nullable columns via _add_col.", "—", "Added at startup.", "Run DDL", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Backend", "backend/routers/assessment_pkg/sessions.py · take.py", "release · reissue · sessions/add · session-events · _claim",
+     "Added/Modified", "Assessment one-device lock on start, save and submit; release; reissue; late candidates; activity list.",
+     "No lock on assessment papers.", "One browser per paper; trainer releases.", "Implement in .NET", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Backend", "backend/routers/auditor_pkg/batches.py · sessions.py", "batches/{id}/auditors · sessions/{id}/reissue · session-events · late_auditors",
+     "Added/Modified", "Add late auditors into the current cycle; reissue; claim on save and submit; activity list.",
+     "Claim on open only.", "Claim on open, save and submit.", "Implement in .NET", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Backend", "backend/routers/practicelab_pkg/batches.py · practice_sessions.py", "practice-sessions/{id}/reissue · session-events · submit",
+     "Added/Modified", "Reissue; claim on submit; activity list; added_by recorded.", "Claim on open only.", "Claim on open and submit.",
+     "Implement in .NET", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Backend", "backend/services/session_events.py · session_tokens.py · assessment_late.py", "record · unique_token · add_people", "Added",
+     "One activity log; module-format tokens; late papers drawn from the assessment's own questions.", "—", "—",
+     "Implement in .NET", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Frontend", "frontend/src/components/SessionActivity.tsx · AddLatePerson.tsx · three batch screens · PracticeSession · TakeAssessmentSession",
+     "Release / New code / Add late · access activity · device on save and submit", "Added/Modified",
+     "Same three actions on every batch screen; lists search and scroll.", "—", "—", "Apply patch", "No", "CR-007-Dec"),
+    ("CR-007-Dec", "Test", "backend/tests/test_assessment_device_lock.py · test_auditor_device_release.py · test_session_reissue.py · test_late_people.py",
+     "4 files", "Added", "Lock, release, reissue, late people.", "—", "—", "None (reference)", "No", "CR-007-Dec"),
+    # ── CR-006-Dec ──
+    ("CR-006-Dec", "Frontend", "frontend/src/pages/auditor/AuditAnalytics.tsx", "Matrix tab", "Modified",
+     "Search past a dozen; a page at a time.", "Every auditor, unbounded.", "Bounded.", "Apply patch", "No", "CR-006-Dec"),
+    # ── CR-005-Dec ──
+    ("CR-005-Dec", "Database", "backend/database.py · models/assessment.py", "assessment_responses.voided", "Added",
+     "BOOLEAN NOT NULL DEFAULT FALSE via _add_col.", "—", "Added at startup.", "Run DDL", "No", "CR-005-Dec"),
+    ("CR-005-Dec", "Backend", "backend/services/assessment_rekey.py · export.py", "POST /{assessment_id}/question/{question_id}/change", "Added",
+     "Re-key by option text or void a question on every paper of one assessment; re-grade submitted papers.",
+     "A wrong key could not be corrected after generation.", "Corrected once for the whole assessment.", "Implement in .NET",
+     "Yes (only when a trainer corrects)", "CR-005-Dec"),
+    ("CR-005-Dec", "Backend", "backend/services/assessment_question_summary.py · export.py", "GET /{assessment_id}/question-summary · responses export sheets",
+     "Added", "Who answered each question right, wrong (with choice) or skipped; two new export sheets; pass mark colour.",
+     "Row colour fixed at 80.", "Paper's own pass mark.", "Implement in .NET", "No", "CR-005-Dec"),
+    ("CR-005-Dec", "Backend", "backend/services/assessment_scoring.py · analytics.py · take.py", "answered() · is_voided · _TRAINER_ONLY_FIELDS",
+     "Modified", "A voided answer counts for no one; never sent to a coder.", "—", "—", "Implement in .NET", "Yes (voided answers)", "CR-005-Dec"),
+    ("CR-005-Dec", "Frontend", "frontend/src/pages/assessment/analytics/QuestionDetail.tsx · AssessmentDrillTab.tsx · SessionsView.tsx",
+     "question detail · VOIDED / KEY CORRECTED badges", "Added/Modified", "Open a question; correct or void it.", "—", "—",
+     "Apply patch", "No", "CR-005-Dec"),
+    ("CR-005-Dec", "Test", "backend/tests/test_assessment_question_rekey.py", "rekey/void", "Added",
+     "Re-key by text, void/unvoid, override precedence, mid-paper coder, statement count.", "—", "—", "None (reference)", "Yes", "CR-005-Dec"),
     # ── CR-004-Dec ──
     ("CR-004-Dec", "Backend", "backend/routers/practicelab_pkg/grading.py · analytics.py · practice_sessions.py",
      "batch results · coder summary · _build_coder_results(for_trainer)", "Modified",

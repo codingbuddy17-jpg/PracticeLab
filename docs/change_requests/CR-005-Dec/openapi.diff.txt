@@ -1,0 +1,26 @@
+NEW ROUTES
+  GET   /assessment/{assessment_id}/question-summary
+        every question of the assessment: who answered it right, wrong (with the option chosen) and who skipped it
+  POST  /assessment/{assessment_id}/question/{question_id}/change   body QuestionChange
+        action: rekey | void | unvoid; correct_text (rekey: the right option's TEXT); reason; trainer_name;
+        update_bank (also correct the question bank). Passphrase-gated like its neighbours: the frontend sends
+        it in the X-Admin-Passphrase header (the "passphrase" query parameter in the OpenAPI document is the
+        shared dependency's fallback; never put it in a URL).
+        Returns {old_key, new_key, papers_changed, scores_changed, pass_fail_changed,
+                 answers_now_correct, answers_now_wrong, bank}
+
+NEW SCHEMA
+  QuestionChange: action*, reason*, trainer_name*, correct_text, update_bank
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  GET /assessment/analytics/assessment/{assessment_id}: question_accuracy[].voided, question_accuracy[].key_corrected;
+      a voided question is listed last and left out of the topic and difficulty figures
+  GET /assessment/{id}/session/{session_id}/review: questions[].voided, questions[].key_corrected;
+      is_correct is false for a voided question
+  POST answer override on a voided answer: 400 (restore the question first)
+  GET /assessment/{id}/export-responses.xlsx: new sheets Question Summary and Answers by Person;
+      row colour now uses the paper's own pass mark (was a fixed 80); voided answers read "Voided, not scored"
+  Coder-facing paper (/assessment/take/...): rekey_history, voided and void_history are never sent
+
+SCHEMA (added automatically at startup)
+  assessment_responses.voided   BOOLEAN NOT NULL DEFAULT FALSE

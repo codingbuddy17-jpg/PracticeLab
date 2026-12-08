@@ -1,0 +1,34 @@
+NEW ROUTES
+  POST  /assessment/sessions/{session_id}/release          body ReleaseSession {released_by}; answers and clock untouched
+  POST  /assessment/sessions/{session_id}/reissue          body ReissueSession {reissued_by} -> {session_id, old_token, token}
+  POST  /assessment/{assessment_id}/sessions/add           body AddPeople {coders[], added_by}; late candidates
+  GET   /assessment/{assessment_id}/session-events         limit, offset -> {total, events[]}
+  POST  /auditor/batches/{batch_id}/auditors               body AddAuditors {auditors[], allocate, added_by}
+        -> {added, skipped_duplicates, access_codes, allocated}
+  GET   /auditor/batches/{batch_id}/session-events         limit, offset -> {total, events[]}
+  POST  /auditor/sessions/{session_id}/reissue             body ReissueSession -> {session_id, old_token, token}
+  GET   /practicelab/batches/{batch_id}/session-events     limit, offset -> {total, events[]}
+  POST  /practicelab/practice-sessions/{session_id}/reissue  body ReissueSession -> {session_id, old_token, token}
+  events[]: {id, action (release|reissue|add|join|join-again|join-refused|join-open|join-close), actor,
+             person, emp_id, details, at}
+
+NEW REQUEST FIELDS
+  POST /assessment/take/{token}/start            query: device
+  Assessment answer save and submit              body: device
+  PracticeLab submit, Auditor submit             body: device (the claim now covers save and submit, not only open)
+  PracticeLab add coders (AddCoders)             body: added_by
+  Auditor allocation run (AllocationRun)         body: late_auditors
+
+NEW SCHEMAS
+  AddAuditors, AddPeople, ReissueSession, ReleaseSession
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  GET /assessment/{id}/sessions: rows[].held, rows[].held_minutes_ago
+  GET /auditor/batches/{id}: access codes carry held
+  A second browser on a held session/paper: 409 with a message telling the person to ask the trainer
+
+SCHEMA (added automatically at startup)
+  NEW TABLE session_events (ORM; create_all builds it)
+  assessment_sessions.active_device  VARCHAR(64) NULL
+  assessment_sessions.last_seen_at   TIMESTAMP WITH TIME ZONE NULL
+  session_events.window_id           INTEGER NULL (no-op on a fresh table)

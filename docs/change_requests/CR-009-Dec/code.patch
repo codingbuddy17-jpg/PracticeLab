@@ -1,0 +1,2214 @@
+From ae97e6be45cb6052568d9cd9ca2e2a9afa781724 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:27:11 +0000
+Subject: [PATCH] CR-009-Dec: Assessment batch TNI revamp and TNI workbook
+
+The batch Training Need Identification is now built once, server-side
+(services/assessment_tni.build_tni), and feeds the batch drill-down, the
+batch PDF and a new batch TNI workbook, so the three cannot disagree.
+It uses existing data only; no new question fields.
+
+- Topic RAG bands 85 / 75 everywhere a topic is coloured, not a paper's
+  pass mark. A topic is judged only with 5+ answers across 2+ questions,
+  otherwise "not enough evidence", never red.
+- Topic spellings merge on case and spacing in every topic reader.
+- Why a topic is weak: most-chosen wrong options, most-missed questions,
+  and a type/difficulty split. A topic resting mostly on flagged
+  questions (Question Signals' rules, plus "strong coders miss it") says
+  check the questions first and offers no split.
+- What to do: whole group, 1:1 coaching (named coders), check the
+  questions, or watch; matching Chart Library charts for practice.
+- Progress: each topic across the batch's papers in date order.
+- Per-coder action list (trainer only): up to three weakest topics per
+  coder with the questions they missed.
+- GET /assessment/analytics/batch-tni.xlsx: Topics, Questions, Coder
+  Actions, Coder Misses, Weak Coders by Topic, Progress.
+- The coder PDF's strong/weak boxes and topic table use the same bands.
+
+Display only: no score changes. After CR-005-Dec.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/analytics.py   |  99 +--
+ backend/services/assessment_tni.py            | 576 ++++++++++++++++++
+ backend/services/assessment_tni_export.py     | 206 +++++++
+ backend/services/pdf_report_service.py        | 155 +++--
+ backend/tests/test_assessment_tni.py          | 296 +++++++++
+ frontend/src/api/assessmentApi.ts             |   8 +
+ .../analytics/AssessmentDrillTab.tsx          |   6 +-
+ .../assessment/analytics/BatchAnalysisTab.tsx |  54 +-
+ .../pages/assessment/analytics/ByTopicTab.tsx |  22 +-
+ .../assessment/analytics/CoderHistoryTab.tsx  |   6 +-
+ .../pages/assessment/analytics/TniPanel.tsx   | 431 +++++++++++++
+ .../pages/assessment/analytics/helpers.tsx    |  23 +
+ 12 files changed, 1743 insertions(+), 139 deletions(-)
+ create mode 100644 backend/services/assessment_tni.py
+ create mode 100644 backend/services/assessment_tni_export.py
+ create mode 100644 backend/tests/test_assessment_tni.py
+ create mode 100644 frontend/src/pages/assessment/analytics/TniPanel.tsx
+
+diff --git a/backend/routers/assessment_pkg/analytics.py b/backend/routers/assessment_pkg/analytics.py
+index 98adde7..a2eae3f 100644
+--- a/backend/routers/assessment_pkg/analytics.py
++++ b/backend/routers/assessment_pkg/analytics.py
+@@ -26,6 +26,9 @@ router = APIRouter()
+ # stale. The tab did not lag corrections uniformly; it disagreed with ITSELF,
+ # headline against breakdown, which is the version that destroys trust in a number.
+ from services.assessment_scoring import answered, effective_correct, is_voided, DEFAULT_PASS_THRESHOLD
++from services.assessment_tni import (
++    build_tni, canonical_topics, question_signal, signal_key, topic_key, GREEN_AT, AMBER_AT,
++)
+ # A pass RATE is the share of a cohort who passed; a pass THRESHOLD is the score
+ # one paper must reach. Judging a 78% pass rate against the 90 score bar reads
+ # the cohort as failing when it is doing fine. Mirrors PASS_RATE_TARGET in the
+@@ -453,6 +456,9 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
+     scored_questions = [q for q in question_accuracy if not q["voided"]]
+ 
+     # Topic breakdown
++    canon = canonical_topics(q.get("topic") for q in question_accuracy)
++    for q in question_accuracy:
++        q["topic"] = canon.get(q.get("topic") or "", q.get("topic"))
+     topic_map: Dict[str, Dict] = {}
+     for q in scored_questions:
+         t = q["topic"]
+@@ -664,6 +670,9 @@ def analytics_coder(
+                     q_topic[key] = q_item.get("topic", "Unknown")
+                     q_difficulty[key] = q_item.get("difficulty", "Unknown")
+ 
++    canon = canonical_topics(q_topic.values())
++    q_topic = {k: canon.get(v, v) for k, v in q_topic.items()}
++
+     topic_acc: Dict[str, Dict] = {}
+     diff_acc: Dict[str, Dict] = {}
+     for resp in responses:
+@@ -821,6 +830,10 @@ def _build_response_meta(db: Session, f: Optional[AFilters] = None) -> tuple:
+                     qid_specialty[key] = q.get("specialty", "") or "Unknown"
+                     qid_topic[key] = q.get("topic", "") or "Unknown"
+ 
++    # Topics are free text: "Sepsis" and "sepsis " are one topic, not two.
++    canon = canonical_topics(qid_topic.values())
++    qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
++
+     def _lookup(table):
+         def resolve(resp) -> str:
+             aid = session_assessment.get(resp.session_id)
+@@ -1122,6 +1135,9 @@ def analytics_batch_drill(
+                 qid_topic[key] = q.get("topic", "") or "Unknown"
+                 qid_specialty[key] = q.get("specialty", "") or "Unknown"
+ 
++    canon = canonical_topics(qid_topic.values())
++    qid_topic = {k: canon.get(v, v) for k, v in qid_topic.items()}
++
+     # coder → topic accuracy
+     coder_topic: Dict[str, Dict[str, Dict]] = {}
+     coder_label: Dict[str, Dict[str, Any]] = {}
+@@ -1210,15 +1226,17 @@ def analytics_batch_drill(
+             "total": totals,
+         })
+ 
+-    # Coaching bands, deliberately not the assessment's pass mark: a paper can
+-    # be set at 70 or 90, but "needs work" and "solid" are a training judgement
+-    # and stay put so batches remain comparable. Published so the screen can
+-    # say which numbers it used rather than leaving them to be guessed.
+-    WEAK_BELOW, STRONG_AT = 80, 90
+-    weak_topics = [t for t in topic_summary if t["accuracy_pct"] is not None and t["accuracy_pct"] < WEAK_BELOW]
+-    strong_topics = [t for t in topic_summary if t["accuracy_pct"] is not None and t["accuracy_pct"] >= STRONG_AT]
+-    weak_topics.sort(key=lambda x: x["accuracy_pct"])
+-    strong_topics.sort(key=lambda x: -(x["accuracy_pct"] or 0))
++    # The TNI judges topics on the RAG bands (85 / 75), and only with enough
++    # evidence — a topic at 50% off one question is "not enough evidence", not
++    # red. weak/strong come from it so the boxes, the PDF and the TNI agree.
++    tni = build_tni(db, assessments)
++    tni_band = {t["topic_key"]: t["band"] for t in tni["topics"]}
++    for t in topic_summary:
++        t["band"] = tni_band.get(topic_key(t["topic"]))
++    weak_topics = sorted([t for t in topic_summary if t["band"] in ("red", "amber")],
++                         key=lambda x: x["accuracy_pct"])
++    strong_topics = sorted([t for t in topic_summary if t["band"] == "green"],
++                           key=lambda x: -(x["accuracy_pct"] or 0))
+ 
+     all_scores = [result_map[s.id].score_pct for s in sessions if s.id in result_map]
+     # This view spans assessments, so each score keeps the bar it was judged on.
+@@ -1242,8 +1260,10 @@ def analytics_batch_drill(
+         "topic_summary": topic_summary,
+         "weak_topics": weak_topics,
+         "strong_topics": strong_topics,
+-        "weak_below": WEAK_BELOW,
+-        "strong_at": STRONG_AT,
++        "weak_below": GREEN_AT,
++        "strong_at": GREEN_AT,
++        "amber_at": AMBER_AT,
++        "tni": tni,
+         "assessments": [{"id": a.id, "name": a.assessment_name, "generated_at": a.generated_at.isoformat() if a.generated_at else None} for a in assessments],
+     }
+ 
+@@ -1341,6 +1361,26 @@ def assessment_batch_report_pdf(
+     )
+ 
+ 
++@router.get("/analytics/batch-tni.xlsx")
++def assessment_batch_tni_xlsx(
++    batch_name: str,
++    batch_key: Optional[str] = None,
++    db: Session = Depends(get_db),
++):
++    """The batch TNI as a workbook: topics, questions, per-coder actions and progress."""
++    from fastapi.responses import StreamingResponse
++    import io
++    from services.assessment_tni_export import tni_workbook
++    data = analytics_batch_drill(batch_name=batch_name, batch_key=batch_key, db=db)
++    payload = tni_workbook(data)
++    safe_name = batch_name.replace(" ", "_")
++    return StreamingResponse(
++        io.BytesIO(payload),
++        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
++        headers=content_disposition(f"{safe_name}_TNI.xlsx", "Assessment_Batch_TNI.xlsx"),
++    )
++
++
+ @router.get("/analytics/batch-coder-reports.zip")
+ def assessment_batch_coder_reports_zip(
+     batch_name: str,
+@@ -1414,36 +1454,10 @@ def assessment_batch_coder_reports_zip(
+     )
+ 
+ 
+-def _question_signal(acc: Optional[float], misleading: bool, blank: int, attempts: int) -> str:
+-    """
+-    One label per question, describing what to DO about it.
+-
+-    Ordered by what overrides what: a question people cannot answer at all is a
+-    different problem from one they answer wrongly, and a misleading question
+-    has to be named before it is filed under "hard" and taught harder.
+-    """
+-    if attempts and blank / attempts >= 0.25:
+-        return "skipped"          # a quarter walked past it — unclear or too long
+-    if misleading:
+-        return "misleading"       # a wrong option outdrew the right one
+-    if acc is None:
+-        return "unscored"
+-    if acc <= 30:
+-        return "very_hard"        # teach it, or check the key
+-    if acc >= 95:
+-        return "too_easy"         # it is no longer measuring anything
+-    return "healthy"
+-
+-
+-def _question_signal_key(assessment_id: int, question_id: str) -> tuple:
+-    """
+-    Bank questions aggregate by their global id; standalone paper questions do
+-    not. Standalone generation deliberately assigns SA-0001, SA-0002, etc. per
+-    assessment, so those ids only mean anything inside one generated paper.
+-    """
+-    if question_id.startswith("SA-"):
+-        return ("standalone", assessment_id, question_id)
+-    return ("bank", question_id)
++# Shared with the batch TNI, so a question flagged on the Question Signals tab is
++# the same question the TNI says to check before teaching.
++_question_signal = question_signal
++_question_signal_key = signal_key
+ 
+ 
+ @router.get("/analytics/question-signals")
+@@ -1564,6 +1578,9 @@ def analytics_question_signals(
+             "signal": _question_signal(acc, misleading, d["blank"], d["attempts"]),
+         })
+ 
++    canon = canonical_topics(q["topic"] for q in questions)
++    for q in questions:
++        q["topic"] = canon.get(q["topic"], q["topic"])
+     questions.sort(key=lambda q: (q["accuracy_pct"] if q["accuracy_pct"] is not None else 999))
+ 
+     thin = sum(1 for d in stats.values() if d["attempts"] < min_attempts)
+diff --git a/backend/services/assessment_tni.py b/backend/services/assessment_tni.py
+new file mode 100644
+index 0000000..80814ba
+--- /dev/null
++++ b/backend/services/assessment_tni.py
+@@ -0,0 +1,576 @@
++"""
++Training Need Identification for one assessment batch.
++
++Built once and read by the batch drill-down, the batch PDF and the batch TNI
++workbook, so the three cannot disagree. Rule-based throughout, and it uses
++only what the question bank already stores — topic, question type,
++difficulty, the options and the key — plus which option each person chose.
++
++What it answers, per topic:
++  * how weak (RAG 85 / 75), and how much evidence that rests on — a topic is
++    judged only with MIN_ANSWERS answers across MIN_QUESTIONS questions, and
++    below that it is "not enough evidence" rather than red;
++  * whether the questions themselves are suspect before the people are blamed
++    (the same signals the Question Signals tab uses, plus "the batch's
++    strongest coders miss it too");
++  * why — the most-missed questions and the wrong answer most often chosen,
++    word for word, and the split by question type and difficulty;
++  * what to do — group refresher, 1:1 coaching for named people, or review
++    the questions;
++  * whether it moved — the topic on each paper of the batch, in date order.
++
++And per coder: their three weakest topics, with the questions they missed and
++what they chose. Trainer only: nothing here is sent to a coder.
++
++Topics are free text, so spelling variants ("Sepsis", "sepsis ") are merged
++by `topic_key`; the label shown is the spelling used most.
++"""
++import re
++from collections import Counter
++from typing import Dict, Iterable, List, Optional
++
++from sqlalchemy import func
++from sqlalchemy.orm import Session
++
++from models import (
++    AssessmentResponse, AssessmentSession, GeneratedAssessmentStudent,
++)
++from services.assessment_scoring import answered, effective_correct, is_voided
++from services.assessment_question_summary import option_text, parse_paper
++
++# RAG bands for topic accuracy — the user's, 2026-12. A training judgement,
++# deliberately not any paper's pass mark, so batches stay comparable.
++GREEN_AT = 85.0
++AMBER_AT = 75.0
++
++# Least evidence a topic needs before it is judged at all.
++MIN_ANSWERS = 5
++MIN_QUESTIONS = 2
++# Least a coder needs in a topic before it can appear on their action list.
++MIN_CODER_ANSWERS = 2
++# A paper cell in the progress grid with fewer answers is shown but not judged.
++MIN_CELL_ANSWERS = 3
++# How many weakest topics go on each coder's action list.
++ACTION_TOPICS = 3
++# How many missed questions are shown per topic / per action-list topic.
++MISSED_PER_TOPIC = 3
++
++UNKNOWN = "Unknown"
++
++
++# ── topic names ─────────────────────────────────────────────────────────────
++
++def topic_key(raw) -> str:
++    """The identity of a topic: case and spacing ignored."""
++    return re.sub(r"\s+", " ", str(raw or "")).strip().casefold() or UNKNOWN.casefold()
++
++
++class TopicNames:
++    """
++    Collects every spelling seen and labels each topic by the commonest one
++    (ties: alphabetical, so the label is stable between runs).
++    """
++
++    def __init__(self):
++        self._seen: Dict[str, Counter] = {}
++
++    def add(self, raw) -> str:
++        k = topic_key(raw)
++        shown = re.sub(r"\s+", " ", str(raw or "")).strip() or UNKNOWN
++        self._seen.setdefault(k, Counter())[shown] += 1
++        return k
++
++    def label(self, key: str) -> str:
++        c = self._seen.get(key)
++        if not c:
++            return UNKNOWN
++        return sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
++
++    def spellings(self, key: str) -> List[str]:
++        return sorted(self._seen.get(key, {}))
++
++
++def canonical_topics(raws: Iterable) -> Dict[str, str]:
++    """Map each raw spelling to its merged label — for readers that only relabel."""
++    names = TopicNames()
++    raws = list(raws)
++    for r in raws:
++        names.add(r)
++    return {(r or ""): names.label(topic_key(r)) for r in raws}
++
++
++def rag(acc: Optional[float]) -> Optional[str]:
++    if acc is None:
++        return None
++    if acc >= GREEN_AT:
++        return "green"
++    if acc >= AMBER_AT:
++        return "amber"
++    return "red"
++
++
++def _pct(c: int, t: int) -> Optional[float]:
++    return round(c / t * 100, 1) if t else None
++
++
++# ── question signals (shared with the Question Signals tab) ─────────────────
++
++def question_signal(acc: Optional[float], misleading: bool, blank: int, attempts: int) -> str:
++    """
++    One label per question, describing what to DO about it.
++
++    Ordered by what overrides what: a question people cannot answer at all is a
++    different problem from one they answer wrongly, and a misleading question
++    has to be named before it is filed under "hard" and taught harder.
++    """
++    if attempts and blank / attempts >= 0.25:
++        return "skipped"          # a quarter walked past it — unclear or too long
++    if misleading:
++        return "misleading"       # a wrong option outdrew the right one
++    if acc is None:
++        return "unscored"
++    if acc <= 30:
++        return "very_hard"        # teach it, or check the key
++    if acc >= 95:
++        return "too_easy"         # it is no longer measuring anything
++    return "healthy"
++
++
++def signal_key(assessment_id: int, question_id: str) -> tuple:
++    """
++    Bank questions aggregate by their global id; standalone paper questions do
++    not — SA-0001 only means anything inside one generated paper.
++    """
++    if str(question_id).startswith("SA-"):
++        return ("standalone", assessment_id, question_id)
++    return ("bank", question_id)
++
++
++def _ref(key: tuple) -> str:
++    return "|".join(str(p) for p in key)
++
++
++SUSPECT_SIGNALS = {"misleading", "skipped", "very_hard"}
++SIGNAL_TEXT = {
++    "misleading": "a wrong option outdrew the right one",
++    "skipped": "a quarter or more left it blank",
++    "very_hard": "30% or fewer got it right",
++    "strong_miss": "the batch's strongest coders miss it too",
++}
++
++GAP_TEXT = {
++    "check_questions": "Check the questions first",
++    "group": "Whole group",
++    "individual": "1:1 coaching",
++    "watch": "Watch",
++}
++
++
++# ── chart library matches ───────────────────────────────────────────────────
++
++def chart_matches(db: Session, topic_labels: List[str]) -> Dict[str, dict]:
++    """
++    Active Chart Library charts whose category contains the topic, matched the
++    way the allocator matches (case-insensitive substring), so the count is
++    what a trainer would get by typing the topic into a batch filter.
++
++    One query for the whole batch: categories are few and charts many, so the
++    distinct (category, specialty) counts are fetched once and matched here.
++    """
++    from models import Chart
++    from models.charts import ChartStatus
++    rows = (db.query(Chart.category, Chart.specialty, func.count(Chart.id))
++            .filter(Chart.status == ChartStatus.ACTIVE)
++            .group_by(Chart.category, Chart.specialty).all())
++    out: Dict[str, dict] = {}
++    for label in topic_labels:
++        needle = label.strip().casefold()
++        # Too short to mean anything as a substring, or no topic at all.
++        if len(needle) < 3 or needle == UNKNOWN.casefold():
++            continue
++        total, by_spec = 0, Counter()
++        for cat, spec, n in rows:
++            if needle in str(cat or "").casefold():
++                total += n
++                by_spec[getattr(spec, "value", spec) or UNKNOWN] += n
++        if total:
++            out[label] = {"total": total, "by_specialty": dict(by_spec.most_common())}
++    return out
++
++
++# ── the build ───────────────────────────────────────────────────────────────
++
++def build_tni(db: Session, assessments: list, with_charts: bool = True) -> dict:
++    """
++    Everything the TNI shows for one batch (a list of Assessment rows).
++
++    Counting follows the module's rules: submitted sessions only, a trainer's
++    correction is the verdict, a voided question counts for no one, and an
++    unanswered question is not in an accuracy denominator.
++    """
++    assessments = sorted(assessments, key=lambda a: (a.generated_at is None, a.generated_at, a.id))
++    aids = [a.id for a in assessments]
++    paper_order = {a.id: i for i, a in enumerate(assessments)}
++
++    sessions = db.query(AssessmentSession).filter(
++        AssessmentSession.assessment_id.in_(aids or [-1]),
++        AssessmentSession.status == "submitted",
++    ).all()
++    responses = db.query(AssessmentResponse).filter(
++        AssessmentResponse.session_id.in_([s.id for s in sessions] or [-1])
++    ).all()
++    by_session: Dict[int, Dict[str, AssessmentResponse]] = {}
++    for r in responses:
++        by_session.setdefault(r.session_id, {})[r.question_id] = r
++
++    slots = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.assessment_id.in_(aids or [-1])
++    ).all()
++    papers = {s.id: parse_paper(s.questions_json) for s in slots}
++    first_paper: Dict[int, list] = {}
++    for s in slots:
++        first_paper.setdefault(s.assessment_id, papers[s.id])
++
++    names = TopicNames()
++    # Every answer, flattened once; everything below is a fold over this.
++    answers: List[dict] = []
++    qinfo: Dict[tuple, dict] = {}
++
++    def coder_id(s) -> str:
++        return (s.employee_id or "").strip() or f"name:{(s.coder_name or '').strip().casefold()}"
++
++    labels: Dict[str, dict] = {}
++    named = set()
++    for s in sessions:
++        cid = coder_id(s)
++        labels.setdefault(cid, {"coder_name": s.coder_name, "employee_id": s.employee_id})
++        paper = papers.get(s.student_slot_id) or first_paper.get(s.assessment_id) or []
++        mine = by_session.get(s.id, {})
++        for q in paper:
++            qid = q.get("question_id")
++            if not qid or is_voided(q):
++                continue
++            # Label by the commonest spelling across distinct questions (as
++            # canonical_topics does), not across answers, so this and the
++            # drill's matrix name a merged topic the same way.
++            if (s.assessment_id, qid) not in named:
++                named.add((s.assessment_id, qid))
++                names.add(q.get("topic"))
++            tk = topic_key(q.get("topic"))
++            sk = signal_key(s.assessment_id, qid)
++            info = qinfo.get(sk)
++            if info is None:
++                info = qinfo[sk] = {
++                    "ref": _ref(sk), "question_id": qid,
++                    "question_text": q.get("question_text", ""),
++                    "topic_key": tk,
++                    "question_type": q.get("question_type") or UNKNOWN,
++                    "difficulty": q.get("difficulty") or UNKNOWN,
++                    "key_text": option_text(q, q.get("correct_answer")),
++                    "served": 0, "blank": 0, "answers": 0, "correct": 0,
++                    "chosen": Counter(),
++                }
++            info["served"] += 1
++            r = mine.get(qid)
++            if r is None or not answered(r):
++                info["blank"] += 1
++                continue
++            ok = effective_correct(r)
++            chose = option_text(q, r.selected_answer)
++            info["answers"] += 1
++            info["correct"] += int(ok)
++            if chose:
++                info["chosen"][chose] += 1
++            answers.append({"coder": cid, "topic": tk, "q": sk, "ok": ok,
++                            "chose": chose, "paper": paper_order[s.assessment_id],
++                            "type": info["question_type"], "diff": info["difficulty"]})
++
++    # ── per coder overall, for "strong coders miss it too" ──
++    coder_tot: Dict[str, List[int]] = {}
++    for a in answers:
++        t = coder_tot.setdefault(a["coder"], [0, 0])
++        t[0] += int(a["ok"])
++        t[1] += 1
++    ranked = sorted((c for c, t in coder_tot.items() if t[1]),
++                    key=lambda c: -(coder_tot[c][0] / coder_tot[c][1]))
++    strong = set(ranked[:len(ranked) // 4]) if len(ranked) >= 8 else set()
++
++    # ── questions ──
++    strong_on_q: Dict[tuple, List[int]] = {}
++    for a in answers:
++        if a["coder"] in strong:
++            t = strong_on_q.setdefault(a["q"], [0, 0])
++            t[0] += int(a["ok"])
++            t[1] += 1
++    for sk, info in qinfo.items():
++        acc = _pct(info["correct"], info["answers"])
++        key_n = info["chosen"].get(info["key_text"], 0)
++        wrong = [(t, n) for t, n in info["chosen"].most_common() if t != info["key_text"]]
++        top_wrong = wrong[0] if wrong else None
++        misleading = bool(top_wrong and top_wrong[1] > key_n)
++        sig = question_signal(acc, misleading, info["blank"], info["served"])
++        flags = [sig] if sig in SUSPECT_SIGNALS else []
++        so = strong_on_q.get(sk)
++        if so and so[1] >= 2 and so[0] / so[1] <= 0.5:
++            flags.append("strong_miss")
++        info.update({
++            "accuracy_pct": acc, "signal": sig, "flags": flags,
++            "wrong_count": info["answers"] - info["correct"],
++            "top_wrong": {"text": top_wrong[0], "count": top_wrong[1]} if top_wrong else None,
++        })
++
++    def qview(info: dict) -> dict:
++        return {k: info[k] for k in (
++            "ref", "question_id", "question_text", "question_type", "difficulty", "key_text",
++            "answers", "correct", "accuracy_pct", "wrong_count", "top_wrong", "flags", "signal")}
++
++    # ── topics ──
++    by_topic: Dict[str, List[dict]] = {}
++    for a in answers:
++        by_topic.setdefault(a["topic"], []).append(a)
++    # Topics issued but never answered still appear: a gap, not an absence.
++    for info in qinfo.values():
++        by_topic.setdefault(info["topic_key"], [])
++
++    n_papers = len(assessments)
++    topics = []
++    for tk, rows in by_topic.items():
++        label = names.label(tk)
++        correct = sum(int(a["ok"]) for a in rows)
++        acc = _pct(correct, len(rows))
++        qs = [info for info in qinfo.values() if info["topic_key"] == tk]
++        answered_qs = [i for i in qs if i["answers"]]
++        enough = len(rows) >= MIN_ANSWERS and len(answered_qs) >= MIN_QUESTIONS
++        band = rag(acc) if enough else ("low_evidence" if rows else None)
++
++        def split(field):
++            out = {}
++            for a in rows:
++                t = out.setdefault(a[field], [0, 0])
++                t[0] += int(a["ok"])
++                t[1] += 1
++            return {k: {"correct": c, "total": t, "accuracy_pct": _pct(c, t)}
++                    for k, (c, t) in sorted(out.items())}
++
++        by_type = split("type")
++        by_diff = split("diff")
++
++        # Coders in this topic.
++        per_coder: Dict[str, List[int]] = {}
++        for a in rows:
++            t = per_coder.setdefault(a["coder"], [0, 0])
++            t[0] += int(a["ok"])
++            t[1] += 1
++        eligible = {c: t for c, t in per_coder.items() if t[1] >= MIN_CODER_ANSWERS}
++        weak_coders = sorted(
++            [c for c, t in eligible.items() if t[0] / t[1] * 100 < AMBER_AT],
++            key=lambda c: (eligible[c][0] / eligible[c][1], labels[c]["coder_name"] or ""))
++
++        suspect = [i for i in answered_qs if i["flags"]]
++        suspect_answers = sum(i["answers"] for i in suspect)
++
++        gap = None
++        if enough and band != "green":
++            if suspect and suspect_answers * 2 >= len(rows):
++                gap = "check_questions"
++            elif len(eligible) >= 3:
++                gap = "group" if len(weak_coders) * 2 >= len(eligible) else (
++                    "individual" if weak_coders else "watch")
++            else:
++                gap = "group" if band == "red" else "watch"
++
++        missed = sorted([i for i in answered_qs if i["wrong_count"]],
++                        key=lambda i: (i["accuracy_pct"], -i["answers"]))[:MISSED_PER_TOPIC]
++
++        # Progress across the batch's papers, in date order.
++        progress = []
++        if n_papers > 1:
++            prev = None
++            for idx, a_row in enumerate(assessments):
++                cell = [a for a in rows if a["paper"] == idx]
++                c, t = sum(int(a["ok"]) for a in cell), len(cell)
++                p = _pct(c, t)
++                judged = t >= MIN_CELL_ANSWERS
++                progress.append({
++                    "paper": idx, "correct": c, "total": t, "accuracy_pct": p,
++                    "band": rag(p) if judged else ("low_evidence" if t else None),
++                    "change": (round(p - prev, 1) if judged and prev is not None else None),
++                })
++                if judged:
++                    prev = p
++
++        topic = {
++            "topic": label,
++            "topic_key": tk,
++            "spellings": names.spellings(tk),
++            "accuracy_pct": acc,
++            "correct": correct,
++            "total": len(rows),
++            "questions": len(answered_qs),
++            "band": band,
++            "enough_evidence": enough,
++            "by_type": by_type,
++            "by_difficulty": by_diff,
++            "gap": gap,
++            "gap_text": GAP_TEXT.get(gap),
++            "coders_in_topic": len(eligible),
++            "weak_coders": [dict(labels[c], correct=eligible[c][0], total=eligible[c][1],
++                                 accuracy_pct=_pct(*eligible[c])) for c in weak_coders],
++            "suspect_questions": [qview(i) for i in sorted(suspect, key=lambda i: i["accuracy_pct"] or 0)],
++            "missed_questions": [qview(i) for i in missed],
++            "progress": progress,
++        }
++        topic["insights"] = _insights(topic)
++        topics.append(topic)
++
++    order = {"red": 0, "amber": 1, "low_evidence": 2, "green": 3, None: 4}
++    topics.sort(key=lambda t: (order[t["band"]], t["accuracy_pct"] if t["accuracy_pct"] is not None else 999,
++                               -t["total"]))
++
++    if with_charts:
++        matches = chart_matches(db, [t["topic"] for t in topics if t["band"] in ("red", "amber")])
++        for t in topics:
++            t["chart_matches"] = matches.get(t["topic"])
++
++    # ── per coder action list ──
++    topic_label = {t["topic_key"]: t["topic"] for t in topics}
++    coder_topic: Dict[str, Dict[str, List[dict]]] = {}
++    for a in answers:
++        coder_topic.setdefault(a["coder"], {}).setdefault(a["topic"], []).append(a)
++    actions = []
++    for cid, tmap in coder_topic.items():
++        cand = []
++        for tk, rows in tmap.items():
++            c, t = sum(int(a["ok"]) for a in rows), len(rows)
++            acc = _pct(c, t)
++            if t < MIN_CODER_ANSWERS or acc >= GREEN_AT:
++                continue
++            papers_seen = sorted({a["paper"] for a in rows})
++            first = last = None
++            if len(papers_seen) > 1:
++                f_rows = [a for a in rows if a["paper"] == papers_seen[0]]
++                l_rows = [a for a in rows if a["paper"] == papers_seen[-1]]
++                first = _pct(sum(int(a["ok"]) for a in f_rows), len(f_rows))
++                last = _pct(sum(int(a["ok"]) for a in l_rows), len(l_rows))
++            # By reference: the question's text lives once in "questions", so a
++            # batch of hundreds does not repeat it per coder.
++            # One entry per question: a bank question served on two papers is
++            # one question missed twice, not two questions.
++            by_ref: Dict[str, dict] = {}
++            for a in rows:
++                if a["ok"]:
++                    continue
++                m = by_ref.setdefault(qinfo[a["q"]]["ref"], {"ref": qinfo[a["q"]]["ref"], "chose": [], "times": 0})
++                m["times"] += 1
++                ch = a["chose"] or "(no answer)"
++                if ch not in m["chose"]:
++                    m["chose"].append(ch)
++            misses = [dict(m, chose=" / ".join(m["chose"])) for m in by_ref.values()]
++            cand.append({
++                "topic": topic_label.get(tk, names.label(tk)),
++                "accuracy_pct": acc, "correct": c, "total": t, "band": rag(acc),
++                "first_pct": first, "latest_pct": last,
++                "missed": misses,
++            })
++        cand.sort(key=lambda x: (x["accuracy_pct"], -x["total"]))
++        tot = coder_tot.get(cid, [0, 0])
++        actions.append(dict(labels[cid], accuracy_pct=_pct(*tot), answers=tot[1],
++                            topics=cand[:ACTION_TOPICS]))
++    actions.sort(key=lambda x: (not x["topics"], x["accuracy_pct"] if x["accuracy_pct"] is not None else 999,
++                                (x["coder_name"] or "").casefold()))
++
++    counts = Counter(t["band"] for t in topics)
++    return {
++        "bands": {"green_at": GREEN_AT, "amber_at": AMBER_AT},
++        "evidence": {"min_answers": MIN_ANSWERS, "min_questions": MIN_QUESTIONS,
++                     "min_coder_answers": MIN_CODER_ANSWERS, "min_cell_answers": MIN_CELL_ANSWERS},
++        "papers": [{"index": i, "id": a.id, "name": a.assessment_name,
++                    "generated_at": a.generated_at.isoformat() if a.generated_at else None}
++                   for i, a in enumerate(assessments)],
++        "strong_coder_count": len(strong),
++        "summary": {
++            "topics": len(topics),
++            "red": counts.get("red", 0), "amber": counts.get("amber", 0),
++            "green": counts.get("green", 0), "low_evidence": counts.get("low_evidence", 0),
++            "check_questions": sum(1 for t in topics if t["gap"] == "check_questions"),
++            "coders_with_actions": sum(1 for a in actions if a["topics"]),
++        },
++        "topics": topics,
++        "coder_actions": actions,
++        # Every question the batch was scored on, keyed by ref — the action
++        # list points here, and the workbook lists them all.
++        "questions": {info["ref"]: dict(qview(info), topic=topic_label.get(info["topic_key"], UNKNOWN))
++                      for info in qinfo.values()},
++    }
++
++
++def _insights(t: dict) -> List[str]:
++    """Plain sentences a trainer can act on. Each rests on a stated count."""
++    out: List[str] = []
++    if not t["enough_evidence"]:
++        if t["total"]:
++            out.append(f"Not enough evidence to judge: {t['total']} answer(s) across "
++                       f"{t['questions']} question(s); needs {MIN_ANSWERS} across {MIN_QUESTIONS}.")
++        return out
++    if t["band"] == "green":
++        return out
++
++    sus = t["suspect_questions"]
++    if sus:
++        why = "; ".join(sorted({SIGNAL_TEXT[f] for q in sus for f in q["flags"] if f in SIGNAL_TEXT}))
++        out.append(f"{len(sus)} of its {t['questions']} questions are flagged ({why}). "
++                   f"Check them before teaching — re-key or void if the question is at fault.")
++
++    m = next((q for q in t["missed_questions"] if q["top_wrong"] and q["wrong_count"] >= 2), None)
++    if m:
++        out.append(f"Most missed: \"{_clip(m['question_text'])}\" — {m['accuracy_pct']}% correct. "
++                   f"{m['top_wrong']['count']} of its {m['wrong_count']} wrong answers chose "
++                   f"\"{_clip(m['top_wrong']['text'], 90)}\" (answer: \"{_clip(m['key_text'], 90)}\").")
++
++    # With the questions themselves in doubt, a split by type or difficulty is
++    # measured off those questions — it would teach to a fault in the paper.
++    if t["gap"] == "check_questions":
++        return out
++
++    ty = t["by_type"]
++
++    def acc_of(d, k, n=3):
++        v = d.get(k)
++        return v["accuracy_pct"] if v and v["total"] >= n else None
++
++    concept = acc_of(ty, "Conceptual")
++    applied = [(k, acc_of(ty, k)) for k in ("Scenario", "Rule-based") if acc_of(ty, k) is not None]
++    if concept is not None and concept >= GREEN_AT and any(a < AMBER_AT for _, a in applied):
++        low = ", ".join(f"{k} {a}%" for k, a in applied if a < AMBER_AT)
++        out.append(f"They know the rule but cannot apply it: Conceptual {concept}%, {low}. "
++                   f"Practise on charts rather than re-teaching the rule.")
++    elif concept is not None and concept < AMBER_AT:
++        out.append(f"The rule itself is not learned: Conceptual questions {concept}%. Teach it.")
++
++    di = t["by_difficulty"]
++    easy, medium, hard = acc_of(di, "Easy"), acc_of(di, "Medium"), acc_of(di, "Hard")
++    if easy is not None and easy < AMBER_AT:
++        out.append(f"Foundational gap: even the Easy questions are at {easy}%.")
++    elif (easy is not None and easy >= GREEN_AT and hard is not None and hard < AMBER_AT
++          and (medium is None or medium >= GREEN_AT)):
++        out.append(f"Only the Hard questions are missed ({hard}%, Easy {easy}%) — stretch, not a gap.")
++
++    if t["gap"] == "group":
++        out.append(f"Most of the batch is weak here ({len(t['weak_coders'])} of {t['coders_in_topic']} "
++                   f"coders with {MIN_CODER_ANSWERS}+ answers are below {AMBER_AT:g}%): take it to the whole group.")
++    elif t["gap"] == "individual":
++        out.append(f"Only {len(t['weak_coders'])} of {t['coders_in_topic']} coders are below {AMBER_AT:g}%: "
++                   f"coach them 1:1 rather than re-teaching the group.")
++
++    pr = [p for p in t.get("progress") or [] if p["band"] not in (None, "low_evidence")]
++    if len(pr) >= 2:
++        d = round(pr[-1]["accuracy_pct"] - pr[0]["accuracy_pct"], 1)
++        if d:
++            out.append(f"{'Improved' if d > 0 else 'Fell'} {abs(d)} points from the first paper to the latest "
++                       f"({pr[0]['accuracy_pct']}% → {pr[-1]['accuracy_pct']}%).")
++    return out
++
++
++def _clip(s: str, n: int = 110) -> str:
++    s = re.sub(r"\s+", " ", str(s or "")).strip()
++    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+diff --git a/backend/services/assessment_tni_export.py b/backend/services/assessment_tni_export.py
+new file mode 100644
+index 0000000..99af2ec
+--- /dev/null
++++ b/backend/services/assessment_tni_export.py
+@@ -0,0 +1,206 @@
++"""
++The batch TNI as a workbook — the same build the screen and the PDF read
++(services/assessment_tni.build_tni), so the three cannot disagree.
++
++One row per thing on every sheet, and no cell holds one name per line, so a
++batch of hundreds stays readable: the per-coder sheets are long rather than
++tall. Trainer only, like the TNI itself.
++"""
++import io
++from typing import List
++
++from openpyxl import Workbook
++from openpyxl.styles import Alignment
++
++from services.assessment_tni import AMBER_AT, GREEN_AT, GAP_TEXT, SIGNAL_TEXT
++from services.excel_style import (
++    DIFFER_FILL, DIFFER_FONT, FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT, standard_sheet,
++)
++
++BAND_TEXT = {"red": "Red", "amber": "Amber", "green": "Green",
++             "low_evidence": "Not enough evidence", None: "NA"}
++# The house's semantic fills (services/excel_style), not new colours: pass for
++# green, fail for red, "differs" amber for amber; thin evidence stays plain.
++BAND_FILL = {
++    "red": (FAIL_FILL, FAIL_FONT),
++    "amber": (DIFFER_FILL, DIFFER_FONT),
++    "green": (PASS_FILL, PASS_FONT),
++}
++FLAG_TEXT = {"misleading": "Misleading", "skipped": "Often skipped",
++             "very_hard": "Very hard", "strong_miss": "Strong coders miss it"}
++
++
++def _na(v):
++    return "NA" if v is None else v
++
++
++def _band_of(pct):
++    if pct is None:
++        return None
++    return "green" if pct >= GREEN_AT else ("amber" if pct >= AMBER_AT else "red")
++
++
++def _paint(ws, col: int, bands: List):
++    """Colour column `col` (1-based) by the band given per data row."""
++    for i, band in enumerate(bands, start=4):
++        fill = BAND_FILL.get(band)
++        if fill:
++            c = ws.cell(row=i, column=col)
++            c.fill, c.font = fill
++
++
++def _wrap(ws, cols):
++    for row in ws.iter_rows(min_row=4):
++        for c in row:
++            c.alignment = Alignment(vertical="top", wrap_text=c.column in cols)
++
++
++def tni_workbook(drill: dict) -> bytes:
++    tni = drill["tni"]
++    name = drill.get("batch_name") or "Batch"
++    bands_note = (f"RAG: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below {AMBER_AT:g}%. "
++                  f"A topic is judged only with {tni['evidence']['min_answers']}+ answers across "
++                  f"{tni['evidence']['min_questions']}+ questions. Submitted papers only; a trainer's "
++                  f"correction counts; a voided question counts for no one.")
++    wb = Workbook()
++    wb.remove(wb.active)
++    questions = tni.get("questions") or {}
++
++    # ── Topics ──
++    rows, bands = [], []
++    for t in tni["topics"]:
++        cm = t.get("chart_matches")
++        rows.append([
++            t["topic"], BAND_TEXT[t["band"]], _na(t["accuracy_pct"]), t["correct"], t["total"],
++            t["questions"], GAP_TEXT.get(t["gap"], ""),
++            len(t["weak_coders"]), t["coders_in_topic"], len(t["suspect_questions"]),
++            cm["total"] if cm else 0,
++            "; ".join(t["spellings"]) if len(t["spellings"]) > 1 else "",
++            " ".join(t["insights"]),
++        ])
++        bands.append(t["band"])
++    ws = standard_sheet(
++        wb, "Topics", f"{name}: Training Need Identification",
++        bands_note + " Weakest first. Action: what the evidence points to — a group refresher, 1:1 "
++        "coaching for the named coders, or checking the questions before teaching.",
++        ["Topic", "Band", "% correct", "Correct", "Answers", "Questions", "Action",
++         f"Coders below {AMBER_AT:g}%", "Coders judged (2+ answers)", "Questions to check",
++         "Chart Library matches", "Spellings merged", "Insights"],
++        rows)
++    _paint(ws, 2, bands)
++    _wrap(ws, {13})
++    ws.column_dimensions["M"].width = 90
++
++    # ── Questions ──
++    qrows, qbands = [], []
++    for q in sorted(questions.values(), key=lambda q: (q["topic"].casefold(),
++                                                       q["accuracy_pct"] if q["accuracy_pct"] is not None else 999)):
++        tw = q.get("top_wrong")
++        qrows.append([
++            q["topic"], q["question_id"], q["question_text"], q["question_type"], q["difficulty"],
++            _na(q["accuracy_pct"]), q["correct"], q["answers"],
++            tw["text"] if tw else "", tw["count"] if tw else 0, q["wrong_count"], q["key_text"],
++            ", ".join(FLAG_TEXT.get(f, f) for f in q["flags"]),
++        ])
++        qbands.append(_band_of(q["accuracy_pct"]))
++    ws = standard_sheet(
++        wb, "Questions", f"{name}: every question, by topic",
++        "One row per question the batch was scored on, weakest first within each topic. Options are matched "
++        "by text, because every coder saw them in a different order. Flags: "
++        + "; ".join(f"{FLAG_TEXT[k]} — {v}" for k, v in SIGNAL_TEXT.items()) + ".",
++        ["Topic", "Question ID", "Question", "Type", "Difficulty", "% correct", "Correct", "Answers",
++         "Wrong answer most chosen", "Chosen by", "Wrong answers", "Correct answer", "Flags"],
++        qrows)
++    _paint(ws, 6, qbands)
++    _wrap(ws, {3, 9, 12})
++    ws.column_dimensions["C"].width = 60
++
++    # ── Coder Actions: one row per coder per weak topic ──
++    arows, abands = [], []
++    for a in tni["coder_actions"]:
++        for rank, t in enumerate(a["topics"], start=1):
++            arows.append([
++                a["coder_name"], a.get("employee_id") or "NA", _na(a["accuracy_pct"]), rank, t["topic"],
++                t["accuracy_pct"], t["correct"], t["total"], _na(t["first_pct"]), _na(t["latest_pct"]),
++                sum(m["times"] for m in t["missed"]),
++            ])
++            abands.append(t["band"])
++    ws = standard_sheet(
++        wb, "Coder Actions", f"{name}: each coder's weakest topics",
++        f"Up to three topics per coder, weakest first, where the coder has {tni['evidence']['min_coder_answers']}+ "
++        f"answers below {GREEN_AT:g}%. First/latest: the topic on the coder's first and latest paper of the "
++        "batch (NA when it was on one paper only). The misses themselves are on Coder Misses. For trainers.",
++        ["Coder", "Employee ID", "Overall %", "Rank", "Topic", "% correct", "Correct", "Answers",
++         "First paper %", "Latest paper %", "Missed"],
++        arows)
++    _paint(ws, 6, abands)
++
++    # ── Coder Misses: one row per missed question ──
++    mrows = []
++    for a in tni["coder_actions"]:
++        for t in a["topics"]:
++            for m in t["missed"]:
++                q = questions.get(m["ref"], {})
++                mrows.append([a["coder_name"], a.get("employee_id") or "NA", t["topic"],
++                              q.get("question_id", ""), q.get("question_text", ""), m["chose"],
++                              q.get("key_text", ""), m["times"]])
++    ws = standard_sheet(
++        wb, "Coder Misses", f"{name}: the questions behind each action",
++        "One row per question a coder missed in one of their action topics (a question on several papers is one "
++        "row, with how often it was missed). Filter by coder for a 1:1, "
++        "or by topic for a group session.",
++        ["Coder", "Employee ID", "Topic", "Question ID", "Question", "Their answer", "Correct answer",
++         "Times missed"],
++        mrows)
++    _wrap(ws, {5, 6, 7})
++    ws.column_dimensions["E"].width = 60
++
++    # ── Weak Coders by Topic ──
++    wrows, wbands = [], []
++    for t in tni["topics"]:
++        for w in t["weak_coders"]:
++            wrows.append([t["topic"], BAND_TEXT[t["band"]], GAP_TEXT.get(t["gap"], ""),
++                          w["coder_name"], w.get("employee_id") or "NA",
++                          w["accuracy_pct"], w["correct"], w["total"]])
++            wbands.append(_band_of(w["accuracy_pct"]))
++    ws = standard_sheet(
++        wb, "Weak Coders by Topic", f"{name}: who to include, topic by topic",
++        f"One row per coder below {AMBER_AT:g}% in a topic, counting coders with "
++        f"{tni['evidence']['min_coder_answers']}+ answers in it. Filter by topic to build a session list.",
++        ["Topic", "Topic band", "Action", "Coder", "Employee ID", "% correct", "Correct", "Answers"],
++        wrows)
++    _paint(ws, 6, wbands)
++
++    # ── Progress ──
++    papers = tni["papers"]
++    head = ["Topic", "Band"]
++    for p in papers:
++        head += [f"{p['name']} %", f"{p['name']} answers", f"{p['name']} change"]
++    prow, pbands = [], []
++    for t in tni["topics"]:
++        cells = t.get("progress") or []
++        if sum(1 for c in cells if c["total"]) < 2:
++            continue
++        r = [t["topic"], BAND_TEXT[t["band"]]]
++        pb = []
++        for c in cells:
++            r += [_na(c["accuracy_pct"]), c["total"], _na(c["change"])]
++            pb.append(c["band"])
++        prow.append(r)
++        pbands.append(pb)
++    note = (f"The topic on each paper of the batch, in date order. A paper with fewer than "
++            f"{tni['evidence']['min_cell_answers']} answers on a topic is shown but not judged; change is "
++            f"from the topic's previous judged paper. Only topics on two or more papers are listed.")
++    if len(papers) < 2:
++        note = "This batch has one paper, so there is no progress to show yet."
++    ws = standard_sheet(wb, "Progress", f"{name}: progress across the batch's papers", note, head, prow)
++    for i, pb in enumerate(pbands, start=4):
++        for j, band in enumerate(pb):
++            fill = BAND_FILL.get(band)
++            if fill:
++                c = ws.cell(row=i, column=3 + j * 3)
++                c.fill, c.font = fill
++
++    buf = io.BytesIO()
++    wb.save(buf)
++    return buf.getvalue()
+diff --git a/backend/services/pdf_report_service.py b/backend/services/pdf_report_service.py
+index 1298f0f..23ae6ec 100644
+--- a/backend/services/pdf_report_service.py
++++ b/backend/services/pdf_report_service.py
+@@ -1187,7 +1187,7 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
+         topic_rows = [
+             [
+                 Paragraph(t["topic"], NORMAL),
+-                _score_cell(t.get("accuracy_pct"), pass_threshold=pass_threshold),
++                _rag_cell(t.get("accuracy_pct")),
+                 Paragraph(f"{t.get('correct', 0)}/{t.get('total', 0)}", NORMAL),
+             ]
+             for t in topic_strength
+@@ -1210,16 +1210,18 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
+         elements.append(Spacer(1, 12))
+ 
+     if topic_strength:
+-        strong_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) >= pass_threshold]
+-        weak_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) < 80]
++        from services.assessment_tni import GREEN_AT, AMBER_AT
++        strong_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) >= GREEN_AT]
++        weak_topics = [t for t in topic_strength if (t.get("accuracy_pct") or 0) < AMBER_AT]
+         left = _ranked_box(
+-            "Strong Topics (>=90%)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER, "None at 90%+ yet",
++            f"Strong Topics (>={GREEN_AT:g}%)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER,
++            f"None at {GREEN_AT:g}%+ yet",
+             lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
+         )
+         right = _ranked_box(
+-            "Weak Topics (<80%)", weak_topics, RED if weak_topics else GREEN,
++            f"Weak Topics (<{AMBER_AT:g}%)", weak_topics, RED if weak_topics else GREEN,
+             RED_BG if weak_topics else GREEN_BG, RED_BORDER if weak_topics else GREEN_BORDER,
+-            "None — all topics above 80%",
++            f"None — all topics at {AMBER_AT:g}% or above",
+             lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
+         )
+         elements.append(_two_col(left, right))
+@@ -1253,6 +1255,111 @@ def generate_assessment_coder_report_pdf(coder_name: str, data: dict) -> bytes:
+     return buf.getvalue()
+ 
+ 
++
++def _rag_cell(pct, suffix="%"):
++    """Topic accuracy on the TNI's RAG bands (85 / 75), not a paper's pass mark."""
++    from services.assessment_tni import rag
++    if pct is None:
++        return Paragraph("NA", NORMAL)
++    col = {"green": GREEN, "amber": AMBER, "red": RED}[rag(pct)]
++    return Paragraph(f"{pct}{suffix}", ParagraphStyle("rag", parent=NORMAL, textColor=col, fontName="Helvetica-Bold"))
++
++
++def _batch_tni_section(elements, tni: dict):
++    """
++    The batch TNI, read from the same build as the screen and the workbook
++    (services/assessment_tni). Topics needing training in full; strong and
++    thin topics as a line each; progress when the batch has several papers.
++    The per-coder action list is left to the workbook — at batch size it is
++    hundreds of rows, which is a sheet, not pages of a PDF.
++    """
++    from services.assessment_tni import GREEN_AT, AMBER_AT
++    from xml.sax.saxutils import escape
++    topics = tni.get("topics") or []
++    ev = tni.get("evidence") or {}
++    _section_heading(elements, "Training Need Identification")
++    elements.append(Paragraph(
++        f"Topic accuracy in RAG bands: green {GREEN_AT:g}%+, amber {AMBER_AT:g}–{GREEN_AT:g}%, red below "
++        f"{AMBER_AT:g}%. A topic is judged only with {ev.get('min_answers', 5)}+ answers across "
++        f"{ev.get('min_questions', 2)}+ questions. These are coaching bands, not the pass mark.", SMALL_GRAY))
++    elements.append(Spacer(1, 6))
++    sm = tni.get("summary") or {}
++    elements.append(_stat_row([
++        (str(sm.get("red", 0)), "Red topics"), (str(sm.get("amber", 0)), "Amber topics"),
++        (str(sm.get("green", 0)), "Green topics"), (str(sm.get("low_evidence", 0)), "Not enough evidence"),
++        (str(sm.get("check_questions", 0)), "Check questions first"),
++    ]))
++    elements.append(Spacer(1, 10))
++
++    needs = [t for t in topics if t.get("band") in ("red", "amber")]
++    if not needs:
++        elements.append(Paragraph(f"No topic with enough evidence is below {GREEN_AT:g}%.", NORMAL))
++    else:
++        rows = [[
++            Paragraph(escape(t["topic"]), NORMAL), _rag_cell(t["accuracy_pct"]),
++            Paragraph(f"{t['correct']}/{t['total']} · {t['questions']} Qs", NORMAL),
++            Paragraph(escape(t.get("gap_text") or "—"), NORMAL),
++            Paragraph(str((t.get("chart_matches") or {}).get("total", 0)), NORMAL),
++        ] for t in needs]
++        elements.append(_data_table(["Topic needing training", "% correct", "Evidence", "Action",
++                                     "Library charts"], rows, [3, 1, 1.4, 1.8, 0.9]))
++        elements.append(Spacer(1, 10))
++        for t in needs[:10]:
++            elements.append(Paragraph(
++                f"<b>{escape(t['topic'])}</b> — {t['accuracy_pct']}% ({escape(t.get('gap_text') or '')})", NORMAL))
++            for line in t.get("insights") or []:
++                elements.append(Paragraph(f"• {escape(line)}", NORMAL))
++            mq = t.get("missed_questions") or []
++            if mq:
++                qrows = [[
++                    Paragraph(escape(q["question_text"]), SMALL_GRAY), _rag_cell(q["accuracy_pct"]),
++                    Paragraph(escape(q["top_wrong"]["text"]) + f" ({q['top_wrong']['count']}/{q['wrong_count']})"
++                              if q.get("top_wrong") else "—", SMALL_GRAY),
++                    Paragraph(escape(q["key_text"]), SMALL_GRAY),
++                ] for q in mq]
++                elements.append(Spacer(1, 3))
++                elements.append(_data_table(["Most-missed question", "% correct", "Wrong answer most chosen",
++                                             "Correct answer"], qrows, [3.2, 0.9, 2, 2]))
++            elements.append(Spacer(1, 8))
++        if len(needs) > 10:
++            elements.append(Paragraph(f"{len(needs) - 10} more topics need training; all are in the TNI workbook.",
++                                      SMALL_GRAY))
++
++    strong = [t for t in topics if t.get("band") == "green"]
++    thin = [t for t in topics if t.get("band") == "low_evidence"]
++    if strong:
++        elements.append(Paragraph("<b>Strong:</b> " + ", ".join(
++            f"{escape(t['topic'])} {t['accuracy_pct']}%" for t in strong), NORMAL))
++    if thin:
++        elements.append(Paragraph("<b>Not enough evidence yet:</b> " + ", ".join(
++            f"{escape(t['topic'])} ({t['total']} answers)" for t in thin), NORMAL))
++    elements.append(Spacer(1, 10))
++
++    papers = tni.get("papers") or []
++    prog = [t for t in topics if sum(1 for c in (t.get("progress") or []) if c["total"]) >= 2]
++    if len(papers) > 1 and prog:
++        _section_heading(elements, "Topic Progress Across Papers")
++        shown = papers[-6:]
++        off = len(papers) - len(shown)
++        if off:
++            elements.append(Paragraph(f"The latest {len(shown)} of {len(papers)} papers; all are in the workbook.",
++                                      SMALL_GRAY))
++        rows = []
++        for t in prog[:25]:
++            r = [Paragraph(escape(t["topic"]), NORMAL)]
++            for c in t["progress"][off:]:
++                if not c["total"]:
++                    r.append(Paragraph("—", SMALL_GRAY))
++                elif c["band"] in (None, "low_evidence"):
++                    r.append(Paragraph(f"{c['accuracy_pct']}% (n={c['total']})", SMALL_GRAY))
++                else:
++                    ch = c.get("change")
++                    r.append(_rag_cell(c["accuracy_pct"], suffix="%" + (f" ({ch:+g})" if ch else "")))
++            rows.append(r)
++        elements.append(_data_table(["Topic"] + [escape(p["name"]) for p in shown], rows,
++                                    [2.2] + [1] * len(shown)))
++        elements.append(Spacer(1, 12))
++
+ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
+     """PDF report for a batch of assessments."""
+     buf = io.BytesIO()
+@@ -1301,41 +1408,7 @@ def generate_assessment_batch_report_pdf(data: dict) -> bytes:
+     elements.append(_stat_row(stats))
+     elements.append(Spacer(1, 12))
+ 
+-    weak_topics = data.get("weak_topics") or []
+-    strong_topics = data.get("strong_topics") or []
+-    _section_heading(elements, "Training Need Identification")
+-    left = _ranked_box(
+-        "Weak Topics (Need Training)", weak_topics,
+-        AMBER if weak_topics else GREEN,
+-        AMBER_BG if weak_topics else GREEN_BG,
+-        AMBER_BORDER if weak_topics else GREEN_BORDER,
+-        "None — all topics above 80%",
+-        lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
+-    )
+-    right = _ranked_box(
+-        "Strong Topics (Well Performed)", strong_topics, GREEN, GREEN_BG, GREEN_BORDER,
+-        "None above 90% yet",
+-        lambda i, t: Paragraph(f"{t['topic']} — {t.get('accuracy_pct', 0)}%", NORMAL),
+-    )
+-    elements.append(_two_col(left, right))
+-    elements.append(Spacer(1, 12))
+-
+-    topic_summary = data.get("topic_summary") or []
+-    if topic_summary:
+-        _section_heading(elements, "Topic Accuracy")
+-        sorted_ts = sorted(topic_summary, key=lambda t: (t.get("accuracy_pct") or 0))
+-        elements.append(_category_bar_chart(sorted_ts, label_key="topic", score_key="accuracy_pct"))
+-        elements.append(Spacer(1, 6))
+-        ts_rows = [
+-            [
+-                Paragraph(t["topic"], NORMAL),
+-                _score_cell(t.get("accuracy_pct"), pass_threshold=pass_threshold),
+-                Paragraph(f"{t.get('correct', 0)}/{t.get('total', 0)}", NORMAL),
+-            ]
+-            for t in topic_summary
+-        ]
+-        elements.append(_data_table(["Topic", "Accuracy", "Correct/Total"], ts_rows, [3, 1, 1]))
+-        elements.append(Spacer(1, 12))
++    _batch_tni_section(elements, data.get("tni") or {})
+ 
+     coder_rows = data.get("coder_rows") or []
+     if coder_rows:
+diff --git a/backend/tests/test_assessment_tni.py b/backend/tests/test_assessment_tni.py
+new file mode 100644
+index 0000000..b0c247d
+--- /dev/null
++++ b/backend/tests/test_assessment_tni.py
+@@ -0,0 +1,296 @@
++"""
++The batch TNI: RAG 85/75, judged only on enough evidence, with the why (the
++wrong answer chosen, the question type), the action (group, 1:1, or check the
++questions), a per-coder list and progress across the batch's papers.
++
++Each coder answers by option TEXT, because options are shuffled per coder.
++"""
++import json
++
++from conftest import make_chart, make_question
++
++from models import AssessmentSession, GeneratedAssessmentStudent
++
++
++def _gen(client, name, n_coders, n_questions, batch="B1", prefix="C"):
++    coders = [{"coder_name": f"{prefix}{i}", "employee_id": f"E{i}"} for i in range(n_coders)]
++    r = client.post("/assessment/generate", json={
++        "assessment_name": name, "coders": coders, "duration_minutes": 60,
++        "total_questions": n_questions,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "trainer", "save_config": False,
++        "randomise": True, "batch_name": batch,
++    })
++    assert r.status_code == 200, r.text
++    return r.json()["sessions"]
++
++
++def _sit(client, token, pick):
++    """pick(question_text) -> the option TEXT to choose."""
++    started = client.post(f"/assessment/take/{token}/start").json()
++    for i, q in enumerate(started["questions"]):
++        want = pick(q["question_text"])
++        letter = next(l for l in "ABCD" if q[f"option_{l.lower()}"] == want)
++        client.post(f"/assessment/take/{token}/answer", json={
++            "question_index": i, "question_id": q["question_id"], "selected_answer": letter})
++    assert client.post(f"/assessment/take/{token}/submit",
++                       json={"auto_submitted": False}).status_code == 200
++
++
++def _drill(client, batch="B1"):
++    r = client.get("/assessment/analytics/batch-drill", params={"batch_name": batch})
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def _topic(d, name):
++    return next(t for t in d["tni"]["topics"] if t["topic"].casefold() == name.casefold())
++
++
++def test_spelling_variants_are_one_topic_everywhere(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="sepsis  ", text="Q2")
++    db.commit()
++    for s in _gen(client, "P1", 3, 2):
++        _sit(client, s["session_token"], lambda t: "Option A")
++    d = _drill(client)
++    assert [t["topic"] for t in d["tni"]["topics"]] == ["Sepsis"] or \
++        [t["topic"] for t in d["tni"]["topics"]] == ["sepsis"]
++    assert len(d["all_topics"]) == 1, d["all_topics"]
++    by_topic = client.get("/assessment/analytics/by-topic").json()["topics"]
++    assert len(by_topic) == 1, by_topic
++
++
++def test_one_question_is_not_enough_evidence_to_call_a_topic_red(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    db.commit()
++    for s in _gen(client, "P1", 6, 1):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    d = _drill(client)
++    t = _topic(d, "Sepsis")
++    assert t["accuracy_pct"] == 0.0
++    assert t["band"] == "low_evidence"
++    assert t["gap"] is None
++    assert d["weak_topics"] == [], "a topic without enough evidence was listed as weak"
++
++
++def test_group_gap_with_the_wrong_answer_named(client, db):
++    """10 coders, 2 questions; 4 right on both, 6 wrong — spread so nothing is misleading."""
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    sessions = _gen(client, "P1", 10, 2)
++    wrong = ["Option B", "Option B", "Option C", "Option C", "Option D", "Option D"]
++    for i, s in enumerate(sessions):
++        _sit(client, s["session_token"], lambda t, i=i: "Option A" if i < 4 else wrong[i - 4])
++    d = _drill(client)
++    t = _topic(d, "Sepsis")
++    assert t["accuracy_pct"] == 40.0 and t["band"] == "red"
++    assert t["suspect_questions"] == []
++    assert t["gap"] == "group"
++    assert len(t["weak_coders"]) == 6
++    top = t["missed_questions"][0]["top_wrong"]
++    assert top["count"] == 2 and top["text"] in ("Option B", "Option C", "Option D")
++    assert any("whole group" in s for s in t["insights"])
++    assert [w["topic"] for w in d["weak_topics"]] == [t["topic"]]
++
++
++def test_few_weak_coders_means_one_to_one(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    sessions = _gen(client, "P1", 10, 2)
++    for i, s in enumerate(sessions):
++        _sit(client, s["session_token"], lambda t, i=i: "Option B" if i >= 8 else "Option A")
++    t = _topic(_drill(client), "Sepsis")
++    assert t["accuracy_pct"] == 80.0 and t["band"] == "amber"
++    assert t["gap"] == "individual"
++    assert sorted(w["coder_name"] for w in t["weak_coders"]) == ["C8", "C9"]
++
++
++def test_a_misleading_question_points_at_the_question_not_the_people(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    sessions = _gen(client, "P1", 10, 2)
++    # Q1: 7 of 10 take the same bait. Q2: everyone right.
++    for i, s in enumerate(sessions):
++        _sit(client, s["session_token"],
++             lambda t, i=i: "Option C" if (t == "Q1" and i >= 3) else "Option A")
++    t = _topic(_drill(client), "Sepsis")
++    assert t["band"] == "red", t   # 13/20 = 65%
++    assert [q["question_text"] for q in t["suspect_questions"]] == ["Q1"]
++    assert "misleading" in t["suspect_questions"][0]["flags"]
++    assert t["gap"] == "check_questions"
++    assert any("Check them before teaching" in s for s in t["insights"])
++
++
++def test_knows_the_rule_cannot_apply_it(client, db):
++    qs = [make_question(db, topic="Sepsis", text=f"C{i}") for i in range(2)] + \
++         [make_question(db, topic="Sepsis", text=f"S{i}") for i in range(2)]
++    for q in qs[:2]:
++        q.question_type = "Conceptual"
++    for q in qs[2:]:
++        q.question_type = "Scenario"
++    db.commit()
++    # Scenario: two coders right, two wrong on different options — hard, not misleading.
++    miss = {2: "Option B", 3: "Option C"}
++    for i, s in enumerate(_gen(client, "P1", 4, 4)):
++        _sit(client, s["session_token"],
++             lambda t, i=i: "Option A" if t.startswith("C") or i not in miss else miss[i])
++    t = _topic(_drill(client), "Sepsis")
++    assert t["suspect_questions"] == []
++    assert t["by_type"]["Conceptual"]["accuracy_pct"] == 100.0
++    assert t["by_type"]["Scenario"]["accuracy_pct"] == 50.0
++    assert any("know the rule but cannot apply it" in s for s in t["insights"]), t["insights"]
++
++
++def test_action_list_names_each_coders_misses_and_progress_is_by_paper(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    # Paper 1: everyone wrong on both. Paper 2: everyone right.
++    for s in _gen(client, "P1", 4, 2):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    for s in _gen(client, "P2", 4, 2):
++        _sit(client, s["session_token"], lambda t: "Option A")
++    d = _drill(client)
++    t = _topic(d, "Sepsis")
++    assert [p["accuracy_pct"] for p in t["progress"]] == [0.0, 100.0]
++    assert t["progress"][1]["change"] == 100.0
++    assert any("Improved 100.0 points" in s for s in t["insights"])
++
++    acts = {a["coder_name"]: a for a in d["tni"]["coder_actions"]}
++    a = acts["C0"]["topics"][0]
++    assert a["topic"] == t["topic"] and a["accuracy_pct"] == 50.0
++    assert a["first_pct"] == 0.0 and a["latest_pct"] == 100.0
++    assert {m["chose"] for m in a["missed"]} == {"Option B"}
++    assert len(a["missed"]) == 2
++    qs = d["tni"]["questions"]
++    assert {qs[m["ref"]]["key_text"] for m in a["missed"]} == {"Option A"}
++    assert {qs[m["ref"]]["question_text"] for m in a["missed"]} == {"Q1", "Q2"}
++
++
++def test_chart_library_matches_like_the_allocator(client, db):
++    make_chart(db, category="Sepsis, Renal")
++    make_chart(db, category="Renal")
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    for s in _gen(client, "P1", 6, 2):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    t = _topic(_drill(client), "Sepsis")
++    assert t["chart_matches"]["total"] == 1
++
++
++def test_a_voided_question_is_left_out(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    sessions = _gen(client, "P1", 6, 2)
++    for s in sessions:
++        _sit(client, s["session_token"], lambda t: "Option A" if t == "Q2" else "Option B")
++    # Void Q1 on every paper, the way the re-key service marks it.
++    for slot in db.query(GeneratedAssessmentStudent).all():
++        qs = json.loads(slot.questions_json) if isinstance(slot.questions_json, str) else slot.questions_json
++        for q in qs:
++            if q["question_text"] == "Q1":
++                q["voided"] = {"by": "t", "reason": "bad"}
++        slot.questions_json = json.dumps(qs)
++    db.commit()
++    t = _topic(_drill(client), "Sepsis")
++    assert t["total"] == 6 and t["accuracy_pct"] == 100.0
++
++
++def test_tni_workbook_has_one_row_per_thing(client, db):
++    import io
++    from openpyxl import load_workbook
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    for s in _gen(client, "P1", 4, 2):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    for s in _gen(client, "P2", 4, 2):
++        _sit(client, s["session_token"], lambda t: "Option A")
++    r = client.get("/assessment/analytics/batch-tni.xlsx", params={"batch_name": "B1"})
++    assert r.status_code == 200, r.text
++    wb = load_workbook(io.BytesIO(r.content))
++    assert wb.sheetnames == ["Topics", "Questions", "Coder Actions", "Coder Misses",
++                             "Weak Coders by Topic", "Progress"]
++    rows = lambda ws: [r for r in ws.iter_rows(min_row=4, values_only=True) if any(v is not None for v in r)]
++    assert [r[0] for r in rows(wb["Topics"])] == ["Sepsis"]
++    assert len(rows(wb["Questions"])) == 2
++    assert len(rows(wb["Coder Actions"])) == 4          # 4 coders x 1 topic
++    assert len(rows(wb["Coder Misses"])) == 8           # each missed both on paper 1 (2 questions x 4)
++    assert {r[5] for r in rows(wb["Coder Misses"])} == {"Option B"}
++    prog = rows(wb["Progress"])
++    assert prog[0][2] == 0.0 and prog[0][5] == 100.0 and prog[0][7] == 100.0
++    # No cell holds one name per line.
++    for ws in wb.worksheets:
++        for row in ws.iter_rows(min_row=4, values_only=True):
++            assert not any(isinstance(v, str) and v.count("\n") > 2 for v in row)
++
++
++def test_batch_pdf_carries_the_tni(client, db):
++    from services.pdf_report_service import _batch_tni_section
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    for s in _gen(client, "P1", 6, 2):
++        _sit(client, s["session_token"], lambda t: "Option B")
++    r = client.get("/assessment/analytics/batch-report.pdf", params={"batch_name": "B1"})
++    assert r.status_code == 200 and r.content[:4] == b"%PDF"
++
++    # The section itself, read off the flowables (no PDF text reader in this project).
++    els = []
++    _batch_tni_section(els, _drill(client)["tni"])
++
++    def texts(x):
++        if hasattr(x, "text"):
++            yield x.text
++        for row in getattr(x, "_cellvalues", []) or []:
++            for cell in row:
++                yield from texts(cell)
++
++    text = " ".join(t for e in els for t in texts(e))
++    assert "green 85%+" in text
++    assert "Most-missed question" in text
++    assert "Q1" in text and "Option B" in text
++
++
++def _t(**kw):
++    base = {"enough_evidence": True, "band": "red", "total": 40, "questions": 4, "suspect_questions": [],
++            "missed_questions": [], "by_type": {}, "by_difficulty": {}, "gap": "group",
++            "weak_coders": [1] * 6, "coders_in_topic": 10, "progress": []}
++    base.update(kw)
++    return base
++
++
++def test_a_split_is_not_offered_when_the_questions_are_in_doubt():
++    from services.assessment_tni import _insights
++    split = {"Conceptual": {"correct": 10, "total": 10, "accuracy_pct": 100.0},
++             "Scenario": {"correct": 2, "total": 10, "accuracy_pct": 20.0}}
++    assert any("cannot apply" in s for s in _insights(_t(by_type=split)))
++    assert not any("cannot apply" in s for s in _insights(_t(by_type=split, gap="check_questions")))
++
++
++def test_hard_only_is_said_only_when_medium_is_fine():
++    from services.assessment_tni import _insights
++    d = lambda m: {"Easy": {"correct": 10, "total": 10, "accuracy_pct": 100.0},
++                   "Medium": {"correct": m, "total": 10, "accuracy_pct": m * 10.0},
++                   "Hard": {"correct": 3, "total": 10, "accuracy_pct": 30.0}}
++    assert any("Only the Hard" in s for s in _insights(_t(by_difficulty=d(9))))
++    assert not any("Only the Hard" in s for s in _insights(_t(by_difficulty=d(5))))
++
++
++def test_a_question_missed_on_two_papers_is_one_miss_twice(client, db):
++    make_question(db, topic="Sepsis", text="Q1")
++    make_question(db, topic="Sepsis", text="Q2")
++    db.commit()
++    for paper, pick in (("P1", "Option B"), ("P2", "Option C")):
++        for s in _gen(client, paper, 4, 2):
++            _sit(client, s["session_token"], lambda t, pick=pick: pick if t == "Q1" else "Option A")
++    a = next(x for x in _drill(client)["tni"]["coder_actions"] if x["coder_name"] == "C0")
++    missed = a["topics"][0]["missed"]
++    assert len(missed) == 1 and missed[0]["times"] == 2
++    assert missed[0]["chose"] == "Option B / Option C"
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 5d8eea0..73f3165 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -547,6 +547,14 @@ export function downloadAssessmentBatchReport(batchName: string, batchKey?: stri
+   )
+ }
+ 
++export function downloadAssessmentBatchTni(batchName: string, batchKey?: string) {
++  return downloadFile(
++    '/assessment/analytics/batch-tni.xlsx',
++    `${batchName.replace(/\s+/g, '_')}_TNI.xlsx`,
++    { batch_name: batchName, batch_key: batchKey || undefined },
++  )
++}
++
+ export function downloadAssessmentBatchCoderReportsZip(batchName: string, batchKey?: string) {
+   return downloadFile(
+     '/assessment/analytics/batch-coder-reports.zip',
+diff --git a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+index 0457fdc..07ebab5 100644
+--- a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
++++ b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react'
+ import { getAssessmentAnalyticsByAssessment, getAssessmentQuestionSummary, listAssessmentHistory, QuestionSummaryRow } from '../../../api'
+ import { errorMessage } from '../../../api/errors'
+ import { QuestionDetail, VOIDED_BADGE, REKEY_BADGE } from './QuestionDetail'
+-import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle } from './helpers'
++import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle, topicRagColor } from './helpers'
+ import { usePagination } from '../../../components/Paginator'
+ 
+ export function AssessmentDrillTab() {
+@@ -360,13 +360,13 @@ function AssessmentDrillContent({ data, onChanged }: { data: any; onChanged: ()
+                 <div key={i}>
+                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
+                     <span style={{ fontWeight: 600, color: '#374151' }}>{t.topic}</span>
+-                    <span style={{ color: scoreColor(t.avg_accuracy), fontWeight: 700 }}>
++                    <span style={{ color: topicRagColor(t.avg_accuracy), fontWeight: 700 }}>
+                       {t.avg_accuracy != null ? `${t.avg_accuracy}%` : '—'} ({t.correct ?? 0}/{t.total ?? 0})
+                     </span>
+                   </div>
+                   <div style={{ height: 7, background: '#f3f4f6', borderRadius: 4 }}>
+                     {t.avg_accuracy != null && (
+-                      <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.avg_accuracy, 100)}%`, background: scoreColor(t.avg_accuracy), transition: 'width 0.5s' }} />
++                      <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.avg_accuracy, 100)}%`, background: topicRagColor(t.avg_accuracy), transition: 'width 0.5s' }} />
+                     )}
+                   </div>
+                 </div>
+diff --git a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+index e88fc22..dd0a518 100644
+--- a/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
++++ b/frontend/src/pages/assessment/analytics/BatchAnalysisTab.tsx
+@@ -1,9 +1,10 @@
+ import { useState, useEffect } from 'react'
+ import { Loader, ChevronDown, ChevronRight, FileDown } from 'lucide-react'
+ import toast from 'react-hot-toast'
+-import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBatchDrill, downloadAssessmentBatchReport, downloadAssessmentBatchCoderReportsZip } from '../../../api'
+-import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton } from './helpers'
++import { getAssessmentAnalyticsByBatch, getAssessmentAnalyticsBatchDrill, downloadAssessmentBatchReport, downloadAssessmentBatchCoderReportsZip, downloadAssessmentBatchTni } from '../../../api'
++import { rateColor, scoreColor, fmt, LoadingSpinner, EmptyState, ReportButton, topicRagBg, topicRagColor } from './helpers'
+ import { usePagination } from '../../../components/Paginator'
++import { TniPanel } from './TniPanel'
+ 
+ export function BatchAnalysisTab() {
+   const [batches, setBatches] = useState<any[]>([])
+@@ -167,6 +168,14 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+                     busy={dlBusy === `pdf:${key}`}
+                     onClick={() => runDownload(`pdf:${key}`, () => downloadAssessmentBatchReport(batch.batch_name, batch.batch_key))}
+                   />
++                  <ReportButton
++                    tone="secondary"
++                    label="TNI (.xlsx)"
++                    icon={<FileDown size={12} />}
++                    busy={dlBusy === `tni:${key}`}
++                    title="Every topic, the missed questions, a per-coder action list and progress by paper"
++                    onClick={() => runDownload(`tni:${key}`, () => downloadAssessmentBatchTni(batch.batch_name, batch.batch_key))}
++                  />
+                   <ReportButton
+                     tone="secondary"
+                     label="All Coder Reports (.zip)"
+@@ -185,42 +194,7 @@ function BatchList({ batches, expanded, drillData, drillLoading, toggleBatch }:
+ 
+                 {drill && !isDrillLoading && (
+                   <div>
+-                    <div style={{ marginTop: 20, marginBottom: 20 }}>
+-                      <div style={{ fontSize: 13, fontWeight: 800, color: '#111', marginBottom: 4 }}>Training Need Identification (TNI)</div>
+-                      {/* Coaching bands, deliberately not the paper's pass mark —
+-                          a paper can be set at 70 or 90, but "needs work" and
+-                          "solid" are a training judgement and stay put so
+-                          batches stay comparable. Said out loud rather than
+-                          left to be inferred from the colours. */}
+-                      <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10 }}>
+-                        Weak below {drill.weak_below ?? 80}% · strong at {drill.strong_at ?? 90}% and above.
+-                        These are coaching bands, not the pass mark each paper was graded against.
+-                      </div>
+-                      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' as const }}>
+-                        <div style={{ flex: 1, minWidth: 200 }}>
+-                          <div style={{ fontSize: 11, fontWeight: 700, color: '#dc2626', textTransform: 'uppercase' as const, letterSpacing: 0.4, marginBottom: 6 }}>✗ Weak Topics (need training)</div>
+-                          {drill.weak_topics.length === 0
+-                            ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every topic at or above {drill.weak_below ?? 80}%</div>
+-                            : drill.weak_topics.map((t: any, i: number) => (
+-                              <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#fee2e2', color: '#991b1b', borderRadius: 20, padding: '4px 12px', margin: '3px 4px 3px 0', fontSize: 12, fontWeight: 700 }}>
+-                                {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct}%</span>
+-                              </div>
+-                            ))
+-                          }
+-                        </div>
+-                        <div style={{ flex: 1, minWidth: 200 }}>
+-                          <div style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', textTransform: 'uppercase' as const, letterSpacing: 0.4, marginBottom: 6 }}>✓ Strong Topics (well performed)</div>
+-                          {drill.strong_topics.length === 0
+-                            ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None at {drill.strong_at ?? 90}% yet</div>
+-                            : drill.strong_topics.map((t: any, i: number) => (
+-                              <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#dcfce7', color: '#166534', borderRadius: 20, padding: '4px 12px', margin: '3px 4px 3px 0', fontSize: 12, fontWeight: 700 }}>
+-                                {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct}%</span>
+-                              </div>
+-                            ))
+-                          }
+-                        </div>
+-                      </div>
+-                    </div>
++                    {drill.tni && <TniPanel tni={drill.tni} />}
+ 
+                     {drill.all_topics && drill.all_topics.length > 0 && drill.coder_rows && drill.coder_rows.length > 0 && (
+                       <CoderTopicMatrix drill={drill} />
+@@ -367,11 +341,11 @@ function CoderTopicMatrix({ drill }: { drill: any }) {
+                     {topics.map((tp: string) => {
+                       const acc = row.topics[tp]
+                       const n = row.topic_counts?.[tp]
+-                      const bg = acc == null ? '#f9fafb' : acc >= 90 ? 'rgba(22,163,74,0.14)' : acc >= 80 ? 'rgba(217,119,6,0.12)' : 'rgba(220,38,38,0.1)'
++                      const bg = topicRagBg(acc)
+                       return (
+                         <td key={tp}
+                           title={n ? `${n.correct} of ${n.total} correct` : 'No questions on this topic'}
+-                          style={{ padding: '7px 10px', textAlign: 'center', background: bg, fontWeight: 700, fontSize: 12, color: scoreColor(acc) }}>
++                          style={{ padding: '7px 10px', textAlign: 'center', background: bg, fontWeight: 700, fontSize: 12, color: topicRagColor(acc) }}>
+                           {acc != null ? `${acc}%` : '—'}
+                           {/* 100% off one question is not 100% off twenty, and
+                               the cell showed them identically. */}
+diff --git a/frontend/src/pages/assessment/analytics/ByTopicTab.tsx b/frontend/src/pages/assessment/analytics/ByTopicTab.tsx
+index 0e1cb7f..1325dfb 100644
+--- a/frontend/src/pages/assessment/analytics/ByTopicTab.tsx
++++ b/frontend/src/pages/assessment/analytics/ByTopicTab.tsx
+@@ -6,7 +6,7 @@ import { getAssessmentAnalyticsByTopic } from '../../../api'
+ import type { AFilters } from '../../../api'
+ 
+ const NO_FILTERS: AFilters = {}
+-import { scoreColor, fmt, KpiCard, Panel, LoadingSpinner, EmptyState, inputStyle } from './helpers'
++import { fmt, KpiCard, Panel, LoadingSpinner, EmptyState, inputStyle, topicRagColor, TOPIC_GREEN, TOPIC_AMBER } from './helpers'
+ import { usePagination } from '../../../components/Paginator'
+ 
+ const PAGE_SIZE = 20
+@@ -33,9 +33,9 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+     ? allTopics.filter((t: any) => t.topic.toLowerCase().includes(filter.toLowerCase()) || t.specialties.some((s: string) => s.toLowerCase().includes(filter.toLowerCase())))
+     : allTopics
+ 
+-  const strong = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= 90).length
+-  const mid = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= 80 && (t.accuracy_pct ?? 0) < 90).length
+-  const weak = filtered.filter((t: any) => (t.accuracy_pct ?? 0) < 80).length
++  const strong = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= TOPIC_GREEN).length
++  const mid = filtered.filter((t: any) => (t.accuracy_pct ?? 0) >= TOPIC_AMBER && (t.accuracy_pct ?? 0) < TOPIC_GREEN).length
++  const weak = filtered.filter((t: any) => (t.accuracy_pct ?? 0) < TOPIC_AMBER).length
+   const weakest = [...filtered].sort((a, b) => (a.accuracy_pct ?? 101) - (b.accuracy_pct ?? 101))[0]
+   const overallAccuracy = data.overall_accuracy ?? (
+     data.total_responses ? Math.round((data.total_correct / data.total_responses) * 1000) / 10 : null
+@@ -45,10 +45,10 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+   return (
+     <div>
+       <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
+-        <KpiCard label="Overall Topic Accuracy" value={fmt(overallAccuracy)} color={scoreColor(overallAccuracy)} icon={<TrendingUp size={14} />} sub={`${data.total_correct ?? 0}/${data.total_responses ?? 0} responses`} />
+-        <KpiCard label="Weakest Topic" value={fmt(weakest?.accuracy_pct)} color={scoreColor(weakest?.accuracy_pct)} icon={<AlertCircle size={14} />} sub={`${weakest?.topic || '—'} · ${weakest?.correct ?? 0}/${weakest?.total_responses ?? 0}`} />
+-        <KpiCard label="Strong Topics" value={String(strong)} color="#16a34a" icon={<CheckCircle size={14} />} sub="90% and above" />
+-        <KpiCard label="Needs Review" value={String(weak)} color="#dc2626" icon={<AlertCircle size={14} />} sub={`${mid} mid topics`} />
++        <KpiCard label="Overall Topic Accuracy" value={fmt(overallAccuracy)} color={topicRagColor(overallAccuracy)} icon={<TrendingUp size={14} />} sub={`${data.total_correct ?? 0}/${data.total_responses ?? 0} responses`} />
++        <KpiCard label="Weakest Topic" value={fmt(weakest?.accuracy_pct)} color={topicRagColor(weakest?.accuracy_pct)} icon={<AlertCircle size={14} />} sub={`${weakest?.topic || '—'} · ${weakest?.correct ?? 0}/${weakest?.total_responses ?? 0}`} />
++        <KpiCard label="Strong Topics" value={String(strong)} color="#16a34a" icon={<CheckCircle size={14} />} sub={`${TOPIC_GREEN}% and above`} />
++        <KpiCard label="Needs Review" value={String(weak)} color="#dc2626" icon={<AlertCircle size={14} />} sub={`below ${TOPIC_AMBER}% · ${mid} amber (${TOPIC_AMBER}–${TOPIC_GREEN}%)`} />
+       </div>
+ 
+       <Panel>
+@@ -70,7 +70,7 @@ export function ByTopicTab({ filters = NO_FILTERS }: { filters?: AFilters }) {
+               <Tooltip formatter={(v: any) => [`${v}%`, 'Accuracy']} />
+               <Bar dataKey="accuracy_pct" radius={[0, 4, 4, 0]}>
+                 {(chartData as any[]).map((entry: any, i: number) => (
+-                  <Cell key={i} fill={scoreColor(entry.accuracy_pct)} />
++                  <Cell key={i} fill={topicRagColor(entry.accuracy_pct)} />
+                 ))}
+               </Bar>
+             </BarChart>
+@@ -110,12 +110,12 @@ function TopicTable({ rows }: { rows: any[] }) {
+                     ))}
+                   </div>
+                 </td>
+-                <td style={{ padding: '10px 14px', fontWeight: 800, color: scoreColor(t.accuracy_pct), fontSize: 14 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</td>
++                <td style={{ padding: '10px 14px', fontWeight: 800, color: topicRagColor(t.accuracy_pct), fontSize: 14 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</td>
+                 <td style={{ padding: '10px 14px', color: '#6b7280' }}>{t.correct} / {t.total_responses}</td>
+                 <td style={{ padding: '10px 14px', color: '#374151' }}>{t.coder_count}</td>
+                 <td style={{ padding: '10px 14px', minWidth: 100 }}>
+                   <div style={{ width: 90, height: 8, background: '#f3f4f6', borderRadius: 4 }}>
+-                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: scoreColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
++                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: topicRagColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
+                   </div>
+                 </td>
+               </tr>
+diff --git a/frontend/src/pages/assessment/analytics/CoderHistoryTab.tsx b/frontend/src/pages/assessment/analytics/CoderHistoryTab.tsx
+index 9de9d08..a7374f2 100644
+--- a/frontend/src/pages/assessment/analytics/CoderHistoryTab.tsx
++++ b/frontend/src/pages/assessment/analytics/CoderHistoryTab.tsx
+@@ -5,7 +5,7 @@ import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tool
+ import { getAssessmentAnalyticsCoder, downloadAssessmentCoderReport } from '../../../api'
+ import { usePagination } from '../../../components/Paginator'
+ import { recent, tickInterval, TREND_WINDOWS } from '../../practicelab/chartScale'
+-import { rateColor, DEFAULT_PASS, scoreColor, fmt, fmtTime, Panel, PassBadge, DiffBadge, LoadingSpinner, EmptyState, inputStyle, searchBtnStyle, ReportButton } from './helpers'
++import { rateColor, DEFAULT_PASS, scoreColor, fmt, fmtTime, Panel, PassBadge, DiffBadge, LoadingSpinner, EmptyState, inputStyle, searchBtnStyle, ReportButton, topicRagColor } from './helpers'
+ 
+ export function CoderHistoryTab() {
+   const [coderName, setCoderName] = useState('')
+@@ -247,10 +247,10 @@ function CoderHistoryContent({ data, dateFrom, dateTo }: { data: any; dateFrom?:
+                 <div key={i}>
+                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
+                     <span style={{ fontWeight: 600, color: '#374151' }}>{t.topic}</span>
+-                    <span style={{ color: scoreColor(t.accuracy_pct), fontWeight: 700 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</span>
++                    <span style={{ color: topicRagColor(t.accuracy_pct), fontWeight: 700 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : '—'}</span>
+                   </div>
+                   <div style={{ height: 7, background: '#f3f4f6', borderRadius: 4 }}>
+-                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: scoreColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
++                    {t.accuracy_pct != null && <div style={{ height: '100%', borderRadius: 4, width: `${Math.min(t.accuracy_pct, 100)}%`, background: topicRagColor(t.accuracy_pct), transition: 'width 0.5s' }} />}
+                   </div>
+                 </div>
+               ))}
+diff --git a/frontend/src/pages/assessment/analytics/TniPanel.tsx b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+new file mode 100644
+index 0000000..a12144d
+--- /dev/null
++++ b/frontend/src/pages/assessment/analytics/TniPanel.tsx
+@@ -0,0 +1,431 @@
++import { useMemo, useState } from 'react'
++import { ChevronDown, ChevronRight } from 'lucide-react'
++import { LineChart, Line, XAxis, YAxis, Tooltip, Legend, ReferenceLine, ResponsiveContainer, CartesianGrid } from 'recharts'
++import { usePagination } from '../../../components/Paginator'
++import { inputStyle, topicRagBg, topicRagColor, TOPIC_AMBER, TOPIC_GREEN } from './helpers'
++
++/**
++ * Training Need Identification for one batch. Everything here is computed once
++ * server-side (services/assessment_tni.py) and the PDF and Excel read the same
++ * build, so the screen never re-judges a topic. Trainer only.
++ */
++
++const s: Record<string, React.CSSProperties> = {
++  h: { fontSize: 13, fontWeight: 800, color: '#111', marginBottom: 4 },
++  sub: { fontSize: 11, color: '#6b7280', marginBottom: 10 },
++  section: { fontSize: 12, fontWeight: 800, color: '#374151', margin: '18px 0 8px' },
++  card: { border: '1px solid #e5e7eb', borderRadius: 10, background: '#fff', marginBottom: 8 },
++  cardHead: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', cursor: 'pointer', background: 'none', border: 'none', width: '100%', textAlign: 'left' },
++  pill: { display: 'inline-flex', alignItems: 'center', gap: 4, borderRadius: 20, padding: '2px 10px', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' },
++  muted: { fontSize: 11, color: '#6b7280' },
++  body: { padding: '0 14px 12px 34px', fontSize: 12, color: '#374151' },
++  table: { width: '100%', borderCollapse: 'collapse', fontSize: 12 },
++  th: { textAlign: 'left', padding: '6px 8px', fontSize: 10, fontWeight: 800, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.3, borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' },
++  td: { padding: '6px 8px', borderBottom: '1px solid #f3f4f6', verticalAlign: 'top' },
++  link: { background: 'none', border: 'none', color: '#7c3aed', cursor: 'pointer', fontSize: 12, fontWeight: 700, padding: 0 },
++}
++
++const BAND_LABEL: Record<string, string> = {
++  red: 'Red', amber: 'Amber', green: 'Green', low_evidence: 'Not enough evidence',
++}
++const BAND_STYLE: Record<string, React.CSSProperties> = {
++  red: { background: '#fee2e2', color: '#991b1b' },
++  amber: { background: '#fef3c7', color: '#92400e' },
++  green: { background: '#dcfce7', color: '#166534' },
++  low_evidence: { background: '#f3f4f6', color: '#6b7280' },
++}
++const GAP_STYLE: Record<string, React.CSSProperties> = {
++  check_questions: { background: '#ede9fe', color: '#5b21b6' },
++  group: { background: '#fee2e2', color: '#991b1b' },
++  individual: { background: '#e0f2fe', color: '#075985' },
++  watch: { background: '#f3f4f6', color: '#374151' },
++}
++const FLAG_LABEL: Record<string, string> = {
++  misleading: 'Misleading', skipped: 'Often skipped', very_hard: 'Very hard', strong_miss: 'Strong coders miss it',
++}
++const LINE_COLOURS = ['#dc2626', '#d97706', '#7c3aed', '#0891b2', '#4b5563']
++const TOPIC_CARDS = 10
++const NAME_SEARCH_AT = 12
++
++function BandPill({ band }: { band: string | null }) {
++  if (!band) return null
++  return <span style={{ ...s.pill, ...BAND_STYLE[band] }}>{BAND_LABEL[band]}</span>
++}
++
++export function TniPanel({ tni }: { tni: any }) {
++  const [showAllCards, setShowAllCards] = useState(false)
++  const [open, setOpen] = useState<string | null>(null)
++
++  const topics: any[] = tni?.topics || []
++  const needs = useMemo(() => topics.filter(t => t.band === 'red' || t.band === 'amber'), [topics])
++  const green = useMemo(() => topics.filter(t => t.band === 'green'), [topics])
++  const thin = useMemo(() => topics.filter(t => t.band === 'low_evidence'), [topics])
++  const cards = showAllCards ? needs : needs.slice(0, TOPIC_CARDS)
++  const sum = tni?.summary || {}
++  const ev = tni?.evidence || {}
++
++  return (
++    <div style={{ marginTop: 20, marginBottom: 20 }}>
++      <div style={s.h}>Training Need Identification (TNI)</div>
++      <div style={s.sub}>
++        Topic accuracy in RAG bands: green {TOPIC_GREEN}% and above, amber {TOPIC_AMBER}–{TOPIC_GREEN}%, red below {TOPIC_AMBER}%.
++        A topic is judged only with {ev.min_answers ?? 5}+ answers across {ev.min_questions ?? 2}+ questions; below that it shows grey.
++        These are coaching bands, not the pass mark each paper was graded against.
++      </div>
++
++      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
++        <span style={{ ...s.pill, ...BAND_STYLE.red }}>{sum.red ?? 0} red</span>
++        <span style={{ ...s.pill, ...BAND_STYLE.amber }}>{sum.amber ?? 0} amber</span>
++        <span style={{ ...s.pill, ...BAND_STYLE.green }}>{sum.green ?? 0} green</span>
++        <span style={{ ...s.pill, ...BAND_STYLE.low_evidence }}>{sum.low_evidence ?? 0} not enough evidence</span>
++        {sum.check_questions > 0 && (
++          <span style={{ ...s.pill, ...GAP_STYLE.check_questions }}>{sum.check_questions} to check before teaching</span>
++        )}
++      </div>
++
++      <div style={s.section}>Topics needing training</div>
++      {needs.length === 0
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>None — every topic with enough evidence is at {TOPIC_GREEN}% or above.</div>
++        : cards.map(t => (
++          <TopicCard key={t.topic_key} t={t} open={open === t.topic_key}
++            onToggle={() => setOpen(open === t.topic_key ? null : t.topic_key)} />
++        ))}
++      {needs.length > TOPIC_CARDS && (
++        <button style={s.link} onClick={() => setShowAllCards(!showAllCards)}>
++          {showAllCards ? `Show the weakest ${TOPIC_CARDS} only` : `Show all ${needs.length} topics needing training`}
++        </button>
++      )}
++
++      {green.length > 0 && (
++        <>
++          <div style={s.section}>Strong topics</div>
++          <ChipList items={green} band="green" />
++        </>
++      )}
++      {thin.length > 0 && (
++        <>
++          <div style={s.section}>Not enough evidence yet</div>
++          <ChipList items={thin} band="low_evidence" />
++        </>
++      )}
++
++      {(tni?.papers || []).length > 1 && <ProgressGrid tni={tni} />}
++
++      <CoderActions actions={tni?.coder_actions || []} questions={tni?.questions || {}} />
++    </div>
++  )
++}
++
++function ChipList({ items, band }: { items: any[]; band: string }) {
++  return (
++    <div style={{ maxHeight: 120, overflowY: 'auto' }}>
++      {items.map(t => (
++        <span key={t.topic_key} title={`${t.correct} of ${t.total} answers correct across ${t.questions} question(s)`}
++          style={{ ...s.pill, ...BAND_STYLE[band], margin: '3px 4px 3px 0' }}>
++          {t.topic} <span style={{ opacity: 0.7 }}>{t.accuracy_pct != null ? `${t.accuracy_pct}%` : 'NA'} · {t.total}</span>
++        </span>
++      ))}
++    </div>
++  )
++}
++
++function TopicCard({ t, open, onToggle }: { t: any; open: boolean; onToggle: () => void }) {
++  const [who, setWho] = useState('')
++  const weak: any[] = t.weak_coders || []
++  const q = who.trim().toLowerCase()
++  const shownWeak = q ? weak.filter(w => `${w.coder_name} ${w.employee_id || ''}`.toLowerCase().includes(q)) : weak
++  const cm = t.chart_matches
++  return (
++    <div style={s.card}>
++      <button style={s.cardHead} onClick={onToggle}>
++        <span style={{ color: '#7c3aed' }}>{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
++        <span style={{ fontWeight: 800, fontSize: 13, color: '#111' }}>{t.topic}</span>
++        <BandPill band={t.band} />
++        <span style={{ fontWeight: 800, fontSize: 13, color: topicRagColor(t.accuracy_pct) }}>{t.accuracy_pct}%</span>
++        <span style={s.muted}>{t.correct}/{t.total} answers · {t.questions} questions</span>
++        {t.gap && <span style={{ ...s.pill, ...GAP_STYLE[t.gap] }}>{t.gap_text}</span>}
++        {cm && <span style={{ ...s.muted, marginLeft: 'auto' }}>{cm.total} matching chart{cm.total !== 1 ? 's' : ''} in Chart Library</span>}
++      </button>
++      {open && (
++        <div style={s.body}>
++          {t.insights?.length > 0 && (
++            <ul style={{ margin: '0 0 10px', paddingLeft: 18 }}>
++              {t.insights.map((x: string, i: number) => <li key={i} style={{ marginBottom: 4 }}>{x}</li>)}
++            </ul>
++          )}
++          {t.spellings?.length > 1 && (
++            <div style={{ ...s.muted, marginBottom: 8 }}>Counted together: {t.spellings.map((x: string) => `"${x}"`).join(', ')}</div>
++          )}
++
++          {t.missed_questions?.length > 0 && (
++            <>
++              <div style={{ fontWeight: 700, margin: '8px 0 4px' }}>Most-missed questions</div>
++              <QuestionTable rows={t.missed_questions} />
++            </>
++          )}
++          {t.suspect_questions?.length > 0 && (
++            <>
++              <div style={{ fontWeight: 700, margin: '10px 0 4px', color: '#5b21b6' }}>Questions to check before teaching</div>
++              <QuestionTable rows={t.suspect_questions} />
++            </>
++          )}
++
++          <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', margin: '10px 0' }}>
++            <SplitTable title="By question type" split={t.by_type} />
++            <SplitTable title="By difficulty" split={t.by_difficulty} />
++          </div>
++
++          {cm && (
++            <div style={{ ...s.muted, marginBottom: 8 }}>
++              Chart Library: {cm.total} active chart{cm.total !== 1 ? 's' : ''} whose category contains "{t.topic}"
++              ({Object.entries(cm.by_specialty).map(([k, v]) => `${k} ${v}`).join(', ')}) — what a batch filter of this topic would draw on.
++            </div>
++          )}
++
++          {weak.length > 0 && (
++            <>
++              <div style={{ fontWeight: 700, margin: '8px 0 4px' }}>
++                Coders below {TOPIC_AMBER}% here ({weak.length} of {t.coders_in_topic} with 2+ answers)
++              </div>
++              {weak.length > NAME_SEARCH_AT && (
++                <input style={{ ...inputStyle, maxWidth: 240, marginBottom: 6 }} placeholder="Find a coder…"
++                  value={who} onChange={e => setWho(e.target.value)} />
++              )}
++              <div style={{ maxHeight: 200, overflowY: 'auto' }}>
++                {shownWeak.map((w, i) => (
++                  <span key={i} style={{ ...s.pill, background: '#f3f4f6', color: '#374151', margin: '2px 4px 2px 0' }}>
++                    {w.coder_name}{w.employee_id ? ` (${w.employee_id})` : ''}
++                    <span style={{ color: topicRagColor(w.accuracy_pct) }}>{w.correct}/{w.total}</span>
++                  </span>
++                ))}
++              </div>
++            </>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
++
++function QuestionTable({ rows }: { rows: any[] }) {
++  return (
++    <table style={s.table}>
++      <thead>
++        <tr>
++          <th style={s.th}>Question</th><th style={s.th}>% correct</th>
++          <th style={s.th}>Wrong answer most chosen</th><th style={s.th}>Correct answer</th><th style={s.th}>Flags</th>
++        </tr>
++      </thead>
++      <tbody>
++        {rows.map(r => (
++          <tr key={r.ref}>
++            <td style={s.td}>{r.question_text}<div style={s.muted}>{r.question_id} · {r.question_type} · {r.difficulty}</div></td>
++            <td style={{ ...s.td, fontWeight: 800, color: topicRagColor(r.accuracy_pct), whiteSpace: 'nowrap' }}>
++              {r.accuracy_pct}%<div style={s.muted}>{r.correct}/{r.answers}</div>
++            </td>
++            <td style={s.td}>
++              {r.top_wrong ? <>{r.top_wrong.text}<div style={s.muted}>{r.top_wrong.count} of {r.wrong_count} wrong answers</div></> : '—'}
++            </td>
++            <td style={s.td}>{r.key_text}</td>
++            <td style={s.td}>{(r.flags || []).map((f: string) => FLAG_LABEL[f] || f).join(', ') || '—'}</td>
++          </tr>
++        ))}
++      </tbody>
++    </table>
++  )
++}
++
++function SplitTable({ title, split }: { title: string; split: Record<string, any> }) {
++  const rows = Object.entries(split || {})
++  if (rows.length === 0) return null
++  return (
++    <div>
++      <div style={{ fontWeight: 700, marginBottom: 4 }}>{title}</div>
++      <table style={{ ...s.table, width: 'auto' }}>
++        <tbody>
++          {rows.map(([k, v]) => (
++            <tr key={k}>
++              <td style={s.td}>{k}</td>
++              <td style={{ ...s.td, fontWeight: 800, color: topicRagColor(v.accuracy_pct) }}>{v.accuracy_pct}%</td>
++              <td style={{ ...s.td, ...s.muted }}>{v.correct}/{v.total}</td>
++            </tr>
++          ))}
++        </tbody>
++      </table>
++    </div>
++  )
++}
++
++const GRID_CAP = 20
++
++function ProgressGrid({ tni }: { tni: any }) {
++  const [all, setAll] = useState(false)
++  const papers: any[] = tni.papers
++  // Topics that appear on at least two papers are the ones progress can speak to.
++  const rows: any[] = useMemo(
++    () => (tni.topics || []).filter((t: any) => (t.progress || []).filter((p: any) => p.total > 0).length >= 2),
++    [tni])
++  const shown = all ? rows : rows.slice(0, GRID_CAP)
++  const lineTopics = useMemo(
++    () => rows.filter((t: any) => t.band === 'red' || t.band === 'amber').slice(0, 5),
++    [rows])
++  const lineData = useMemo(() => papers.map((p: any, i: number) => {
++    const d: any = { paper: p.name }
++    for (const t of lineTopics) {
++      const c = t.progress[i]
++      d[t.topic] = c && c.total >= (tni.evidence?.min_cell_answers ?? 3) ? c.accuracy_pct : null
++    }
++    return d
++  }), [papers, lineTopics, tni])
++
++  if (rows.length === 0) {
++    return (
++      <>
++        <div style={s.section}>Progress across this batch's papers</div>
++        <div style={{ fontSize: 12, color: '#9ca3af' }}>No topic appears on more than one paper yet, so there is nothing to compare.</div>
++      </>
++    )
++  }
++  return (
++    <>
++      <div style={s.section}>Progress across this batch's papers</div>
++      <div style={s.sub}>
++        Each paper in date order; the change is from the topic's previous judged paper. A cell with fewer than
++        {' '}{tni.evidence?.min_cell_answers ?? 3} answers is shown but not judged.
++      </div>
++      {lineTopics.length > 0 && (
++        <div style={{ height: 220, marginBottom: 12 }}>
++          <ResponsiveContainer width="100%" height="100%">
++            <LineChart data={lineData} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
++              <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
++              <XAxis dataKey="paper" tick={{ fontSize: 11 }} />
++              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
++              <Tooltip />
++              <Legend wrapperStyle={{ fontSize: 11 }} />
++              <ReferenceLine y={TOPIC_GREEN} stroke="#16a34a" strokeDasharray="4 4" />
++              <ReferenceLine y={TOPIC_AMBER} stroke="#dc2626" strokeDasharray="4 4" />
++              {lineTopics.map((t: any, i: number) => (
++                <Line key={t.topic_key} type="linear" dataKey={t.topic} stroke={LINE_COLOURS[i]}
++                  strokeWidth={2} connectNulls isAnimationActive={false} />
++              ))}
++            </LineChart>
++          </ResponsiveContainer>
++        </div>
++      )}
++      <div style={{ overflowX: 'auto', maxHeight: 420, overflowY: 'auto' }}>
++        <table style={s.table}>
++          <thead>
++            <tr>
++              <th style={s.th}>Topic</th>
++              {papers.map((p: any) => (
++                <th key={p.id} style={s.th} title={p.generated_at ? new Date(p.generated_at).toLocaleDateString() : ''}>{p.name}</th>
++              ))}
++            </tr>
++          </thead>
++          <tbody>
++            {shown.map((t: any) => (
++              <tr key={t.topic_key}>
++                <td style={{ ...s.td, fontWeight: 700, whiteSpace: 'nowrap' }}>{t.topic}</td>
++                {t.progress.map((c: any) => {
++                  const judged = c.band && c.band !== 'low_evidence'
++                  return (
++                    <td key={c.paper} title={c.total ? `${c.correct} of ${c.total} correct` : 'Not on this paper'}
++                      style={{ ...s.td, textAlign: 'center', background: judged ? topicRagBg(c.accuracy_pct) : '#f9fafb',
++                        color: judged ? topicRagColor(c.accuracy_pct) : '#9ca3af', fontWeight: 700 }}>
++                      {c.total ? `${c.accuracy_pct}%` : '—'}
++                      {c.change != null && c.change !== 0 && (
++                        <div style={{ fontSize: 10, color: c.change > 0 ? '#16a34a' : '#dc2626' }}>
++                          {c.change > 0 ? `↑${c.change}` : `↓${Math.abs(c.change)}`}
++                        </div>
++                      )}
++                    </td>
++                  )
++                })}
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      </div>
++      {rows.length > GRID_CAP && (
++        <button style={{ ...s.link, marginTop: 6 }} onClick={() => setAll(!all)}>
++          {all ? `Show the first ${GRID_CAP} only` : `Show all ${rows.length} topics`}
++        </button>
++      )}
++    </>
++  )
++}
++
++function CoderActions({ actions, questions }: { actions: any[]; questions: Record<string, any> }) {
++  const [q, setQ] = useState('')
++  const [open, setOpen] = useState<string | null>(null)
++  const withActions = useMemo(() => actions.filter(a => a.topics.length > 0), [actions])
++  const needle = q.trim().toLowerCase()
++  const filtered = useMemo(
++    () => needle ? withActions.filter(a => `${a.coder_name} ${a.employee_id || ''}`.toLowerCase().includes(needle)) : withActions,
++    [withActions, needle])
++  const { pageData, Paginator } = usePagination(filtered, 15)
++
++  return (
++    <>
++      <div style={s.section}>Per-coder action list</div>
++      <div style={s.sub}>
++        Each coder's three weakest topics (2+ answers, below {TOPIC_GREEN}%), weakest coders first, with the questions they
++        missed and what they chose. For trainers — this list is not shown to coders.
++      </div>
++      {withActions.length === 0
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>No coder has a topic below {TOPIC_GREEN}% with enough answers.</div>
++        : (
++          <>
++            {withActions.length > NAME_SEARCH_AT && (
++              <input style={{ ...inputStyle, maxWidth: 260, marginBottom: 8 }} placeholder="Find a coder…"
++                value={q} onChange={e => setQ(e.target.value)} />
++            )}
++            <table style={s.table}>
++              <thead>
++                <tr><th style={s.th}>Coder</th><th style={s.th}>Overall</th><th style={s.th}>Weakest topics</th></tr>
++              </thead>
++              <tbody>
++                {pageData.map(a => {
++                  const k = `${a.employee_id || ''}|${a.coder_name}`
++                  const isOpen = open === k
++                  return (
++                    <tr key={k}>
++                      <td style={{ ...s.td, whiteSpace: 'nowrap' }}>
++                        <button style={{ ...s.link, color: '#111' }} onClick={() => setOpen(isOpen ? null : k)}>
++                          {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />} {a.coder_name}
++                        </button>
++                        {a.employee_id && <div style={s.muted}>{a.employee_id}</div>}
++                      </td>
++                      <td style={{ ...s.td, fontWeight: 800, color: topicRagColor(a.accuracy_pct) }}>
++                        {a.accuracy_pct != null ? `${a.accuracy_pct}%` : 'NA'}<div style={s.muted}>{a.answers} answers</div>
++                      </td>
++                      <td style={s.td}>
++                        {a.topics.map((t: any) => (
++                          <div key={t.topic} style={{ marginBottom: isOpen ? 8 : 2 }}>
++                            <span style={{ fontWeight: 700 }}>{t.topic}</span>{' '}
++                            <span style={{ fontWeight: 800, color: topicRagColor(t.accuracy_pct) }}>{t.accuracy_pct}%</span>{' '}
++                            <span style={s.muted}>({t.correct}/{t.total})</span>
++                            {t.first_pct != null && (
++                              <span style={{ ...s.muted, marginLeft: 6 }}>first paper {t.first_pct}% → latest {t.latest_pct}%</span>
++                            )}
++                            {isOpen && t.missed.map((m: any, i: number) => (
++                              <div key={i} style={{ margin: '3px 0 0 12px', fontSize: 11 }}>
++                                <div>{questions[m.ref]?.question_text}</div>
++                                <div style={{ color: '#991b1b' }}>Chose: {m.chose}{m.times > 1 ? ` · missed ${m.times}×` : ''}</div>
++                                <div style={{ color: '#166534' }}>Answer: {questions[m.ref]?.key_text}</div>
++                              </div>
++                            ))}
++                          </div>
++                        ))}
++                      </td>
++                    </tr>
++                  )
++                })}
++              </tbody>
++            </table>
++            <Paginator />
++          </>
++        )}
++    </>
++  )
++}
+diff --git a/frontend/src/pages/assessment/analytics/helpers.tsx b/frontend/src/pages/assessment/analytics/helpers.tsx
+index fc9e91c..b0b0e90 100644
+--- a/frontend/src/pages/assessment/analytics/helpers.tsx
++++ b/frontend/src/pages/assessment/analytics/helpers.tsx
+@@ -34,6 +34,29 @@ export function scoreColor(v: number | null | undefined, threshold?: number | nu
+  * scales, and running a share through the 90 score bar painted a cohort red at
+  * 85% of coders passing — a good result — purely because 85 < 90.
+  */
++/**
++ * RAG bands for TOPIC accuracy — 85+ green, 75 to 85 amber, under 75 red (the
++ * user's bands, 2026-12). A training judgement, not any paper's pass mark, so
++ * batches stay comparable. The backend publishes the same numbers with the
++ * TNI (services/assessment_tni.py); keep the two in step.
++ */
++export const TOPIC_GREEN = 85
++export const TOPIC_AMBER = 75
++
++export function topicRagColor(v: number | null | undefined): string {
++  if (v == null) return '#9ca3af'
++  if (v >= TOPIC_GREEN) return '#16a34a'
++  if (v >= TOPIC_AMBER) return '#d97706'
++  return '#dc2626'
++}
++
++export function topicRagBg(v: number | null | undefined): string {
++  if (v == null) return '#f9fafb'
++  if (v >= TOPIC_GREEN) return 'rgba(22,163,74,0.14)'
++  if (v >= TOPIC_AMBER) return 'rgba(217,119,6,0.12)'
++  return 'rgba(220,38,38,0.1)'
++}
++
+ export function rateColor(v: number | null | undefined): string {
+   if (v == null) return '#9ca3af'
+   if (v >= PASS_RATE_TARGET) return '#16a34a'
+-- 
+2.43.0
+

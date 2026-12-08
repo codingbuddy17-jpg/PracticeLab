@@ -1,0 +1,405 @@
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index a61d15c..7b134de 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -16,6 +16,7 @@ const TakeAssessmentEntry   = lazy(() => import('./pages/TakeAssessmentEntry').t
+ const TakeAssessmentSession = lazy(() => import('./pages/TakeAssessmentSession').then(m => ({ default: m.TakeAssessmentSession })))
+ const PracticeEntry         = lazy(() => import('./pages/PracticeEntry').then(m => ({ default: m.PracticeEntry })))
+ const PracticeSession       = lazy(() => import('./pages/PracticeSession').then(m => ({ default: m.PracticeSession })))
++const JoinPage              = lazy(() => import('./pages/JoinPage').then(m => ({ default: m.JoinPage })))
+ const AuditSession          = lazy(() => import('./pages/AuditSession').then(m => ({ default: m.AuditSession })))
+ const TrainerAuditor        = lazy(() => import('./pages/TrainerAuditor').then(m => ({ default: m.TrainerAuditor })))
+ 
+@@ -52,6 +53,7 @@ export default function App() {
+           <Route path="/practice" element={<PracticeEntry />} />
+           <Route path="/practice/:token" element={<PracticeSession />} />
+           <Route path="/audit/:token" element={<AuditSession />} />
++          <Route path="/join/:code" element={<JoinPage />} />
+         </Routes>
+       </Suspense>
+     </BrowserRouter>
+diff --git a/frontend/src/api.ts b/frontend/src/api.ts
+index eaba20a..86970f5 100644
+--- a/frontend/src/api.ts
++++ b/frontend/src/api.ts
+@@ -4,3 +4,4 @@ export * from './api/practicelabApi'
+ export * from './api/reportsApi'
+ export * from './api/assessmentApi'
+ export * from './api/auditorApi'
++export * from './api/joinApi'
+diff --git a/frontend/src/api/joinApi.ts b/frontend/src/api/joinApi.ts
+new file mode 100644
+index 0000000..d76812f
+--- /dev/null
++++ b/frontend/src/api/joinApi.ts
+@@ -0,0 +1,46 @@
++import api from './client'
++import { deviceId } from '../hooks/useDeviceId'
++
++/** The join link (backend services/join_link): looks up a person's OWN existing code. */
++export type JoinModule = 'practicelab' | 'auditor' | 'assessment'
++
++export interface JoinStatus {
++  open: boolean
++  link_code: string | null
++  pin: string | null
++  opened_by: string | null
++  opened_at: string | null
++  expires_at: string | null
++  people: number
++  with_employee_id: number
++  without_employee_id: number
++  joined: number
++  not_joined: number
++  refused: number
++  flagged: number
++}
++
++export async function getJoinStatus(module: JoinModule, batchId: number) {
++  const { data } = await api.get(`/joining/manage/${module}/${batchId}`)
++  return data as JoinStatus
++}
++
++export async function openJoining(module: JoinModule, batchId: number, by: string) {
++  const { data } = await api.post(`/joining/manage/${module}/${batchId}/open`, { by })
++  return data as JoinStatus
++}
++
++export async function closeJoining(module: JoinModule, batchId: number, by: string) {
++  const { data } = await api.post(`/joining/manage/${module}/${batchId}/close`, { by })
++  return data as JoinStatus
++}
++
++export async function getJoinInfo(linkCode: string) {
++  const { data } = await api.get(`/joining/${linkCode}`)
++  return data as { module: JoinModule; batch_name: string; open: boolean }
++}
++
++export async function joinWithPin(linkCode: string, empId: string, pin: string) {
++  const { data } = await api.post(`/joining/${linkCode}`, { emp_id: empId, pin, device: deviceId() })
++  return data as { name: string; token: string; module: JoinModule; path: string }
++}
+diff --git a/frontend/src/components/JoinPanel.tsx b/frontend/src/components/JoinPanel.tsx
+new file mode 100644
+index 0000000..756a579
+--- /dev/null
++++ b/frontend/src/components/JoinPanel.tsx
+@@ -0,0 +1,100 @@
++import { useCallback, useEffect, useState } from 'react'
++import { Copy, Link2, RefreshCw, X } from 'lucide-react'
++import toast from 'react-hot-toast'
++import { closeJoining, getJoinStatus, JoinModule, JoinStatus, openJoining } from '../api/joinApi'
++
++/**
++ * The trainer's switch for the join link on one batch. An add-on: codes are
++ * issued and work exactly as before, and handing them out by hand is the
++ * fallback whenever the link has trouble.
++ */
++export function JoinPanel({ module, batchId, trainer, batchOpen = true, reloadKey }: {
++  module: JoinModule; batchId: number; trainer: string; batchOpen?: boolean; reloadKey?: unknown
++}) {
++  const [st, setSt] = useState<JoinStatus | null>(null)
++  const [busy, setBusy] = useState(false)
++
++  const load = useCallback(() => {
++    getJoinStatus(module, batchId).then(setSt).catch(() => {})
++  }, [module, batchId])
++  useEffect(() => { load() }, [load, reloadKey])
++  // While open, the counts are the point: people are joining as the trainer watches.
++  useEffect(() => {
++    if (!st?.open) return
++    const t = setInterval(load, 20000)
++    return () => clearInterval(t)
++  }, [st?.open, load])
++
++  async function act(kind: 'open' | 'renew' | 'close') {
++    if (kind === 'renew' && !window.confirm('Issue a new link and PIN? The current link and PIN stop working at once.')) return
++    if (kind === 'close' && !window.confirm('Close joining? The link and PIN stop working; access codes are unaffected.')) return
++    setBusy(true)
++    try {
++      setSt(kind === 'close' ? await closeJoining(module, batchId, trainer) : await openJoining(module, batchId, trainer))
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not change joining')
++    } finally { setBusy(false) }
++  }
++
++  if (!st) return null
++  const link = st.link_code ? `${window.location.origin}/join/${st.link_code}` : ''
++  const btn = { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '5px 11px', borderRadius: 7,
++                fontSize: 12, fontWeight: 700, cursor: 'pointer', border: '1px solid #e5e7eb', background: '#fff' }
++  const stat = (n: number, label: string, colour = '#374151') => (
++    <span style={{ fontSize: 12, color: '#6b7280' }}><strong style={{ color: colour }}>{n}</strong> {label}</span>
++  )
++
++  return (
++    <div style={{ border: '1px solid #e0e7ff', background: st.open ? '#f5f7ff' : '#fafafa', borderRadius: 10,
++                  padding: '10px 14px', margin: '10px 0' }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
++        <Link2 size={14} color="#4f46e5" />
++        <span style={{ fontWeight: 700, fontSize: 13, color: '#374151' }}>Join link</span>
++        {!st.open && (
++          <>
++            <span style={{ fontSize: 12, color: '#9ca3af' }}>
++              Off. People with an employee ID can fetch their own code with a PIN; codes themselves do not change.
++            </span>
++            <button style={{ ...btn, color: '#4f46e5', marginLeft: 'auto', opacity: batchOpen ? 1 : 0.5,
++                             cursor: batchOpen ? 'pointer' : 'not-allowed' }}
++              disabled={busy || !batchOpen} title={batchOpen ? undefined : 'Reopen the batch first'}
++              onClick={() => act('open')}>
++              Open joining
++            </button>
++          </>
++        )}
++        {st.open && (
++          <>
++            <code style={{ fontSize: 12, background: '#fff', border: '1px solid #e0e7ff', borderRadius: 6, padding: '3px 8px', color: '#4338ca' }}>{link}</code>
++            <button style={{ ...btn, padding: '3px 8px', color: '#6b7280' }} title="Copy link"
++              onClick={() => { navigator.clipboard?.writeText(link); toast.success('Link copied') }}>
++              <Copy size={12} />
++            </button>
++            <span style={{ fontSize: 12, color: '#6b7280' }}>PIN</span>
++            <span style={{ fontSize: 18, fontWeight: 800, letterSpacing: 3, fontFamily: 'monospace', color: '#111' }}>{st.pin}</span>
++            <span style={{ fontSize: 11, color: '#9ca3af' }}>
++              closes {st.expires_at ? new Date(st.expires_at).toLocaleString() : ''}
++            </span>
++            <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
++              <button style={{ ...btn, color: '#4f46e5' }} disabled={busy} onClick={() => act('renew')}>
++                <RefreshCw size={12} /> New PIN
++              </button>
++              <button style={{ ...btn, color: '#dc2626' }} disabled={busy} onClick={() => act('close')}>
++                <X size={12} /> Close joining
++              </button>
++            </span>
++          </>
++        )}
++      </div>
++      {(st.open || st.joined > 0 || st.refused > 0) && (
++        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8 }}>
++          {stat(st.joined, `of ${st.with_employee_id} joined`, '#059669')}
++          {stat(st.not_joined, 'not yet')}
++          {st.without_employee_id > 0 && stat(st.without_employee_id, 'have no employee ID — give them their code', '#b45309')}
++          {st.refused > 0 && stat(st.refused, 'refused attempts', '#dc2626')}
++          {st.flagged > 0 && stat(st.flagged, 'joined again from another browser — check the activity list', '#dc2626')}
++        </div>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index cb7fd5a..8f962b8 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -4,7 +4,7 @@ import api from '../api/client'
+ 
+ /**
+  * Everything done to a batch's access: devices released, codes reissued,
+- * and people added late.
++ * people added late, and joins through the link (including refused ones).
+  * Newest first, paged from the server and scrolling inside its own height,
+  * because on a batch of hundreds this list is long.
+  */
+@@ -17,6 +17,11 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   release: { text: 'Device released', colour: '#c2410c' },
+   reissue: { text: 'New code', colour: '#4f46e5' },
+   add: { text: 'Added late', colour: '#059669' },
++  join: { text: 'Joined via link', colour: '#0369a1' },
++  'join-again': { text: 'Joined again', colour: '#b45309' },
++  'join-refused': { text: 'Join refused', colour: '#dc2626' },
++  'join-open': { text: 'Joining opened', colour: '#6b7280' },
++  'join-close': { text: 'Joining closed', colour: '#6b7280' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/JoinPage.tsx b/frontend/src/pages/JoinPage.tsx
+new file mode 100644
+index 0000000..06b34fc
+--- /dev/null
++++ b/frontend/src/pages/JoinPage.tsx
+@@ -0,0 +1,105 @@
++import { useEffect, useState } from 'react'
++import { useNavigate, useParams } from 'react-router-dom'
++import { AlertCircle, ArrowRight, Copy, KeyRound } from 'lucide-react'
++import toast from 'react-hot-toast'
++import { getJoinInfo, joinWithPin, JoinModule } from '../api/joinApi'
++import { entryStyles } from './PracticeEntry'
++
++/**
++ * The join link: employee ID + the PIN said in the room shows a person THEIR
++ * OWN access code. It never makes or changes one, so the code a trainer hands
++ * out by hand is the same code, and still works if this page does not.
++ */
++const MODULE_LABEL: Record<JoinModule, string> = {
++  practicelab: 'PracticeLab', auditor: 'Audit', assessment: 'Assessment',
++}
++const CODE_PAGE: Record<JoinModule, string> = {
++  practicelab: '/practice', auditor: '/practice', assessment: '/take-assessment',
++}
++const s: Record<string, React.CSSProperties> = {
++  ...entryStyles,
++  label: { fontSize: 12, fontWeight: 700, color: '#374151', alignSelf: 'flex-start', marginBottom: -10 },
++  code: { fontSize: 26, fontWeight: 800, fontFamily: 'monospace', letterSpacing: 2, color: '#059669',
++          background: '#ecfdf5', border: '2px dashed #6ee7b7', borderRadius: 12, padding: '12px 20px' },
++}
++
++export function JoinPage() {
++  const { code = '' } = useParams()
++  const navigate = useNavigate()
++  const [info, setInfo] = useState<{ module: JoinModule; batch_name: string; open: boolean } | null>(null)
++  const [missing, setMissing] = useState(false)
++  const [emp, setEmp] = useState('')
++  const [pin, setPin] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [error, setError] = useState('')
++  const [found, setFound] = useState<{ name: string; token: string; path: string } | null>(null)
++
++  useEffect(() => {
++    getJoinInfo(code).then(setInfo).catch(() => setMissing(true))
++  }, [code])
++
++  async function submit() {
++    if (!emp.trim() || !pin.trim()) return
++    setBusy(true); setError('')
++    try {
++      setFound(await joinWithPin(code, emp.trim(), pin.trim()))
++    } catch (e: any) {
++      setError(e?.response?.data?.detail || 'Could not look up your code. Use the code your trainer gave you.')
++    } finally { setBusy(false) }
++  }
++
++  const fallback = info ? CODE_PAGE[info.module] : '/practice'
++  return (
++    <div style={s.page}>
++      <div style={s.blob1} />
++      <div style={s.blob2} />
++      <div style={s.card}>
++        <div style={s.iconWrap}><KeyRound size={30} color="#059669" /></div>
++        <div style={s.title}>{info ? `Join ${MODULE_LABEL[info.module]}` : 'Join'}</div>
++        {info && <div style={s.sub}><strong>{info.batch_name}</strong></div>}
++
++        {missing && (
++          <div style={s.errorBox}><AlertCircle size={14} /><span>This join link is not valid. Use the access code your trainer gave you.</span></div>
++        )}
++        {info && !info.open && !found && (
++          <div style={s.errorBox}><AlertCircle size={14} /><span>Joining is closed for this batch. Use the access code your trainer gave you.</span></div>
++        )}
++
++        {info?.open && !found && (
++          <>
++            <div style={s.label}>Employee ID</div>
++            <input style={s.input} value={emp} autoFocus autoComplete="off"
++              onChange={e => { setEmp(e.target.value); setError('') }} />
++            <div style={s.label}>PIN from your trainer</div>
++            <input style={s.input} value={pin} inputMode="numeric" autoComplete="off" maxLength={12}
++              onChange={e => { setPin(e.target.value.replace(/\s/g, '')); setError('') }}
++              onKeyDown={e => e.key === 'Enter' && submit()} />
++            {error && <div style={s.errorBox}><AlertCircle size={14} color="#dc2626" /><span>{error}</span></div>}
++            <button style={{ ...s.btn, opacity: busy || !emp.trim() || !pin.trim() ? 0.65 : 1 }}
++              disabled={busy || !emp.trim() || !pin.trim()} onClick={submit}>
++              {busy ? 'Checking…' : <><ArrowRight size={15} /> Show my code</>}
++            </button>
++            <div style={s.note}>No employee ID? Use the access code your trainer gives you.</div>
++          </>
++        )}
++
++        {found && (
++          <>
++            <div style={s.sub}>{found.name}, your access code is</div>
++            <div style={s.code}>{found.token}</div>
++            <button style={{ ...s.btn, background: '#fff', color: '#059669', border: '1px solid #a7f3d0' }}
++              onClick={() => { navigator.clipboard?.writeText(found.token); toast.success('Code copied') }}>
++              <Copy size={14} /> Copy code
++            </button>
++            <button style={s.btn} onClick={() => navigate(found.path)}>
++              <ArrowRight size={15} /> Open my session
++            </button>
++            <div style={s.note}>
++              Keep this code. If this link is closed later, enter it at {window.location.origin}{fallback}.
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/PracticeEntry.tsx b/frontend/src/pages/PracticeEntry.tsx
+index 200a1f9..3acb00f 100644
+--- a/frontend/src/pages/PracticeEntry.tsx
++++ b/frontend/src/pages/PracticeEntry.tsx
+@@ -79,7 +79,8 @@ export function PracticeEntry() {
+   )
+ }
+ 
+-const s: Record<string, React.CSSProperties> = {
++// Exported for the join page, which is the same kind of front door.
++export const entryStyles: Record<string, React.CSSProperties> = {
+   page: { minHeight: '100vh', background: 'linear-gradient(135deg, #d1fae5 0%, #dbeafe 50%, #ede9fe 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui, sans-serif', position: 'relative', overflow: 'hidden' },
+   blob1: { position: 'absolute', top: -100, left: -100, width: 400, height: 400, borderRadius: '50%', background: 'radial-gradient(circle, #6ee7b7, #059669, transparent)', opacity: 0.18, filter: 'blur(70px)', pointerEvents: 'none' },
+   blob2: { position: 'absolute', bottom: -60, right: -60, width: 300, height: 300, borderRadius: '50%', background: 'radial-gradient(circle, #60a5fa, #3b82f6, transparent)', opacity: 0.15, filter: 'blur(60px)', pointerEvents: 'none' },
+@@ -92,3 +93,4 @@ const s: Record<string, React.CSSProperties> = {
+   btn: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'center', width: '100%', padding: '13px', background: 'linear-gradient(135deg, #059669, #0d9488)', color: '#fff', border: 'none', borderRadius: 10, cursor: 'pointer', fontSize: 15, fontWeight: 700 },
+   note: { fontSize: 12, color: '#9ca3af', textAlign: 'center', lineHeight: 1.6 },
+ }
++const s = entryStyles
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index ea5d9d2..f97d331 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -17,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
+ import { AddLatePerson } from '../../components/AddLatePerson'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+ 
+ const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
+@@ -419,6 +420,7 @@ export function SessionsView() {
+             ))}
+           </div>
+ 
++          {selectedId && <JoinPanel module="assessment" batchId={selectedId as number} trainer={trainerName()} reloadKey={sessions} />}
+           <div style={s.tableWrap}>
+             <table style={s.table}>
+               <thead>
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index 1f1599d..b836c5a 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -18,6 +18,7 @@ import {
+ import { CoderPicker } from '../../components/CoderPicker'
+ import { AddLatePerson } from '../../components/AddLatePerson'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import { DIFFICULTIES } from '../practicelab/shared'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+@@ -1272,6 +1273,8 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+             Access codes are grouped by allocation cycle. Emp ID is shown here so
+             same-name auditors can be distributed and tracked without ambiguity.
+           </div>
++          <JoinPanel module="auditor" batchId={batchId} trainer={trainer}
++            batchOpen={batch.status === 'Open'} reloadKey={batch} />
+           {codes.length > 12 && (
+             <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
+               <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index a002866..95221ce 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -16,6 +16,7 @@ import api from '../../api/client'
+ import { SPECIALTY_COLORS } from '../../theme'
+ import { trainerName } from './shared'
+ import { SessionActivity } from '../../components/SessionActivity'
++import { JoinPanel } from '../../components/JoinPanel'
+ import { InsightsPanel } from './InsightsPanel'
+ import styles from './styles'
+ import { vocab } from './directVocab'
+@@ -1081,6 +1082,9 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       </div>
+ 
++      {existing.length > 0 && (
++        <JoinPanel module="practicelab" batchId={batchId} trainer={trainerName()} batchOpen={batchOpen} reloadKey={existing} />
++      )}
+       {expanded && existing.length > 12 && (
+         <input value={who} onChange={e => setWho(e.target.value)}
+           placeholder={`Find a coder among ${existing.length}`}

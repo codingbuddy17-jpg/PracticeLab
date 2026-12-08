@@ -1,0 +1,476 @@
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 19e8041..6055584 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -375,6 +375,47 @@ export async function getAssessmentAnalyticsByAssessment(assessmentId: number) {
+   return data
+ }
+ 
++export interface QuestionPerson {
++  session_id: number; coder_name: string; employee_id: string | null
++  chose?: string; corrected?: boolean
++}
++export interface QuestionSummaryRow {
++  question_id: string; question_text: string; topic: string; specialty: string; difficulty: string
++  correct_text: string; voided: boolean; rekey_history: { from: string; to: string; by: string; at: string; reason: string }[]
++  options: { text: string; count: number; is_key: boolean }[]
++  correct: number; total: number; papers: number; accuracy_pct: number | null
++  correct_by: QuestionPerson[]; wrong_by: QuestionPerson[]; skipped_by: QuestionPerson[]
++}
++
++/**
++ * Per question: the key, the option tally, and who answered right, wrong
++ * (with their choice) or not at all. Open to view; changing a question is gated.
++ */
++export async function getAssessmentQuestionSummary(assessmentId: number) {
++  const { data } = await api.get(`/assessment/${assessmentId}/question-summary`)
++  return data.questions as QuestionSummaryRow[]
++}
++
++/**
++ * Correct a question's key (by option TEXT), void it, or restore it, across
++ * every paper of one assessment. Re-grades submitted papers; audit-logged.
++ */
++export async function changeAssessmentQuestion(
++  assessmentId: number, questionId: string,
++  body: { action: 'rekey' | 'void' | 'unvoid'; reason: string; trainer_name: string
++          correct_text?: string; update_bank?: boolean },
++  passphrase?: string,
++) {
++  const { data } = await api.post(
++    `/assessment/${assessmentId}/question/${encodeURIComponent(questionId)}/change`,
++    body, adminAuth(passphrase ?? getPassphrase()))
++  return data as {
++    old_key: string; new_key: string | null; papers_changed: number
++    scores_changed: number; pass_fail_changed: number
++    answers_now_correct: number; answers_now_wrong: number; bank: string | null
++  }
++}
++
+ export async function getAssessmentAnalyticsCoder(
+   coderName: string,
+   employeeId?: string,
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index 693b9cd..ce0f262 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -45,6 +45,9 @@ interface ReviewQuestion {
+   override_by: string | null
+   override_at: string | null
+   answered: boolean
++  /** Voided for the whole assessment after the sitting: shown, never counted. */
++  voided?: boolean
++  key_corrected?: boolean
+ }
+ interface ReviewData {
+   coder_name: string
+@@ -509,9 +512,9 @@ export function SessionsView() {
+                 {/* Questions */}
+                 <div style={{ padding: '16px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+                   {reviewData.questions.map((q, qi) => (
+-                    <div key={qi} style={{ border: `1.5px solid ${q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
++                    <div key={qi} style={{ border: `1.5px solid ${q.voided ? '#e5e7eb' : q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
+                       {/* Q header */}
+-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
++                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.voided ? '#fafafa' : q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
+                         <span style={{ fontWeight: 800, fontSize: 12, color: '#6b7280', minWidth: 28 }}>Q{qi + 1}</span>
+                         <div style={{ flex: 1 }}>
+                           <div style={{ fontSize: 13, fontWeight: 600, color: '#111', lineHeight: 1.5 }}>{q.question_text}</div>
+@@ -522,7 +525,15 @@ export function SessionsView() {
+                           </div>
+                         </div>
+                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+-                          {q.answered ? (
++                          {q.key_corrected && (
++                            <span title="The answer key was corrected after this paper was sat; it is graded on the corrected key."
++                              style={{ fontSize: 10, fontWeight: 800, color: '#7c3aed', background: '#ede9fe', borderRadius: 20, padding: '2px 8px' }}>
++                              KEY CORRECTED
++                            </span>
++                          )}
++                          {q.voided ? (
++                            <span style={{ fontSize: 12, color: '#6b7280', fontWeight: 700 }}>Voided, not scored</span>
++                          ) : q.answered ? (
+                             q.is_correct
+                               ? <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#15803d' }}><CheckCircle size={14} /> Correct</span>
+                               : <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#dc2626' }}><XCircle size={14} /> Wrong</span>
+@@ -535,7 +546,7 @@ export function SessionsView() {
+                               CORRECTED
+                             </span>
+                           )}
+-                          {q.answered && (
++                          {q.answered && !q.voided && (
+                             <button
+                               onClick={() => { setCorrecting(correcting === qi ? null : qi); setReason(q.override_reason || '') }}
+                               style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', padding: 0 }}>
+diff --git a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+index 874149c..0457fdc 100644
+--- a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
++++ b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+@@ -1,7 +1,10 @@
+ import { useState, useEffect, useMemo } from 'react'
+ import toast from 'react-hot-toast'
+ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Cell } from 'recharts'
+-import { getAssessmentAnalyticsByAssessment, listAssessmentHistory } from '../../../api'
++import { ChevronDown, ChevronRight } from 'lucide-react'
++import { getAssessmentAnalyticsByAssessment, getAssessmentQuestionSummary, listAssessmentHistory, QuestionSummaryRow } from '../../../api'
++import { errorMessage } from '../../../api/errors'
++import { QuestionDetail, VOIDED_BADGE, REKEY_BADGE } from './QuestionDetail'
+ import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle } from './helpers'
+ import { usePagination } from '../../../components/Paginator'
+ 
+@@ -12,6 +15,8 @@ export function AssessmentDrillTab() {
+   const [loading, setLoading] = useState(false)
+   const [listLoading, setListLoading] = useState(true)
+   const [assessmentQuery, setAssessmentQuery] = useState('')
++  // Bumped after a question's key is corrected, so the figures reload.
++  const [reloadKey, setReloadKey] = useState(0)
+ 
+   const filteredAssessments = useMemo(() => {
+     const q = assessmentQuery.trim().toLowerCase()
+@@ -36,13 +41,14 @@ export function AssessmentDrillTab() {
+ 
+   useEffect(() => {
+     if (selectedId == null) return
+-    setLoading(true)
+-    setData(null)
++    // A reload after a key change keeps the screen in place rather than
++    // blanking it, so the trainer stays on the question they just changed.
++    if (!reloadKey) { setLoading(true); setData(null) }
+     getAssessmentAnalyticsByAssessment(selectedId)
+       .then(setData)
+       .catch(() => toast.error('Failed to load assessment analytics'))
+       .finally(() => setLoading(false))
+-  }, [selectedId])
++  }, [selectedId, reloadKey])
+ 
+   return (
+     <div>
+@@ -61,7 +67,7 @@ export function AssessmentDrillTab() {
+             <select
+               style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #e5e7eb', fontSize: 13, background: 'white', cursor: 'pointer', minWidth: 300 }}
+               value={selectedId ?? ''}
+-              onChange={(e) => setSelectedId(e.target.value ? Number(e.target.value) : null)}
++              onChange={(e) => { setReloadKey(0); setSelectedId(e.target.value ? Number(e.target.value) : null) }}
+             >
+               <option value="">— Choose an assessment —</option>
+               {filteredAssessments.map((a: any) => (
+@@ -80,7 +86,7 @@ export function AssessmentDrillTab() {
+       {loading && <LoadingSpinner />}
+       {!loading && selectedId && !data && <EmptyState message="No data found for this assessment." />}
+       {!loading && !selectedId && <EmptyState message="Select an assessment above to see detailed analytics." />}
+-      {data && !loading && <AssessmentDrillContent data={data} />}
++      {data && !loading && <AssessmentDrillContent data={data} onChanged={() => setReloadKey(k => k + 1)} />}
+     </div>
+   )
+ }
+@@ -156,8 +162,36 @@ function CoderResultsTable({ rows, passThreshold }: { rows: any[]; passThreshold
+   )
+ }
+ 
+-function QuestionAccuracyTable({ rows }: { rows: any[] }) {
++function QuestionAccuracyTable({ rows, assessmentId, onChanged }: {
++  rows: any[]; assessmentId: number; onChanged: () => void
++}) {
+   const [query, setQuery] = useState('')
++  // Who answered what, loaded once on the first question opened.
++  const [openId, setOpenId] = useState<string | null>(null)
++  const [summary, setSummary] = useState<Record<string, QuestionSummaryRow> | null>(null)
++  const [summaryLoading, setSummaryLoading] = useState(false)
++
++  async function loadSummary() {
++    setSummaryLoading(true)
++    try {
++      const qs = await getAssessmentQuestionSummary(assessmentId)
++      setSummary(Object.fromEntries(qs.map(q => [q.question_id, q])))
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not load who answered what'))
++    } finally { setSummaryLoading(false) }
++  }
++
++  function toggle(qid: string) {
++    const next = openId === qid ? null : qid
++    setOpenId(next)
++    if (next && !summary && !summaryLoading) loadSummary()
++  }
++
++  function changed() {
++    setSummary(null)
++    loadSummary()
++    onChanged()
++  }
+   const [topic, setTopic] = useState('')
+   const [difficulty, setDifficulty] = useState('')
+   const [missedOnly, setMissedOnly] = useState(false)
+@@ -207,11 +241,17 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+             </tr>
+           </thead>
+           <tbody>
+-            {pageData.map((q: any, i: number) => (
+-              <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
++            {pageData.map((q: any) => [
++              <tr key={q.question_id} onClick={() => toggle(q.question_id)}
++                style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer', background: openId === q.question_id ? '#faf5ff' : undefined }}>
+                 <td style={{ padding: '9px 12px', minWidth: 320 }}>
+-                  <div style={{ fontWeight: 600, color: '#111', fontSize: 12 }}>{q.question_id}</div>
+-                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4 }}>{q.question_text}</div>
++                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#111', fontSize: 12 }}>
++                    {openId === q.question_id ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
++                    {q.question_id}
++                    {q.voided && <span style={VOIDED_BADGE}>VOIDED</span>}
++                    {q.key_corrected && <span style={REKEY_BADGE}>KEY CORRECTED</span>}
++                  </div>
++                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4, paddingLeft: 19 }}>{q.question_text}</div>
+                 </td>
+                 <td style={{ padding: '9px 12px', color: '#374151', fontSize: 12 }}>{q.topic}</td>
+                 <td style={{ padding: '9px 12px' }}><DiffBadge diff={q.difficulty} /></td>
+@@ -228,8 +268,19 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+                   </div>
+                 </td>
+                 <td style={{ padding: '9px 12px', color: '#6b7280', fontSize: 12 }}>{q.correct}/{q.total}</td>
+-              </tr>
+-            ))}
++              </tr>,
++              openId === q.question_id && (
++                <tr key={`${q.question_id}-detail`}>
++                  <td colSpan={5} style={{ padding: 0 }}>
++                    {summary && summary[q.question_id] ? (
++                      <QuestionDetail assessmentId={assessmentId} q={summary[q.question_id]} onChanged={changed} />
++                    ) : (
++                      <div style={{ padding: '12px 16px', fontSize: 12, color: '#9ca3af' }}>Loading…</div>
++                    )}
++                  </td>
++                </tr>
++              ),
++            ])}
+           </tbody>
+         </table>
+         {filteredRows.length === 0 && <EmptyState message="No questions match the current filters." />}
+@@ -239,7 +290,7 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+   )
+ }
+ 
+-function AssessmentDrillContent({ data }: { data: any }) {
++function AssessmentDrillContent({ data, onChanged }: { data: any; onChanged: () => void }) {
+   const statusCounts = data.status_counts || {}
+   return (
+     <div>
+@@ -354,7 +405,10 @@ function AssessmentDrillContent({ data }: { data: any }) {
+ 
+       {data.question_accuracy && data.question_accuracy.length > 0 && (
+         <Panel title="Question Accuracy (Most-Missed First)">
+-          <QuestionAccuracyTable rows={data.question_accuracy} />
++          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>
++            Open a question to see who answered it right or wrong, and to correct its key or void it.
++          </div>
++          <QuestionAccuracyTable rows={data.question_accuracy} assessmentId={data.assessment_id} onChanged={onChanged} />
+         </Panel>
+       )}
+     </div>
+diff --git a/frontend/src/pages/assessment/analytics/QuestionDetail.tsx b/frontend/src/pages/assessment/analytics/QuestionDetail.tsx
+new file mode 100644
+index 0000000..ac3b32f
+--- /dev/null
++++ b/frontend/src/pages/assessment/analytics/QuestionDetail.tsx
+@@ -0,0 +1,202 @@
++import { useState } from 'react'
++import toast from 'react-hot-toast'
++import { CheckCircle, XCircle, MinusCircle } from 'lucide-react'
++import { changeAssessmentQuestion, QuestionPerson, QuestionSummaryRow } from '../../../api'
++import { getPassphrase, rememberPassphrase, forgetPassphrase } from '../../../api/assessmentAuth'
++import { errorMessage } from '../../../api/errors'
++import { inputStyle } from './helpers'
++
++/**
++ * One question of one assessment, opened from the drill-down: who answered it
++ * right, who answered it wrong and with what, who left it blank — and, for a
++ * question that turns out to be wrong, the one place its key is corrected or
++ * the question voided for everyone who sat it.
++ *
++ * Options are shown and chosen by TEXT: every coder saw them in a different
++ * order, so a letter means nothing outside one paper.
++ */
++
++const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
++
++export const VOIDED_BADGE = { fontSize: 10, fontWeight: 800, color: '#6b7280', background: '#f3f4f6',
++                              borderRadius: 20, padding: '2px 8px' } as const
++export const REKEY_BADGE = { fontSize: 10, fontWeight: 800, color: '#7c3aed', background: '#ede9fe',
++                             borderRadius: 20, padding: '2px 8px' } as const
++
++function People({ title, icon, people, colour, choice }: {
++  title: string; icon: any; people: QuestionPerson[]; colour: string; choice?: boolean
++}) {
++  return (
++    <div style={{ flex: 1, minWidth: 200 }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: colour, marginBottom: 6 }}>
++        {icon} {title} ({people.length})
++      </div>
++      {people.length === 0
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>No one</div>
++        : (
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 220, overflowY: 'auto' }}>
++            {people.map(p => (
++              <div key={p.session_id} style={{ fontSize: 12, color: '#374151' }}>
++                <strong>{p.coder_name}</strong>
++                {p.employee_id && <span style={{ color: '#9ca3af' }}> · {p.employee_id}</span>}
++                {choice && <div style={{ fontSize: 11, color: '#9a3412', paddingLeft: 8 }}>chose: {p.chose}</div>}
++                {p.corrected && <span style={{ ...REKEY_BADGE, marginLeft: 6 }}>CORRECTED</span>}
++              </div>
++            ))}
++          </div>
++        )}
++    </div>
++  )
++}
++
++export function QuestionDetail({ assessmentId, q, onChanged }: {
++  assessmentId: number; q: QuestionSummaryRow; onChanged: () => void
++}) {
++  const [mode, setMode] = useState<'' | 'rekey' | 'void' | 'unvoid'>('')
++  const [newKey, setNewKey] = useState('')
++  const [reason, setReason] = useState('')
++  const [bank, setBank] = useState(false)
++  const [saving, setSaving] = useState(false)
++  // Viewing is open; CHANGING a question moves scores, so it needs the
++  // passphrase — asked here only when this tab has not already proved it.
++  const [pass, setPass] = useState('')
++  // Each list scrolls inside a fixed height, so the page never grows with the
++  // batch; past a handful of names, a search finds one person across all three.
++  const [who, setWho] = useState('')
++  const everyone = q.correct_by.length + q.wrong_by.length + q.skipped_by.length
++  const match = (p: QuestionPerson) => !who.trim() ||
++    `${p.coder_name} ${p.employee_id || ''}`.toLowerCase().includes(who.trim().toLowerCase())
++
++  async function apply() {
++    if (!mode) return
++    if (reason.trim().length < 5) { toast.error('Enter a reason before changing the question.'); return }
++    if (mode === 'rekey' && !newKey) { toast.error('Choose the correct answer.'); return }
++    const what = mode === 'rekey'
++      ? `Change the correct answer to "${newKey}"`
++      : mode === 'void' ? 'Void this question so it counts for no one' : 'Restore this question so it counts again'
++    if (!window.confirm(`${what} on every paper of this assessment?\n\nSubmitted papers are re-graded now, and the change is recorded in the audit log with your name.`)) return
++    const passphrase = getPassphrase() || pass.trim()
++    if (!passphrase) { toast.error('Enter the trainer passphrase.'); return }
++    setSaving(true)
++    try {
++      const out = await changeAssessmentQuestion(assessmentId, q.question_id, {
++        action: mode, reason: reason.trim(), trainer_name: trainerName(),
++        correct_text: mode === 'rekey' ? newKey : undefined, update_bank: bank,
++      }, passphrase)
++      if (pass.trim()) rememberPassphrase(pass.trim())
++      setPass('')
++      toast.success(`${out.scores_changed} score${out.scores_changed === 1 ? '' : 's'} changed` +
++        (out.pass_fail_changed ? `, ${out.pass_fail_changed} pass/fail result${out.pass_fail_changed === 1 ? '' : 's'} changed` : ''))
++      if (out.bank) toast(out.bank)
++      setMode(''); setReason(''); setNewKey(''); setBank(false)
++      onChanged()
++    } catch (e: any) {
++      if (e?.response?.status === 403) forgetPassphrase()
++      toast.error(errorMessage(e, 'Could not change the question'))
++    } finally { setSaving(false) }
++  }
++
++  const ready = !!mode && reason.trim().length >= 5 && (mode !== 'rekey' || !!newKey) && !saving
++    && (!!getPassphrase() || !!pass.trim())
++  const choice = (m: typeof mode, label: string) => (
++    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#374151', cursor: 'pointer' }}>
++      <input type="radio" checked={mode === m} onChange={() => setMode(m)} /> {label}
++    </label>
++  )
++
++  return (
++    <div style={{ padding: '14px 16px', background: '#fafafa', borderTop: '1px solid #f3f4f6' }}>
++      <div style={{ fontSize: 12, color: '#374151', marginBottom: 10 }}>
++        Correct answer: <strong style={{ color: '#15803d' }}>{q.correct_text || '—'}</strong>
++        {q.voided && <span style={{ ...VOIDED_BADGE, marginLeft: 8 }}>VOIDED · NOT SCORED</span>}
++      </div>
++
++      {/* A voided question is not tallied, so its counts would all read 0 — as if nobody answered. */}
++      {q.options.length > 0 && !q.voided && (
++        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 14 }}>
++          {q.options.map(o => {
++            const pct = q.total ? Math.round(o.count / q.total * 100) : 0
++            return (
++              <div key={o.text} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
++                <div style={{ width: 120, height: 6, background: '#e5e7eb', borderRadius: 3, flexShrink: 0 }}>
++                  <div style={{ width: `${pct}%`, height: '100%', borderRadius: 3, background: o.is_key ? '#16a34a' : '#f97316' }} />
++                </div>
++                <span style={{ width: 70, flexShrink: 0, color: '#6b7280' }}>{o.count} ({pct}%)</span>
++                <span style={{ color: o.is_key ? '#15803d' : '#374151', fontWeight: o.is_key ? 700 : 400 }}>{o.text}</span>
++              </div>
++            )
++          })}
++        </div>
++      )}
++
++      {!q.voided && everyone > 12 && (
++        <input value={who} onChange={e => setWho(e.target.value)} placeholder={`Find a coder among ${everyone}`}
++          style={{ ...inputStyle, width: 260, marginBottom: 10 }} />
++      )}
++      {!q.voided && (
++        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 14 }}>
++          <People title="Answered correctly" icon={<CheckCircle size={13} />} people={q.correct_by.filter(match)} colour="#15803d" />
++          <People title="Answered wrong" icon={<XCircle size={13} />} people={q.wrong_by.filter(match)} colour="#dc2626" choice />
++          <People title="Not answered" icon={<MinusCircle size={13} />} people={q.skipped_by.filter(match)} colour="#6b7280" />
++        </div>
++      )}
++
++      {q.rekey_history.length > 0 && (
++        <div style={{ fontSize: 11, color: '#6b21a8', marginBottom: 12 }}>
++          {q.rekey_history.map((h, i) => (
++            <div key={i}>Key changed from "{h.from}" to "{h.to}" by {h.by} on {new Date(h.at).toLocaleDateString()}: {h.reason}</div>
++          ))}
++        </div>
++      )}
++
++      <div style={{ borderTop: '1px dashed #e5e7eb', paddingTop: 12 }}>
++        <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 8 }}>Is this question wrong?</div>
++        <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginBottom: 8 }}>
++          {!q.voided && choice('rekey', 'Correct the answer key')}
++          {!q.voided && choice('void', 'Void the question')}
++          {q.voided && choice('unvoid', 'Restore the question')}
++        </div>
++        {mode === 'rekey' && (
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8, paddingLeft: 4 }}>
++            {q.options.filter(o => !o.is_key).map(o => (
++              <label key={o.text} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
++                <input type="radio" checked={newKey === o.text} onChange={() => setNewKey(o.text)} /> {o.text}
++              </label>
++            ))}
++          </div>
++        )}
++        {mode && (
++          <>
++            <textarea value={reason} onChange={e => setReason(e.target.value)} rows={2}
++              placeholder={mode === 'void' ? 'e.g. Two options are defensible under OCG I.C.9.a.3' : 'e.g. Key was wrong per OCG Section II.C'}
++              style={{ ...inputStyle, width: '100%', fontFamily: 'inherit', resize: 'vertical', boxSizing: 'border-box' }} />
++            {!getPassphrase() && (
++              <input type="password" autoComplete="current-password" value={pass} onChange={e => setPass(e.target.value)}
++                placeholder="Trainer passphrase (required to change scores)"
++                style={{ ...inputStyle, width: 300, marginTop: 8 }} />
++            )}
++            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 8, flexWrap: 'wrap' }}>
++              {mode !== 'unvoid' && (
++                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151' }}>
++                  <input type="checkbox" checked={bank} onChange={e => setBank(e.target.checked)} />
++                  {mode === 'rekey' ? 'Also correct it in the question bank' : 'Also retire it in the question bank'}
++                </label>
++              )}
++              <button disabled={!ready} onClick={apply}
++                style={{ padding: '7px 14px', borderRadius: 8, border: 'none', fontSize: 12, fontWeight: 700,
++                         background: ready ? '#7c3aed' : '#e5e7eb', color: ready ? '#fff' : '#9ca3af',
++                         cursor: ready ? 'pointer' : 'not-allowed' }}>
++                {saving ? 'Saving…' : 'Apply to every paper'}
++              </button>
++              <span style={{ fontSize: 11, color: '#9ca3af' }}>
++                {mode === 'void'
++                  ? 'Leaves every score and total; answers are kept so it can be restored.'
++                  : 'Submitted papers are re-graded now; anyone still sitting is graded on the new key.'}
++              </span>
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  )
++}

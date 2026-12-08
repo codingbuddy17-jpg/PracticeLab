@@ -1,0 +1,2173 @@
+From 66b11cd68323e9f53ff6a96e63b3c65b4b49880b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:14:02 +0000
+Subject: [PATCH] CR-007-Dec: Access management in all three modules
+
+Release a browser, reissue a code and add someone late now work the same
+way in PracticeLab, Auditor and Assessment, and every action is logged.
+
+- Assessment gains the one-device lock PracticeLab and Auditor already
+  had: a paper is claimed by the browser that opens it, on start, save
+  and submit; a trainer can release it (answers and clock untouched).
+  PracticeLab and Auditor now claim on save and submit too, not only on
+  open, so a second browser can no longer post the submit.
+- Reissue: a new code in the module's own token format; the old one
+  stops working and the work stays on the session.
+- Add late: auditors join the CURRENT cycle (their chart-use count
+  excludes that cycle, so rotation does not hand them the next version);
+  a late assessment candidate's paper is drawn from the questions already
+  on that assessment's papers, so a correction already applied comes with
+  it.
+- Every action writes a session_events row; each batch screen shows it as
+  an access activity list, paged and scrolling inside its own height.
+- No passphrase on these actions, at the user's decision; the trainer's
+  name is recorded instead. Code lists search past a dozen and scroll.
+
+Schema: new table session_events (create_all); assessment_sessions
+active_device / last_seen_at (_add_col). Backend before frontend.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                           |   7 +-
+ backend/models/__init__.py                    |   2 +
+ backend/models/access.py                      |  39 +++++
+ backend/models/assessment.py                  |   4 +
+ backend/routers/assessment_pkg/sessions.py    |  94 +++++++++++
+ backend/routers/assessment_pkg/take.py        |  29 +++-
+ backend/routers/auditor_pkg/batches.py        | 120 +++++++++++--
+ backend/routers/auditor_pkg/sessions.py       |  33 +++-
+ backend/routers/practicelab_pkg/batches.py    |  12 ++
+ .../practicelab_pkg/practice_sessions.py      |  52 +++++-
+ backend/services/assessment_late.py           | 139 ++++++++++++++++
+ backend/services/session_events.py            |  45 +++++
+ backend/services/session_tokens.py            |  30 ++++
+ backend/tests/test_assessment_device_lock.py  |  77 +++++++++
+ backend/tests/test_auditor_device_release.py  |  45 +++++
+ backend/tests/test_late_people.py             | 157 ++++++++++++++++++
+ backend/tests/test_session_device_claim.py    |  19 +++
+ backend/tests/test_session_reissue.py         | 112 +++++++++++++
+ frontend/src/api/assessmentApi.ts             |  28 +++-
+ frontend/src/api/auditorApi.ts                |  21 ++-
+ frontend/src/api/practicelabApi.ts            |   4 +-
+ frontend/src/components/AddLatePerson.tsx     |  52 ++++++
+ frontend/src/components/SessionActivity.tsx   |  76 +++++++++
+ frontend/src/pages/PracticeSession.tsx        |   1 +
+ frontend/src/pages/TakeAssessmentSession.tsx  |   9 +-
+ .../src/pages/assessment/SessionsView.tsx     |  69 +++++++-
+ frontend/src/pages/auditor/AuditBatches.tsx   |  99 ++++++++++-
+ .../src/pages/practicelab/BatchDetailView.tsx |  51 +++++-
+ 28 files changed, 1384 insertions(+), 42 deletions(-)
+ create mode 100644 backend/models/access.py
+ create mode 100644 backend/services/assessment_late.py
+ create mode 100644 backend/services/session_events.py
+ create mode 100644 backend/services/session_tokens.py
+ create mode 100644 backend/tests/test_assessment_device_lock.py
+ create mode 100644 backend/tests/test_auditor_device_release.py
+ create mode 100644 backend/tests/test_late_people.py
+ create mode 100644 backend/tests/test_session_reissue.py
+ create mode 100644 frontend/src/components/AddLatePerson.tsx
+ create mode 100644 frontend/src/components/SessionActivity.tsx
+
+diff --git a/backend/database.py b/backend/database.py
+index 326632d..4e7db90 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -480,6 +480,9 @@ def _run_migrations():
+     # and figure for that paper (CR-005-Dec).
+     _add_col("assessment_responses", "voided",
+              "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
++    # session_events is an ORM table (create_all builds it whole); this covers a
++    # deployment that took the management tools before the join link.
++    _add_col("session_events", "window_id", "INTEGER")
+ 
+     _run(f"""CREATE TABLE IF NOT EXISTS assessment_results (
+         id INTEGER PRIMARY KEY,
+@@ -554,7 +557,9 @@ def _run_migrations():
+     # before its CREATE fails against a table that is not there yet — silently,
+     # because migrations are non-fatal. audit_sessions hid it by having an ORM
+     # model, which built the columns regardless.
+-    for _tbl in ("practice_sessions", "audit_sessions"):
++    # assessment_sessions joined them later: the same code open on two machines
++    # is the same problem on a timed paper, and a lock needs a release.
++    for _tbl in ("practice_sessions", "audit_sessions", "assessment_sessions"):
+         _add_col(_tbl, "active_device", "VARCHAR(64)")
+         _add_col(_tbl, "last_seen_at", "TIMESTAMP")
+ 
+diff --git a/backend/models/__init__.py b/backend/models/__init__.py
+index 7be0c5a..975839f 100644
+--- a/backend/models/__init__.py
++++ b/backend/models/__init__.py
+@@ -18,6 +18,7 @@ from models.assessment import (
+ from models.codes import (
+     CcExclusion, CodeDescription, CodeSetVersion, DrgWeight, PcsCodeAxis,
+ )
++from models.access import SessionEvent
+ from models.auditor import (
+     AuditSource, AuditAction,
+     AuditKeySet, AuditBatch, AuditBatchAuditor, AuditAllocationCycle,
+@@ -41,5 +42,6 @@ __all__ = [
+     "AuditKeySet", "AuditBatch", "AuditBatchAuditor", "AuditAllocationCycle",
+     "AuditAssignment", "AuditSession", "AuditChartDraft", "AuditResult",
+     "AuditScoringConfig",
++    "SessionEvent",
+     "CodeSetVersion", "CodeDescription", "PcsCodeAxis", "CcExclusion", "DrgWeight",
+ ]
+diff --git a/backend/models/access.py b/backend/models/access.py
+new file mode 100644
+index 0000000..f699a54
+--- /dev/null
++++ b/backend/models/access.py
+@@ -0,0 +1,39 @@
++"""
++How people get into their work: the management actions a trainer takes on a
++session (release a browser, reissue a code, add someone late) and, later, the
++join link. Shared by all three modules, so one screen and one export can show
++everything that happened to a batch's codes.
++"""
++from sqlalchemy import Column, DateTime, Index, Integer, String, Text, func
++
++from database import Base
++
++
++class SessionEvent(Base):
++    """
++    Append-only. One row per management action on a coder's, auditor's or
++    candidate's session — who did it, to whom, and why it mattered.
++
++    `module` is practicelab / auditor / assessment; `batch_id` is that
++    module's own batch (for assessment, the generated assessment's id), so
++    the pair is what a screen filters on.
++    """
++
++    __tablename__ = "session_events"
++
++    id = Column(Integer, primary_key=True)
++    module = Column(String(20), nullable=False)
++    batch_id = Column(Integer, nullable=False)
++    session_id = Column(Integer, nullable=True)
++    # The join window an event happened under (join link events only), so a
++    # window's counts are exact rather than "everything since a timestamp".
++    window_id = Column(Integer, nullable=True, index=True)
++    person = Column(Text, nullable=True)
++    emp_id = Column(String(50), nullable=True)
++    action = Column(String(40), nullable=False)
++    actor = Column(Text, nullable=True)
++    details = Column(Text, nullable=True)
++    created_at = Column(DateTime(timezone=True), server_default=func.now())
++
++    __table_args__ = (Index("ix_session_events_batch", "module", "batch_id"),)
++
+diff --git a/backend/models/assessment.py b/backend/models/assessment.py
+index 58a6899..2f25369 100644
+--- a/backend/models/assessment.py
++++ b/backend/models/assessment.py
+@@ -199,6 +199,10 @@ class AssessmentSession(Base):
+     auto_submitted = Column(Boolean, default=False, nullable=False)
+     status = Column(String(20), nullable=False, default="pending")
+     last_saved_at = Column(DateTime(timezone=True), nullable=True)
++    # The browser holding this paper (services/session_claim). A trainer
++    # releases it when a coder's own browser changes mid-sitting.
++    active_device = Column(String(64), nullable=True)
++    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+     created_at = Column(DateTime(timezone=True), server_default=func.now())
+ 
+     responses = relationship("AssessmentResponse", back_populates="session", cascade="all, delete-orphan")
+diff --git a/backend/routers/assessment_pkg/sessions.py b/backend/routers/assessment_pkg/sessions.py
+index f358a88..d1eafc8 100644
+--- a/backend/routers/assessment_pkg/sessions.py
++++ b/backend/routers/assessment_pkg/sessions.py
+@@ -24,6 +24,7 @@ from models import (
+     GeneratedAssessment, GeneratedAssessmentStudent, AssessmentSession,
+     AssessmentResult, AssessmentResponse,
+ )
++from services import session_claim, session_events
+ 
+ router = APIRouter()
+ 
+@@ -262,6 +263,12 @@ def list_sessions(assessment_id: int,
+             "correct_count": result.correct_count if result else None,
+             "total_questions": result.total_questions if result else None,
+             "time_taken_seconds": result.time_taken_seconds if result else None,
++            # A browser is holding this paper right now — what a trainer asked
++            # "why can't I get in?" needs to see before releasing it.
++            "held": bool(s.active_device) and s.status == "in_progress"
++                    and not session_claim.is_stale(s.last_seen_at, now),
++            "held_minutes_ago": (max(0, int((now - as_utc(s.last_seen_at)).total_seconds() // 60))
++                                 if s.last_seen_at else None),
+         })
+ 
+     # The bar this paper was judged against, so the screen colours scores
+@@ -300,6 +307,86 @@ def list_sessions(assessment_id: int,
+     }
+ 
+ 
++class ReleaseSession(BaseModel):
++    released_by: str = ""
++
++
++@router.post("/sessions/{session_id}/release")
++def release_session(session_id: int, payload: ReleaseSession, db: Session = Depends(get_db)):
++    """
++    Let go of the browser holding this paper, so the coder can carry on from
++    another one — a crashed machine, a different browser, cleared site data.
++
++    Clears the hold and nothing else: answers saved so far and the time limit
++    are untouched, so the coder resumes exactly where they were with the clock
++    still running. Recorded in the audit log, because it is also how a second
++    machine would be let in.
++    """
++    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
++    if not s:
++        raise HTTPException(status_code=404, detail="Assessment session not found")
++    s.active_device = None
++    s.last_seen_at = None
++    session_events.record(
++        db, "assessment", s.assessment_id, "release", actor=payload.released_by,
++        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
++        details="Released the browser holding the paper; answers and time limit unchanged.")
++    db.commit()
++    return {"released": True, "session_id": session_id}
++
++
++class ReissueSession(BaseModel):
++    reissued_by: str = ""
++
++
++@router.post("/sessions/{session_id}/reissue")
++def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depends(get_db)):
++    """
++    New Assessment ID for this paper; the old one stops working at once.
++
++    Answers, the clock and any result stay on the session. The start window
++    (expires_at) is NOT extended — a reissue replaces a code, it does not give
++    anyone more time.
++    """
++    from services.session_tokens import unique_token
++    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
++    if not s:
++        raise HTTPException(status_code=404, detail="Assessment session not found")
++    old = s.session_token
++    s.session_token = unique_token(db, _make_token, "assessment_sessions", "session_token")
++    s.active_device = None
++    s.last_seen_at = None
++    session_events.record(
++        db, "assessment", s.assessment_id, "reissue", actor=payload.reissued_by,
++        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
++        details=f"New Assessment ID issued; the old ID {old} no longer works. Answers unchanged.")
++    db.commit()
++    return {"session_id": session_id, "old_token": old, "token": s.session_token}
++
++
++class AddPeople(BaseModel):
++    coders: List[CoderItem]
++    added_by: str = ""
++
++
++@router.post("/{assessment_id}/sessions/add")
++def add_late_people(assessment_id: int, payload: AddPeople, db: Session = Depends(get_db)):
++    """
++    Add someone who was missed, after the papers were generated. Each gets a
++    paper drawn from this assessment's own questions and an Assessment ID;
++    nobody else's paper or code changes. See services/assessment_late.
++    """
++    from services.assessment_late import add_people
++    out = add_people(db, assessment_id, [c.dict() for c in payload.coders])
++    for a in out["added"]:
++        session_events.record(
++            db, "assessment", assessment_id, "add", actor=payload.added_by,
++            session_id=a["session_id"], person=a["coder_name"], emp_id=a["employee_id"],
++            details=f"Added late with a {a['questions']}-question paper drawn from this assessment's questions.")
++    db.commit()
++    return out
++
++
+ @router.delete("/{assessment_id}/sessions")
+ def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
+     """Delete all sessions for an assessment (only if none submitted yet)."""
+@@ -327,3 +414,10 @@ def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
+     ).delete(synchronize_session=False)
+     db.commit()
+     return {"deleted": True}
++
++
++@router.get("/{assessment_id}/session-events")
++def assessment_session_events(assessment_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
++         db: Session = Depends(get_db)):
++    """Who was released, reissued, added or joined on this assessment, newest first (paged)."""
++    return session_events.recent(db, "assessment", assessment_id, limit=limit, offset=offset)
+diff --git a/backend/routers/assessment_pkg/take.py b/backend/routers/assessment_pkg/take.py
+index 27d4174..8fc3437 100644
+--- a/backend/routers/assessment_pkg/take.py
++++ b/backend/routers/assessment_pkg/take.py
+@@ -8,11 +8,12 @@ from services.timeutil import as_utc
+ from services.assessment_scoring import score_session
+ from typing import Optional
+ 
+-from fastapi import APIRouter, Depends, HTTPException
++from fastapi import APIRouter, Depends, HTTPException, Query
+ from pydantic import BaseModel
+ from sqlalchemy.orm import Session
+ 
+ from database import get_db
++from services import session_claim
+ from models import (
+     AssessmentSession, AssessmentResponse, AssessmentResult,
+     GeneratedAssessment, GeneratedAssessmentStudent,
+@@ -61,6 +62,23 @@ def _get_session(token: str, db: Session) -> AssessmentSession:
+     return s
+ 
+ 
++def _claim(s: AssessmentSession, device: str, now: datetime) -> None:
++    """
++    One browser works a paper at a time.
++
++    The session code was the whole credential, so the same code opened on a
++    second machine let two people sit one paper — or one person sit it with a
++    colleague answering beside them. Starting, answering and submitting all
++    claim it; another browser is refused until the first goes quiet or a
++    trainer releases it (POST /assessment/sessions/{id}/release). An empty
++    device (an older page) is let through unprotected, as before.
++    """
++    if not device:
++        return
++    s.active_device = session_claim.check(s.active_device, s.last_seen_at, device, now)
++    s.last_seen_at = now
++
++
+ def _questions_for_session(session: AssessmentSession, db: Session):
+     """Return this coder's dedicated shuffled question set via direct slot lookup."""
+     if session.student_slot_id:
+@@ -161,7 +179,7 @@ def get_session_info(token: str, db: Session = Depends(get_db)):
+ # ── POST /take/{token}/start ──────────────────────────────────────────────────
+ 
+ @router.post("/take/{token}/start")
+-def start_session(token: str, db: Session = Depends(get_db)):
++def start_session(token: str, device: str = Query(default=""), db: Session = Depends(get_db)):
+     """
+     Start the assessment — sets started_at and time_limit_ends_at.
+     Idempotent: if already in_progress, returns current state (resume).
+@@ -175,12 +193,13 @@ def start_session(token: str, db: Session = Depends(get_db)):
+     if s.status == "pending" and now > as_utc(s.expires_at):
+         raise HTTPException(status_code=410, detail="Session expired — cannot start.")
+ 
++    _claim(s, device, now)
+     if s.status == "pending":
+         from datetime import timedelta
+         s.status = "in_progress"
+         s.started_at = now
+         s.time_limit_ends_at = now + timedelta(minutes=s.duration_minutes)
+-        db.commit()
++    db.commit()
+ 
+     questions = _questions_for_session(s, db)
+ 
+@@ -209,6 +228,7 @@ class AnswerPayload(BaseModel):
+     question_index: int
+     question_id: str
+     selected_answer: Optional[str] = None  # None = clear answer
++    device: str = ""
+ 
+ 
+ @router.post("/take/{token}/answer")
+@@ -223,6 +243,7 @@ def save_answer(token: str, payload: AnswerPayload, db: Session = Depends(get_db
+     # Enforce time limit
+     if s.time_limit_ends_at and now > as_utc(s.time_limit_ends_at):
+         raise HTTPException(status_code=410, detail="Time limit exceeded. Assessment will be auto-submitted.")
++    _claim(s, payload.device, now)
+ 
+     existing = db.query(AssessmentResponse).filter(
+         AssessmentResponse.session_id == s.id,
+@@ -250,6 +271,7 @@ def save_answer(token: str, payload: AnswerPayload, db: Session = Depends(get_db
+ 
+ class SubmitPayload(BaseModel):
+     auto_submitted: bool = False
++    device: str = ""
+ 
+ 
+ @router.post("/take/{token}/submit")
+@@ -266,6 +288,7 @@ def submit_session(token: str, payload: SubmitPayload, db: Session = Depends(get
+ 
+     if s.status != "in_progress":
+         raise HTTPException(status_code=400, detail="Session is not in progress.")
++    _claim(s, payload.device, now)
+ 
+     # Shared with the overdue sweep so both paths score identically.
+     score_session(s, db, _questions_for_session(s, db))
+diff --git a/backend/routers/auditor_pkg/batches.py b/backend/routers/auditor_pkg/batches.py
+index b675b3b..6848094 100644
+--- a/backend/routers/auditor_pkg/batches.py
++++ b/backend/routers/auditor_pkg/batches.py
+@@ -22,6 +22,7 @@ from models import (
+     AuditBatchAuditor, AuditResult, AuditSession, AuditSource, BatchStatus,
+     Chart,
+ )
++from services import session_claim, session_events
+ from services.allocation import draw_for_person
+ from services.audit_observations import load_observations_bulk, summarise
+ from services.audit_allocation import (
+@@ -68,6 +69,10 @@ class AllocationRun(BaseModel):
+     exclude_auditors: list[str] = []
+     manual_chart_ids: list[int] = []
+     manual_set_ids: dict[int, int] = Field(default_factory=dict)
++    # Late arrivals: allocate ONLY these auditors (name or emp id) into the
++    # LATEST cycle rather than opening a new one, so they sit the same cycle as
++    # everyone else and get the same chart versions. Empty = normal run.
++    late_auditors: list[str] = []
+ 
+ 
+ @router.post("/batches")
+@@ -322,6 +327,10 @@ def _tokens_by_cycle(sessions) -> dict:
+             "auditor_name": s.auditor_name, "token": s.token,
+             "emp_id": s.emp_id,
+             "status": s.status, "session_id": s.id,
++            # A browser is holding this session now — what a trainer asked
++            # "why can't they get in?" needs to see before releasing it.
++            "held": bool(s.active_device) and s.status != "submitted"
++                    and not session_claim.is_stale(s.last_seen_at),
+         })
+     return out
+ 
+@@ -351,12 +360,34 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
+                 and (a.emp_id or "").strip().lower() not in excluded]
+     if not auditors:
+         raise HTTPException(400, "All auditors are excluded")
++    late = {n.strip().lower() for n in payload.late_auditors if n.strip()}
++    last = (db.query(AuditAllocationCycle)
++            .filter(AuditAllocationCycle.batch_id == batch_id)
++            .order_by(AuditAllocationCycle.cycle_number.desc()).first())
++    if late:
++        if last is None:
++            raise HTTPException(400, "No allocation has run yet — run one for everyone first.")
++        auditors = [a for a in auditors
++                    if _auditor_key(a.auditor_name, a.emp_id).lower() in late
++                    or a.auditor_name.strip().lower() in late]
++        holding = {_auditor_key(x.auditor_name, x.emp_id).lower() for x in db.query(AuditSession)
++                   .filter(AuditSession.batch_id == batch_id, AuditSession.cycle_id == last.id).all()}
++        auditors = [a for a in auditors
++                    if _auditor_key(a.auditor_name, a.emp_id).lower() not in holding]
++        if not auditors:
++            raise HTTPException(400, "Everyone named already has a code in the current cycle.")
+ 
+     want = payload.charts_per_auditor or batch.charts_per_auditor
+     if want < 1:
+         raise HTTPException(400, "charts_per_auditor must be at least 1")
+ 
+     pool = chart_pool(db, batch)
++    if late and batch.allocation_mode == "manual" and not payload.manual_chart_ids:
++        # Hand-picked: the cycle's charts were the trainer's pick, which is not
++        # stored, so a late auditor gets the charts that cycle actually used.
++        used = {a.chart_id for a in db.query(AuditAssignment.chart_id).filter(
++            AuditAssignment.batch_id == batch_id, AuditAssignment.cycle_id == last.id).all()}
++        pool = [c for c in pool if c.id in used]
+     if payload.manual_chart_ids:
+         allowed = set(payload.manual_chart_ids)
+         picked = [c for c in pool if c.id in allowed]
+@@ -422,22 +453,25 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
+     chart_uses: dict[int, set] = {}
+     for a in existing:
+         key = _auditor_key(a.auditor_name, a.emp_id)
+-        chart_uses.setdefault(a.chart_id, set()).add(a.cycle_id)
++        # Joining the current cycle late must see the use count everyone else
++        # in it saw, or rotation hands the newcomer a different version.
++        if not (late and a.cycle_id == last.id):
++            chart_uses.setdefault(a.chart_id, set()).add(a.cycle_id)
+         seen_counts.setdefault(key, {})
+         seen_counts[key][a.chart_id] = seen_counts[key].get(a.chart_id, 0) + 1
+         by_cycle.setdefault((key, a.cycle_id), set()).add(a.chart_id)
+     for (key, _cycle), ids in by_cycle.items():
+         prior_sets.setdefault(key, []).append(ids)
+ 
+-    last = (db.query(AuditAllocationCycle)
+-            .filter(AuditAllocationCycle.batch_id == batch_id)
+-            .order_by(AuditAllocationCycle.cycle_number.desc()).first())
+-    cycle_number = (last.cycle_number + 1) if last else 1
+-    cycle = AuditAllocationCycle(
+-        batch_id=batch_id, cycle_number=cycle_number, run_by=payload.run_by,
+-        charts_allocated=0, pool_notes=[])
+-    db.add(cycle)
+-    db.flush()
++    if late:
++        cycle, cycle_number = last, last.cycle_number
++    else:
++        cycle_number = (last.cycle_number + 1) if last else 1
++        cycle = AuditAllocationCycle(
++            batch_id=batch_id, cycle_number=cycle_number, run_by=payload.run_by,
++            charts_allocated=0, pool_notes=[])
++        db.add(cycle)
++        db.flush()
+ 
+     # Per chart rather than one query, because E/M charts read a different
+     # table. audit_key_for is the single place that knows which.
+@@ -517,13 +551,68 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
+                        "token": session.token,
+                        "charts": len(drawn)})
+ 
+-    cycle.charts_allocated = total
+-    cycle.pool_notes = notes
++    if late:
++        cycle.charts_allocated = (cycle.charts_allocated or 0) + total
++        cycle.pool_notes = list(cycle.pool_notes or []) + notes
++    else:
++        cycle.charts_allocated = total
++        cycle.pool_notes = notes
+     db.commit()
+     return {"cycle_id": cycle.id, "cycle_number": cycle_number,
+             "charts_allocated": total, "pool_notes": notes, "access_codes": issued}
+ 
+ 
++class AddAuditors(BaseModel):
++    auditors: list[AuditorEntry]
++    added_by: str = ""
++    # Also hand them charts and a code in the current cycle, in the same step.
++    allocate: bool = True
++
++
++@router.post("/batches/{batch_id}/auditors")
++def add_auditors(batch_id: int, payload: AddAuditors, db: Session = Depends(get_db)):
++    """
++    Add auditors who were missed to an open batch — the PracticeLab
++    add-coders twin. Someone already on the roster (same emp id, or same name)
++    is skipped. With `allocate`, they are also given charts and a code in the
++    CURRENT cycle, so they sit it with everyone else.
++    """
++    batch = get_batch_or_404(db, batch_id)
++    if batch.status != BatchStatus.OPEN:
++        raise HTTPException(400, "Cannot add auditors to a closed batch")
++    roster = db.query(AuditBatchAuditor).filter(AuditBatchAuditor.batch_id == batch_id).all()
++    names = {a.auditor_name.strip().lower() for a in roster}
++    emps = {(a.emp_id or "").strip().lower() for a in roster if (a.emp_id or "").strip()}
++    added, skipped = [], []
++    for entry in payload.auditors:
++        name, emp = entry.name.strip(), (entry.emp_id or "").strip()
++        if not name:
++            continue
++        if name.lower() in names or (emp and emp.lower() in emps):
++            skipped.append(name)
++            continue
++        db.add(AuditBatchAuditor(batch_id=batch_id, auditor_name=name, emp_id=emp or None))
++        names.add(name.lower())
++        if emp:
++            emps.add(emp.lower())
++        added.append({"name": name, "emp_id": emp or None})
++        session_events.record(db, "auditor", batch_id, "add", actor=payload.added_by,
++                              person=name, emp_id=emp or None,
++                              details="Added to the roster late.")
++    db.commit()
++
++    issued: list = []
++    has_cycle = db.query(AuditAllocationCycle.id).filter(
++        AuditAllocationCycle.batch_id == batch_id).first() is not None
++    if payload.allocate and added and has_cycle:
++        out = run_allocation(batch_id, AllocationRun(
++            run_by=payload.added_by or "Trainer",
++            late_auditors=[a["emp_id"] or a["name"] for a in added]), db)
++        issued = out["access_codes"]
++    return {"added": added, "skipped_duplicates": skipped, "access_codes": issued,
++            "allocated": bool(issued)}
++
++
+ @router.get("/batches/{batch_id}/plantings")
+ def review_plantings(batch_id: int, auditor: Optional[str] = None,
+                      limit: int = Query(100, le=500),
+@@ -849,3 +938,10 @@ def _split_auditor_key(raw: Optional[str]) -> tuple[Optional[str], Optional[str]
+         return emp or None, name or None
+     text = raw.strip()
+     return None, text or None
++
++
++@router.get("/batches/{batch_id}/session-events")
++def auditor_session_events(batch_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
++         db: Session = Depends(get_db)):
++    """Who was released, reissued, added or joined on this batch, newest first (paged)."""
++    return session_events.recent(db, "auditor", batch_id, limit=limit, offset=offset)
+diff --git a/backend/routers/auditor_pkg/sessions.py b/backend/routers/auditor_pkg/sessions.py
+index 4d0bc2c..bc9e060 100644
+--- a/backend/routers/auditor_pkg/sessions.py
++++ b/backend/routers/auditor_pkg/sessions.py
+@@ -20,7 +20,7 @@ from sqlalchemy import or_
+ from sqlalchemy.orm import Session
+ 
+ from database import get_db
+-from services import session_claim
++from services import session_claim, session_events
+ from models import (
+     AuditAssignment, AuditBatch, AuditBatchAuditor, AuditChartDraft,
+     AuditResult, AuditSession, Chart, PassFail, Specialty,
+@@ -67,6 +67,7 @@ class SaveDraft(BaseModel):
+ 
+ class SubmitSession(BaseModel):
+     charts: list[ChartWork]
++    device: str = ""
+ 
+ 
+ # ── auditor-facing ───────────────────────────────────────────────────────────
+@@ -241,10 +242,38 @@ def release_session(session_id: int, payload: ReleaseSession,
+         raise HTTPException(404, "Session not found")
+     sess.active_device = None
+     sess.last_seen_at = None
++    session_events.record(
++        db, "auditor", sess.batch_id, "release", actor=payload.released_by,
++        session_id=sess.id, person=sess.auditor_name, emp_id=sess.emp_id,
++        details="Released the browser holding the session; drafts unchanged.")
+     db.commit()
+     return {"released": True, "session_id": session_id}
+ 
+ 
++class ReissueSession(BaseModel):
++    reissued_by: str = ""
++
++
++@router.post("/sessions/{session_id}/reissue")
++def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depends(get_db)):
++    """New access code for this session; the old one dies. See the PracticeLab twin."""
++    from services.audit_allocation import new_token
++    from services.session_tokens import unique_token
++    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
++    if not sess:
++        raise HTTPException(404, "Session not found")
++    old = sess.token
++    sess.token = unique_token(db, new_token, "audit_sessions", "token")
++    sess.active_device = None
++    sess.last_seen_at = None
++    session_events.record(
++        db, "auditor", sess.batch_id, "reissue", actor=payload.reissued_by,
++        session_id=sess.id, person=sess.auditor_name, emp_id=sess.emp_id,
++        details=f"New access code issued; the old code {old} no longer works. Work unchanged.")
++    db.commit()
++    return {"session_id": session_id, "old_token": old, "token": sess.token}
++
++
+ @router.post("/sessions/{session_id}/submit")
+ def submit_session(session_id: int, payload: SubmitSession, db: Session = Depends(get_db)):
+     """
+@@ -260,6 +289,8 @@ def submit_session(session_id: int, payload: SubmitSession, db: Session = Depend
+     if sess.status == "submitted":
+         raise HTTPException(400, "This session has already been submitted")
+     assert_batch_open(db, sess.batch_id, "submit an audit")
++    # Only the browser holding the session submits it (see the PracticeLab twin).
++    session_claim.check(sess.active_device, sess.last_seen_at, payload.device)
+ 
+     assignments = {a.chart_id: a for a in db.query(AuditAssignment).filter(
+         AuditAssignment.batch_id == sess.batch_id,
+diff --git a/backend/routers/practicelab_pkg/batches.py b/backend/routers/practicelab_pkg/batches.py
+index b0b6d2f..1554d3e 100644
+--- a/backend/routers/practicelab_pkg/batches.py
++++ b/backend/routers/practicelab_pkg/batches.py
+@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
+ from sqlalchemy import or_, func
+ from pydantic import BaseModel
+ from database import get_db
++from services import session_events
+ from services.em_audit_key import (EM_KEY_SPECIALTIES,
+                                    chart_ids_with_keys as em_key_chart_ids)
+ from models import (
+@@ -140,6 +141,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
+ 
+ class AddCoders(BaseModel):
+     coders: list[CoderEntry]
++    added_by: str = ""
+ 
+ 
+ @router.post("/batches/{batch_id}/coders")
+@@ -163,6 +165,9 @@ def add_coders_to_batch(batch_id: int, payload: AddCoders, db: Session = Depends
+             skipped.append(name)
+         else:
+             db.add(BatchCoder(batch_id=batch_id, coder_name=name, emp_id=emp_id))
++            session_events.record(db, "practicelab", batch_id, "add", actor=payload.added_by,
++                                  person=name, emp_id=emp_id or None,
++                                  details="Added to the batch between cycles.")
+             added.append(name)
+             existing_names.add(name)  # prevent duplicates within same request
+             if emp_id:
+@@ -894,3 +899,10 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
+         "coders": [{"name": c.coder_name, "emp_id": c.emp_id or "",
+                     "charts": coder_map.get(c.coder_name, [])} for c in coders],
+     }
++
++
++@router.get("/batches/{batch_id}/session-events")
++def practicelab_session_events(batch_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
++         db: Session = Depends(get_db)):
++    """Who was released, reissued, added or joined on this batch, newest first (paged)."""
++    return session_events.recent(db, "practicelab", batch_id, limit=limit, offset=offset)
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index df111b0..8bbf4f7 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -25,7 +25,7 @@ from services.grading_engine import (
+     DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units,
+ )
+ from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
+-from services import session_claim
++from services import session_claim, session_events
+ from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
+ from .em_grading import _is_em
+ from .chart_grading import _grade_chart_for_sp
+@@ -84,6 +84,7 @@ class SaveChartDraft(BaseModel):
+ 
+ class SubmitPracticeSession(BaseModel):
+     entries: list[ChartCodeEntry]
++    device: str = ""
+ 
+ 
+ def _em_scoring_cfg(db):
+@@ -576,13 +577,16 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+     import json
+ 
+     sess = db.execute(text(
+-        "SELECT id, batch_id, coder_name, specialty, show_results_to_coder, status "
+-        "FROM practice_sessions WHERE id=:s"
++        "SELECT id, batch_id, coder_name, specialty, show_results_to_coder, status, "
++        "active_device, last_seen_at FROM practice_sessions WHERE id=:s"
+     ), {"s": session_id}).fetchone()
+     if not sess:
+         raise HTTPException(status_code=404, detail="Session not found")
+     if sess[5] == "submitted":
+         raise HTTPException(status_code=400, detail="Already submitted")
++    # The browser that holds the session is the one that may submit it —
++    # opening was claimed, but a second browser could still post the submit.
++    session_claim.check(sess[6], sess[7], payload.device)
+ 
+     # A closed batch is the end of the work, and the token is the credential
+     # for it — so closing is what expires a coder's access, rather than a clock
+@@ -598,7 +602,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+     # training loss, not a security gain.
+     assert_batch_open(db, sess[1], "submit this session")
+ 
+-    sess_id, batch_id, coder_name, specialty_str, show_results, _ = sess
++    sess_id, batch_id, coder_name, specialty_str, show_results = sess[:5]
+     specialty = Specialty(specialty_str)
+ 
+     # Save final drafts
+@@ -1164,16 +1168,54 @@ def release_practice_session(session_id: int, payload: ReleaseSession,
+     """
+     from sqlalchemy import text
+     row = db.execute(text(
+-        "SELECT id FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
++        "SELECT id, batch_id, coder_name FROM practice_sessions WHERE id=:s"),
++        {"s": session_id}).fetchone()
+     if not row:
+         raise HTTPException(status_code=404, detail="Practice session not found")
+     db.execute(text(
+         "UPDATE practice_sessions SET active_device=NULL, last_seen_at=NULL "
+         "WHERE id=:s"), {"s": session_id})
++    session_events.record(
++        db, "practicelab", row[1], "release", actor=payload.released_by,
++        session_id=row[0], person=row[2],
++        details="Released the browser holding the session; drafts unchanged.")
+     db.commit()
+     return {"released": True, "session_id": session_id}
+ 
+ 
++class ReissueSession(BaseModel):
++    reissued_by: str = ""
++
++
++@router.post("/practice-sessions/{session_id}/reissue")
++def reissue_practice_session(session_id: int, payload: ReissueSession,
++                             db: Session = Depends(get_db)):
++    """
++    Give this session a new access code; the old one stops working at once.
++
++    For a code that was shared or lost. Drafts, results and status stay on the
++    session — they hang off its id, not its code — and the browser hold is
++    cleared, because whoever holds the old code is who is being shut out.
++    """
++    from sqlalchemy import text
++    from services.session_tokens import unique_token
++    row = db.execute(text(
++        "SELECT id, batch_id, coder_name, token FROM practice_sessions WHERE id=:s"),
++        {"s": session_id}).fetchone()
++    if not row:
++        raise HTTPException(status_code=404, detail="Practice session not found")
++    token = unique_token(db, _gen_token, "practice_sessions", "token")
++    db.execute(text(
++        "UPDATE practice_sessions SET token=:t, active_device=NULL, last_seen_at=NULL "
++        "WHERE id=:s"), {"t": token, "s": session_id})
++    session_events.record(
++        db, "practicelab", row[1], "reissue", actor=payload.reissued_by,
++        session_id=row[0], person=row[2],
++        details=f"New access code issued; the old code {row[3]} no longer works. Work unchanged.")
++    db.commit()
++    return {"session_id": session_id, "old_token": row[3], "token": token}
++
++
+ # ── Trainer-facing: view one coder's submission ───────────────────────────────
+ 
+ @router.get("/practice-sessions/{session_id}/review")
+diff --git a/backend/services/assessment_late.py b/backend/services/assessment_late.py
+new file mode 100644
+index 0000000..7197852
+--- /dev/null
++++ b/backend/services/assessment_late.py
+@@ -0,0 +1,139 @@
++"""
++Adding someone to an assessment after its papers were generated.
++
++Generation is left exactly as it is. A late person's paper is drawn from the
++questions ALREADY on this assessment's papers rather than from the bank: the
++settings that built the assessment (mix, filters, difficulty) are not stored,
++so a fresh bank draw could produce a different kind of paper; and drawing from
++the issued papers means any key correction or void already applied to a
++question (services/assessment_rekey) comes with it, so the newcomer is graded
++exactly as everyone else is.
++
++The draw is random across all issued questions, the paper is the usual
++length, and the question order and options are re-shuffled — so it is no one
++colleague's paper, and a letter means nothing outside it, as on every paper.
++"""
++import copy
++import random
++from collections import Counter
++from datetime import datetime, timedelta, timezone
++from typing import Dict, List, Optional
++
++from fastapi import HTTPException
++from sqlalchemy.orm import Session
++
++from models import (
++    AssessmentQuestion, AssessmentSession, GeneratedAssessment,
++    GeneratedAssessmentStudent,
++)
++from services.assessment_question_summary import LETTERS, option_text, parse_paper
++from services.session_tokens import unique_token
++
++SESSION_EXPIRY_HOURS = 8
++
++
++def _identity(name: str, emp_id: Optional[str]) -> str:
++    """The rule generation uses: employee id, else the name ignoring case."""
++    return (emp_id or "").strip() or name.strip().casefold()
++
++
++def _reshuffle(q: dict, may_shuffle: bool, rng: random.Random) -> dict:
++    """The same question with its options in a new order and the key letters remapped."""
++    out = copy.deepcopy(q)
++    present = [L for L in LETTERS if option_text(q, L)]
++    if not may_shuffle or len(present) < 2:
++        return out
++    texts = [option_text(q, L) for L in present]
++    rng.shuffle(texts)
++    new = dict(zip(present, texts))
++    by_text = {t: L for L, t in new.items()}
++    for L in present:
++        out[f"option_{L.lower()}"] = new[L]
++    for field in ("correct_answer", "original_correct_answer"):
++        if q.get(field):
++            out[field] = by_text.get(option_text(q, q[field]), q[field])
++    return out
++
++
++def _issued(db: Session, assessment_id: int):
++    """Every question on this assessment's papers, the usual paper length, and shuffle rules."""
++    slots = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.assessment_id == assessment_id).all()
++    papers = [p for p in (parse_paper(s.questions_json) for s in slots) if p]
++    if not papers:
++        raise HTTPException(400, "This assessment has no papers to draw a late paper from.")
++    universe: Dict[str, dict] = {}
++    for paper in papers:
++        for q in paper:
++            if q.get("question_id"):
++                universe.setdefault(q["question_id"], q)
++    length = Counter(len(p) for p in papers).most_common(1)[0][0]
++    # Bank questions carry their shuffle setting in the bank; standalone ones on
++    # the paper itself (generation's _shuffle_options / standalone path).
++    bank = {q.question_id: bool(q.shuffle_options) for q in db.query(AssessmentQuestion).filter(
++        AssessmentQuestion.question_id.in_(list(universe))).all()}
++    return universe, length, bank
++
++
++def build_late_paper(universe: Dict[str, dict], length: int, bank: Dict[str, bool],
++                     rng: random.Random) -> List[dict]:
++    ids = rng.sample(sorted(universe), min(length, len(universe)))
++    out = []
++    for qid in ids:
++        q = universe[qid]
++        may = bank.get(qid, q.get("shuffle_options", True) is not False)
++        out.append(_reshuffle(q, may, rng))
++    rng.shuffle(out)
++    return out
++
++
++def add_people(db: Session, assessment_id: int, people: List[dict], *,
++               rng: Optional[random.Random] = None) -> dict:
++    """
++    Give each new person a paper and an Assessment ID. Someone already on the
++    assessment (same employee id, or same name without one) is skipped, not
++    duplicated — two rows for one person cannot be told apart in any report.
++    """
++    rng = rng or random.Random()
++    assessment = db.query(GeneratedAssessment).filter(GeneratedAssessment.id == assessment_id).first()
++    if not assessment:
++        raise HTTPException(404, "Assessment not found")
++    existing = db.query(AssessmentSession).filter(
++        AssessmentSession.assessment_id == assessment_id).all()
++    if not existing:
++        raise HTTPException(400, "This assessment has no sessions yet — issue codes the usual way first.")
++    taken = {_identity(s.coder_name, s.employee_id) for s in existing}
++    taken |= {s.coder_name.strip().casefold() for s in existing if not s.employee_id}
++    duration = Counter(s.duration_minutes for s in existing).most_common(1)[0][0]
++    expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_EXPIRY_HOURS)
++
++    from routers.assessment_pkg.sessions import _make_token
++    universe, length, bank = _issued(db, assessment_id)
++    added, skipped = [], []
++    for p in people:
++        name = (p.get("coder_name") or "").strip()
++        emp = (p.get("employee_id") or "").strip() or None
++        if not name:
++            continue
++        key = _identity(name, emp)
++        if key in taken or (not emp and name.casefold() in taken):
++            skipped.append(name)
++            continue
++        taken.add(key)
++        slot = GeneratedAssessmentStudent(assessment_id=assessment_id, student_label=name,
++                                          questions_json=build_late_paper(universe, length, bank, rng))
++        db.add(slot)
++        db.flush()
++        sess = AssessmentSession(
++            session_token=unique_token(db, _make_token, "assessment_sessions", "session_token"),
++            assessment_id=assessment_id, student_slot_id=slot.id,
++            coder_name=name, employee_id=emp, duration_minutes=duration,
++            expires_at=expires_at, status="pending")
++        db.add(sess)
++        db.flush()
++        added.append({"session_id": sess.id, "coder_name": name, "employee_id": emp,
++                      "session_token": sess.session_token,
++                      "questions": len(parse_paper(slot.questions_json))})
++    assessment.student_count = (assessment.student_count or 0) + len(added)
++    return {"added": added, "skipped_duplicates": skipped,
++            "duration_minutes": duration, "expires_at": expires_at.isoformat()}
+diff --git a/backend/services/session_events.py b/backend/services/session_events.py
+new file mode 100644
+index 0000000..4bc02b5
+--- /dev/null
++++ b/backend/services/session_events.py
+@@ -0,0 +1,45 @@
++"""
++Writing and reading the session management log (models.access.SessionEvent).
++
++Every trainer action that changes who can get into a session — releasing a
++browser, reissuing a code, adding someone late — goes through `record`, so
++the batch screen's activity list and its export read one source.
++"""
++from typing import List, Optional
++
++from sqlalchemy.orm import Session
++
++from models import SessionEvent
++
++MODULES = ("practicelab", "auditor", "assessment")
++
++
++def record(db: Session, module: str, batch_id: int, action: str, *,
++           actor: Optional[str] = None, session_id: Optional[int] = None,
++           person: Optional[str] = None, emp_id: Optional[str] = None,
++           details: Optional[str] = None,
++           window_id: Optional[int] = None) -> SessionEvent:
++    """Add one event to the session; the caller commits with its own change."""
++    assert module in MODULES, module
++    ev = SessionEvent(module=module, batch_id=batch_id, action=action,
++                      actor=((actor or "").strip() or "Trainer"),
++                      session_id=session_id, person=person,
++                      emp_id=(emp_id or None), details=details, window_id=window_id)
++    db.add(ev)
++    return ev
++
++
++def recent(db: Session, module: str, batch_id: int, *, limit: int = 50,
++           offset: int = 0) -> dict:
++    """A page of a batch's events, newest first, with the count of all of them."""
++    q = db.query(SessionEvent).filter(SessionEvent.module == module,
++                                      SessionEvent.batch_id == batch_id)
++    total = q.count()
++    rows: List[SessionEvent] = (q.order_by(SessionEvent.id.desc())
++                                .offset(offset).limit(limit).all())
++    return {"total": total, "events": [{
++        "id": e.id, "action": e.action, "actor": e.actor,
++        "session_id": e.session_id, "person": e.person, "emp_id": e.emp_id,
++        "details": e.details,
++        "at": e.created_at.isoformat() if e.created_at else None,
++    } for e in rows]}
+diff --git a/backend/services/session_tokens.py b/backend/services/session_tokens.py
+new file mode 100644
+index 0000000..8727912
+--- /dev/null
++++ b/backend/services/session_tokens.py
+@@ -0,0 +1,30 @@
++"""
++Reissuing a session's access code.
++
++A code is the whole credential, so a code that has been shared, posted in a
++chat or lost has to be replaceable without losing the work behind it. Reissue
++gives the session a NEW code in the module's own format and the old one stops
++working at once; everything else — answers, drafts, the clock, results — stays
++on the session, because they hang off the session id, not the code. The browser
++hold is cleared too, since whoever held the old code is exactly who is being
++shut out.
++
++Generation at batch creation is deliberately left alone: this is only the
++replacement path, and it checks uniqueness against the table before use.
++"""
++from typing import Callable
++
++from fastapi import HTTPException
++from sqlalchemy import text
++from sqlalchemy.orm import Session
++
++
++def unique_token(db: Session, make: Callable[[], str], table: str, column: str) -> str:
++    """A fresh code from `make` that no row of `table` already carries."""
++    for _ in range(20):
++        candidate = make()
++        hit = db.execute(text(f"SELECT 1 FROM {table} WHERE {column}=:t"),
++                         {"t": candidate}).fetchone()
++        if not hit:
++            return candidate
++    raise HTTPException(500, "Could not generate a unique access code. Please retry.")
+diff --git a/backend/tests/test_assessment_device_lock.py b/backend/tests/test_assessment_device_lock.py
+new file mode 100644
+index 0000000..37e4ec9
+--- /dev/null
++++ b/backend/tests/test_assessment_device_lock.py
+@@ -0,0 +1,77 @@
++"""
++One browser sits an assessment paper at a time, and a trainer can hand it back.
++
++Mirrors the PracticeLab and Auditor claim (services/session_claim): start,
++answer and submit all claim the paper; another browser is refused with 409
++until a trainer releases it; the release keeps the answers and the clock.
++"""
++from conftest import seed_question_pool
++
++from models import AssessmentResponse, AssessmentSession, SessionEvent
++
++
++def _one(client, db):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Lock", "batch_name": "W1",
++        "coders": [{"coder_name": "Ann", "employee_id": "E1"}],
++        "duration_minutes": 30, "total_questions": 5,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False,
++        "randomise": True,
++    }).json()
++    return gen["assessment_id"], gen["sessions"][0]["session_token"]
++
++
++def _answer(client, token, device, idx=0, qid="x"):
++    return client.post(f"/assessment/take/{token}/answer", json={
++        "question_index": idx, "question_id": qid, "selected_answer": "A", "device": device})
++
++
++def test_a_second_browser_is_refused_until_the_trainer_releases(client, db):
++    aid, token = _one(client, db)
++    start = client.post(f"/assessment/take/{token}/start", params={"device": "laptop"})
++    assert start.status_code == 200
++    qid = start.json()["questions"][0]["question_id"]
++    assert _answer(client, token, "laptop", qid=qid).status_code == 200
++
++    # The same code on another machine: refused at every step.
++    assert client.post(f"/assessment/take/{token}/start", params={"device": "phone"}).status_code == 409
++    assert _answer(client, token, "phone", qid=qid).status_code == 409
++    assert client.post(f"/assessment/take/{token}/submit",
++                       json={"auto_submitted": False, "device": "phone"}).status_code == 409
++
++    rows = client.get(f"/assessment/{aid}/sessions").json()["sessions"]
++    assert rows[0]["held"] is True
++
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first()
++    ends = sess.time_limit_ends_at
++    out = client.post(f"/assessment/sessions/{sess.id}/release", json={"released_by": "Tess"})
++    assert out.status_code == 200
++    db.expire_all()
++    assert client.get(f"/assessment/{aid}/sessions").json()["sessions"][0]["held"] is False
++
++    # The new browser carries on with the saved answer and the same clock.
++    again = client.post(f"/assessment/take/{token}/start", params={"device": "phone"})
++    assert again.status_code == 200
++    assert again.json()["saved_answers"] == {"0": "A"}
++    db.expire_all()
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first()
++    assert sess.time_limit_ends_at == ends
++    assert db.query(AssessmentResponse).filter(AssessmentResponse.session_id == sess.id).count() == 1
++
++    # ...and now the old one is the stranger.
++    assert _answer(client, token, "laptop", qid=qid).status_code == 409
++    log = db.query(SessionEvent).filter(SessionEvent.module == "assessment",
++                                        SessionEvent.batch_id == aid).all()
++    assert [(e.action, e.actor, e.person) for e in log] == [("release", "Tess", "Ann")]
++
++
++def test_an_old_page_that_sends_no_device_still_works(client, db):
++    _, token = _one(client, db)
++    assert client.post(f"/assessment/take/{token}/start").status_code == 200
++    assert client.post(f"/assessment/take/{token}/submit", json={"auto_submitted": False}).status_code == 200
++
++
++def test_release_of_an_unknown_session_is_404(client, db):
++    assert client.post("/assessment/sessions/999999/release", json={}).status_code == 404
+diff --git a/backend/tests/test_auditor_device_release.py b/backend/tests/test_auditor_device_release.py
+new file mode 100644
+index 0000000..cc0ca3c
+--- /dev/null
++++ b/backend/tests/test_auditor_device_release.py
+@@ -0,0 +1,45 @@
++"""
++Auditor sessions: the trainer can see a held session and release it, the
++release is logged, and only the holding browser may submit.
++"""
++from test_practice_submission_phase3a import _audit_batch, _audit_chart, _audit_work
++
++from models import SessionEvent
++
++
++def _held(client, db):
++    chart = _audit_chart(db, 61)
++    opened = _audit_batch(client, [chart.id], clean_share=0)
++    from models import AuditSession
++    sess = db.query(AuditSession).filter(AuditSession.id == opened["session_id"]).one()
++    r = client.get(f"/auditor/sessions/by-token/{sess.token}", params={"device": "old-browser"})
++    assert r.status_code == 200, r.text
++    return opened, sess.token
++
++
++def test_the_trainer_sees_the_hold_and_releases_it(client, db):
++    opened, token = _held(client, db)
++    assert client.get(f"/auditor/sessions/by-token/{token}",
++                      params={"device": "new-browser"}).status_code == 409
++    codes = client.get(f"/auditor/batches/{opened['batch_id']}").json()["tokens_by_cycle"]
++    row = next(c for cs in codes.values() for c in cs)
++    assert row["held"] is True
++
++    assert client.post(f"/auditor/sessions/{opened['session_id']}/release",
++                       json={"released_by": "Tess"}).status_code == 200
++    assert client.get(f"/auditor/sessions/by-token/{token}",
++                      params={"device": "new-browser"}).status_code == 200
++    ev = db.query(SessionEvent).filter(SessionEvent.module == "auditor",
++                                       SessionEvent.batch_id == opened["batch_id"]).all()
++    assert [(e.action, e.actor, e.person) for e in ev] == [("release", "Tess", "Auditor One")]
++
++
++def test_only_the_holding_browser_submits(client, db):
++    opened, _token = _held(client, db)
++    work = _audit_work(opened, {}, perfect=False)
++    r = client.post(f"/auditor/sessions/{opened['session_id']}/submit",
++                    json={**work, "device": "someone-else"})
++    assert r.status_code == 409, r.text
++    r = client.post(f"/auditor/sessions/{opened['session_id']}/submit",
++                    json={**work, "device": "old-browser"})
++    assert r.status_code == 200, r.text
+diff --git a/backend/tests/test_late_people.py b/backend/tests/test_late_people.py
+new file mode 100644
+index 0000000..f86312f
+--- /dev/null
++++ b/backend/tests/test_late_people.py
+@@ -0,0 +1,157 @@
++"""
++Adding someone late, in Auditor and Assessment (PracticeLab already could).
++Nobody else's code or paper changes; the newcomer sits the CURRENT cycle /
++the same assessment, and the batch log records it.
++"""
++from collections import Counter
++
++from conftest import seed_question_pool
++from models import (AuditAllocationCycle, AuditAssignment, AuditSession, GeneratedAssessmentStudent,
++                    SessionEvent)
++from test_practice_submission_phase3a import _audit_batch, _audit_chart
++
++
++# ── Auditor ─────────────────────────────────────────────────────────────────
++
++def test_a_late_auditor_joins_the_current_cycle(client, db):
++    charts = [_audit_chart(db, 80 + i) for i in range(3)]
++    opened = _audit_batch(client, [c.id for c in charts], clean_share=0)
++    bid = opened["batch_id"]
++    before = {s.id: s.token for s in db.query(AuditSession).filter_by(batch_id=bid)}
++
++    out = client.post(f"/auditor/batches/{bid}/auditors", json={
++        "auditors": [{"name": "Late Larry", "emp_id": "AUD-9"},
++                     {"name": "Auditor One", "emp_id": "AUD-1"}],   # already on roster
++        "added_by": "Tess"}).json()
++    assert [a["name"] for a in out["added"]] == ["Late Larry"]
++    assert out["skipped_duplicates"] == ["Auditor One"]
++    assert out["allocated"] and out["access_codes"][0]["auditor_name"] == "Late Larry"
++
++    # Same cycle, not a new one; nobody else's code moved.
++    assert db.query(AuditAllocationCycle).filter_by(batch_id=bid).count() == 1
++    db.expire_all()
++    after = {s.id: s.token for s in db.query(AuditSession).filter_by(batch_id=bid)}
++    assert all(after[k] == v for k, v in before.items()) and len(after) == len(before) + 1
++    larry = db.query(AuditSession).filter_by(batch_id=bid, auditor_name="Late Larry").one()
++    assert larry.cycle_id == db.query(AuditAllocationCycle).filter_by(batch_id=bid).one().id
++    assert db.query(AuditAssignment).filter_by(batch_id=bid, auditor_name="Late Larry").count() == 3
++
++    # Asking again does not issue a second code in the same cycle.
++    again = client.post(f"/auditor/batches/{bid}/run-allocation",
++                        json={"run_by": "Tess", "late_auditors": ["AUD-9"]})
++    assert again.status_code == 400
++    ev = db.query(SessionEvent).filter_by(module="auditor", batch_id=bid, action="add").all()
++    assert [(e.person, e.actor) for e in ev] == [("Late Larry", "Tess")]
++
++
++def test_a_late_auditor_gets_the_version_everyone_in_the_cycle_got(client, db):
++    """
++    Rotation serves versions[uses mod count] by the chart's cycle count. Joining
++    the current cycle late must see the count everyone in it saw — counting the
++    cycle itself would hand the newcomer the NEXT version.
++    """
++    from models import AuditKeySet
++    chart = _audit_chart(db, 90)
++    for code in ("I10", "E11.9"):   # each must be on the key: "Add" = the claim dropped it
++        db.add(AuditKeySet(chart_id=chart.id, name=f"Missed {code}", authored_by="QA",
++                           mutations=[{"section": "SDx", "action": "Add", "correct_value": code}]))
++    db.commit()
++    opened = _audit_batch(client, [chart.id], clean_share=0)
++    bid = opened["batch_id"]
++    client.post(f"/auditor/batches/{bid}/auditors", json={
++        "auditors": [{"name": "Late Lou", "emp_id": "AUD-8"}], "added_by": "Tess"})
++    rows = db.query(AuditAssignment).filter_by(batch_id=bid).all()
++    assert len(rows) == 2 and rows[0].set_id is not None
++    assert rows[0].set_id == rows[1].set_id
++
++
++def test_no_late_add_to_a_closed_batch(client, db):
++    charts = [_audit_chart(db, 95)]
++    opened = _audit_batch(client, [c.id for c in charts], clean_share=0)
++    from models import AuditBatch, BatchStatus
++    b = db.query(AuditBatch).get(opened["batch_id"]); b.status = BatchStatus.CLOSED; db.commit()
++    r = client.post(f"/auditor/batches/{b.id}/auditors", json={"auditors": [{"name": "X"}]})
++    assert r.status_code == 400
++
++
++# ── Assessment ──────────────────────────────────────────────────────────────
++
++def _gen(client, db, randomise=True):
++    seed_question_pool(db)
++    return client.post("/assessment/generate", json={
++        "assessment_name": "Late", "batch_name": "W1",
++        "coders": [{"coder_name": n, "employee_id": e} for n, e in (("Ann", "E1"), ("Ben", "E2"))],
++        "duration_minutes": 45, "total_questions": 6,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False,
++        "randomise": randomise,
++    }).json()
++
++
++def test_a_late_candidate_gets_a_paper_from_this_assessments_questions(client, db):
++    gen = _gen(client, db)
++    aid = gen["assessment_id"]
++    papers = [s.questions_json for s in db.query(GeneratedAssessmentStudent).filter_by(assessment_id=aid)]
++    issued = {q["question_id"] for p in papers for q in p}
++    before = {s["coder_name"]: s["session_token"] for s in gen["sessions"]}
++
++    out = client.post(f"/assessment/{aid}/sessions/add", json={
++        "coders": [{"coder_name": "Cat", "employee_id": "E3"},
++                   {"coder_name": "ann", "employee_id": "E1"}],   # same person as Ann
++        "added_by": "Tess"}).json()
++    assert [a["coder_name"] for a in out["added"]] == ["Cat"]
++    assert out["skipped_duplicates"] == ["ann"]
++    assert out["duration_minutes"] == 45 and out["added"][0]["questions"] == 6
++
++    rows = client.get(f"/assessment/{aid}/sessions").json()["sessions"]
++    assert {r["coder_name"]: r["session_token"] for r in rows if r["coder_name"] != "Cat"} == before
++    cat_tok = out["added"][0]["session_token"]
++    start = client.post(f"/assessment/take/{cat_tok}/start", params={"device": "d"})
++    assert start.status_code == 200
++    qs = start.json()["questions"]
++    assert len(qs) == 6 and {q["question_id"] for q in qs} <= issued
++    assert all("correct_answer" not in q for q in qs)
++
++
++def test_a_late_paper_keeps_a_corrected_key_and_a_void(client, db):
++    """Graded the way everyone else is: a rekey or void already applied comes with it."""
++    gen = _gen(client, db, randomise=False)   # every paper carries every question
++    aid = gen["assessment_id"]
++    papers = [s.questions_json for s in db.query(GeneratedAssessmentStudent).filter_by(assessment_id=aid)]
++    q0 = papers[0][0]
++    wrong = next(q0[f"option_{l}"] for l in "abcd"
++                 if q0.get(f"option_{l}") and l.upper() != q0["correct_answer"])
++    r = client.post(f"/assessment/{aid}/question/{q0['question_id']}/change",
++                    params={"passphrase": "test-passphrase"},
++                    json={"action": "rekey", "reason": "Key was wrong", "trainer_name": "T",
++                          "correct_text": wrong})
++    assert r.status_code == 200, r.text
++    q1 = papers[0][1]
++    client.post(f"/assessment/{aid}/question/{q1['question_id']}/change",
++                params={"passphrase": "test-passphrase"},
++                json={"action": "void", "reason": "Ambiguous", "trainer_name": "T"})
++
++    out = client.post(f"/assessment/{aid}/sessions/add",
++                      json={"coders": [{"coder_name": "Cat"}]}).json()
++    db.expire_all()
++    slot = db.query(GeneratedAssessmentStudent).filter_by(
++        assessment_id=aid, student_label="Cat").one()
++    mine = {q["question_id"]: q for q in slot.questions_json}
++    k = mine[q0["question_id"]]
++    assert k[f"option_{k['correct_answer'].lower()}"] == wrong
++    assert k[f"option_{k['original_correct_answer'].lower()}"] == q0[f"option_{q0['correct_answer'].lower()}"]
++    assert mine[q1["question_id"]].get("voided")
++
++
++def test_late_papers_are_not_a_copy_of_one_colleagues(client, db):
++    gen = _gen(client, db)
++    aid = gen["assessment_id"]
++    out = client.post(f"/assessment/{aid}/sessions/add", json={
++        "coders": [{"coder_name": f"L{i}"} for i in range(20)]}).json()
++    assert len(out["added"]) == 20
++    db.expire_all()
++    orders = Counter(tuple(q["question_id"] for q in s.questions_json) for s in
++                     db.query(GeneratedAssessmentStudent).filter(
++                         GeneratedAssessmentStudent.assessment_id == aid,
++                         GeneratedAssessmentStudent.student_label.like("L%")))
++    assert len(orders) > 1
+diff --git a/backend/tests/test_session_device_claim.py b/backend/tests/test_session_device_claim.py
+index 821797a..025eaa4 100644
+--- a/backend/tests/test_session_device_claim.py
++++ b/backend/tests/test_session_device_claim.py
+@@ -217,3 +217,22 @@ class TestReleasingAHeldSession:
+         rows = client.get("/practicelab/practice-sessions/batch/%d" % batch_id).json()["sessions"]
+         assert rows[0]["held"] is True
+         assert rows[0]["held_minutes_ago"] >= 0
++
++    def test_a_second_browser_cannot_submit_the_session(self, client, db):
++        """
++        Opening was claimed but submitting was not, so a second browser that
++        knew the session id could still post the submit. It is refused now.
++        """
++        _b, _c, sid = self._held(client, db)
++        r = client.post("/practicelab/practice-sessions/%d/submit" % sid,
++                        json={"entries": [], "device": "someone-else"})
++        assert r.status_code == 409, r.text
++
++    def test_release_is_written_to_the_batch_log(self, client, db):
++        from models import SessionEvent
++        batch_id, _c, sid = self._held(client, db)
++        client.post("/practicelab/practice-sessions/%d/release" % sid, json={"released_by": "Tess"})
++        ev = db.query(SessionEvent).filter(SessionEvent.module == "practicelab",
++                                           SessionEvent.batch_id == batch_id).all()
++        assert [(e.action, e.actor, e.person, e.session_id) for e in ev] == [
++            ("release", "Tess", "Asha", sid)]
+diff --git a/backend/tests/test_session_reissue.py b/backend/tests/test_session_reissue.py
+new file mode 100644
+index 0000000..8d67139
+--- /dev/null
++++ b/backend/tests/test_session_reissue.py
+@@ -0,0 +1,112 @@
++"""
++Reissuing an access code, in all three modules: the new code opens the same
++session with its work, the old code is dead, the hold is cleared, and the
++batch log records it.
++"""
++import json
++
++from sqlalchemy import text
++
++from conftest import seed_question_pool
++from models import AssessmentSession, AuditSession, SessionEvent
++from test_practice_submission_phase3a import _audit_batch, _audit_chart
++
++
++def test_practicelab_reissue(client, db):
++    from models import Batch, BatchStatus, Chart, ChartStatus, Difficulty, Specialty
++    c = Chart(chart_number="IP901", specialty=Specialty.IP_DRG, category="C",
++              difficulty=Difficulty.INTERMEDIATE, status=ChartStatus.ACTIVE, uploaded_by="t")
++    b = Batch(name="Re", specialty=Specialty.IP_DRG, status=BatchStatus.OPEN,
++              created_by="t", charts_per_coder=1, is_direct_assignment=False,
++              use_weighted=True, use_dpo=False, force_closed=False)
++    db.add_all([c, b]); db.commit()
++    db.execute(text("""INSERT INTO practice_sessions
++        (batch_id, coder_name, specialty, token, chart_ids, status)
++        VALUES (:b,'Asha','IP-DRG','PRC-OLDC1234',:ci,'in_progress')"""),
++        {"b": b.id, "ci": json.dumps([c.id])})
++    db.commit()
++    sid = client.get("/practicelab/practice-sessions/by-token/PRC-OLDC1234",
++                     params={"device": "leaked"}).json()["session_id"]
++    client.post(f"/practicelab/practice-sessions/{sid}/save-draft", json={
++        "device": "leaked", "entries": [{"chart_id": c.id, "pdx_code": "J18.9", "pdx_poa": "Y",
++                                          "sdx": [], "pcs": [], "cpt": []}]})
++
++    out = client.post(f"/practicelab/practice-sessions/{sid}/reissue", json={"reissued_by": "Tess"}).json()
++    assert out["old_token"] == "PRC-OLDC1234" and out["token"].startswith("PRC-") and out["token"] != out["old_token"]
++    assert client.get("/practicelab/practice-sessions/by-token/PRC-OLDC1234").status_code == 404
++    # A new browser gets straight in: the hold went with the old code.
++    r = client.get(f"/practicelab/practice-sessions/by-token/{out['token']}", params={"device": "hers"})
++    assert r.status_code == 200 and r.json()["session_id"] == sid
++    draft = db.execute(text("SELECT pdx_code FROM practice_chart_drafts WHERE session_id=:s"),
++                       {"s": sid}).fetchone()
++    assert draft[0] == "J18.9"
++    ev = db.query(SessionEvent).filter_by(module="practicelab", batch_id=b.id).all()
++    assert [(e.action, e.actor, e.person) for e in ev] == [("reissue", "Tess", "Asha")]
++    assert "PRC-OLDC1234" in ev[0].details
++
++
++def test_auditor_reissue(client, db):
++    chart = _audit_chart(db, 71)
++    opened = _audit_batch(client, [chart.id], clean_share=0)
++    sess = db.query(AuditSession).filter(AuditSession.id == opened["session_id"]).one()
++    old = sess.token
++    client.get(f"/auditor/sessions/by-token/{old}", params={"device": "leaked"})
++    out = client.post(f"/auditor/sessions/{sess.id}/reissue", json={"reissued_by": "Tess"}).json()
++    assert out["token"].startswith("AUD-") and out["token"] != old
++    assert client.get(f"/auditor/sessions/by-token/{old}").status_code == 404
++    r = client.get(f"/auditor/sessions/by-token/{out['token']}", params={"device": "hers"})
++    assert r.status_code == 200 and r.json()["session_id"] == sess.id
++    codes = client.get(f"/auditor/batches/{opened['batch_id']}").json()["tokens_by_cycle"]
++    assert [c["token"] for cs in codes.values() for c in cs] == [out["token"]]
++    assert db.query(SessionEvent).filter_by(module="auditor", action="reissue").count() == 1
++
++
++def test_assessment_reissue_keeps_answers_and_the_clock(client, db):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Re", "batch_name": "W1",
++        "coders": [{"coder_name": "Ann", "employee_id": "E1"}],
++        "duration_minutes": 30, "total_questions": 5,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False, "randomise": True,
++    }).json()
++    old = gen["sessions"][0]["session_token"]
++    st = client.post(f"/assessment/take/{old}/start", params={"device": "leaked"}).json()
++    client.post(f"/assessment/take/{old}/answer", json={
++        "question_index": 0, "question_id": st["questions"][0]["question_id"],
++        "selected_answer": "B", "device": "leaked"})
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == old).one()
++    ends, expires = sess.time_limit_ends_at, sess.expires_at
++
++    out = client.post(f"/assessment/sessions/{sess.id}/reissue", json={"reissued_by": "Tess"}).json()
++    assert out["token"].startswith("ASM-") and out["token"] != old
++    assert client.get(f"/assessment/take/{old}").status_code == 404
++    again = client.post(f"/assessment/take/{out['token']}/start", params={"device": "hers"})
++    assert again.status_code == 200 and again.json()["saved_answers"] == {"0": "B"}
++    db.expire_all()
++    sess = db.query(AssessmentSession).filter(AssessmentSession.id == sess.id).one()
++    assert sess.time_limit_ends_at == ends and sess.expires_at == expires
++    assert db.query(SessionEvent).filter_by(module="assessment", batch_id=gen["assessment_id"],
++                                            action="reissue").count() == 1
++
++
++def test_reissue_of_a_missing_session_is_404(client, db):
++    for url in ("/practicelab/practice-sessions/999999/reissue",
++                "/auditor/sessions/999999/reissue", "/assessment/sessions/999999/reissue"):
++        assert client.post(url, json={}).status_code == 404, url
++
++
++def test_the_activity_list_pages_and_counts_the_whole_batch(client, db):
++    """Counted in SQL over the whole batch, not the loaded page."""
++    from services import session_events
++    for i in range(30):
++        session_events.record(db, "auditor", 4242, "release", actor="T", person=f"P{i}")
++    session_events.record(db, "auditor", 9999, "release", actor="T", person="other batch")
++    db.commit()
++    first = client.get("/auditor/batches/4242/session-events", params={"limit": 20}).json()
++    assert first["total"] == 30 and len(first["events"]) == 20
++    assert first["events"][0]["person"] == "P29"          # newest first
++    rest = client.get("/auditor/batches/4242/session-events", params={"limit": 20, "offset": 20}).json()
++    assert len(rest["events"]) == 10
++    for url in ("/practicelab/batches/4242/session-events", "/assessment/4242/session-events"):
++        assert client.get(url).json()["total"] == 0, url
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 6055584..5d8eea0 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -3,6 +3,7 @@ import api from './client'
+ import { adminAuth } from './adminAuth'
+ import { getPassphrase, rememberPassphrase } from './assessmentAuth'
+ import { downloadFile } from './download'
++import { deviceId } from '../hooks/useDeviceId'
+ 
+ export interface AssessmentQuestionStat {
+   specialty: string
+@@ -316,19 +317,41 @@ export interface SessionRow {
+   auto_submitted: boolean
+   /** A trainer has corrected at least one answer on this session. */
+   corrected: boolean
++  /** A browser is holding this paper now; released by the trainer if it is the wrong one. */
++  held?: boolean
++  held_minutes_ago?: number | null
+   score_pct: number | null
+   correct_count: number | null
+   total_questions: number | null
+   time_taken_seconds: number | null
+ }
+ 
++/** Let go of the browser holding a paper. Answers and the clock are untouched. */
++export async function releaseAssessmentSession(sessionId: number, releasedBy: string) {
++  const { data } = await api.post(`/assessment/sessions/${sessionId}/release`, { released_by: releasedBy })
++  return data
++}
++
++/** Add candidates who were missed: each gets a paper drawn from this assessment's questions and an ID. */
++export async function addLateCandidates(assessmentId: number, coders: { coder_name: string; employee_id?: string }[], addedBy: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/sessions/add`, { coders, added_by: addedBy })
++  return data as { added: { session_id: number; coder_name: string; session_token: string; questions: number }[];
++                   skipped_duplicates: string[]; duration_minutes: number }
++}
++
++/** Replace a paper's Assessment ID; the old one stops working, answers and clock stay. */
++export async function reissueAssessmentSession(sessionId: number, reissuedBy: string) {
++  const { data } = await api.post(`/assessment/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
++  return data as { session_id: number; old_token: string; token: string }
++}
++
+ export async function getSessionInfo(token: string) {
+   const { data } = await api.get(`/assessment/take/${token}`)
+   return data
+ }
+ 
+ export async function startSession(token: string) {
+-  const { data } = await api.post(`/assessment/take/${token}/start`)
++  const { data } = await api.post(`/assessment/take/${token}/start`, null, { params: { device: deviceId() } })
+   return data
+ }
+ 
+@@ -337,12 +360,13 @@ export async function saveAnswer(token: string, questionIndex: number, questionI
+     question_index: questionIndex,
+     question_id: questionId,
+     selected_answer: selectedAnswer,
++    device: deviceId(),
+   })
+   return data
+ }
+ 
+ export async function submitSession(token: string, autoSubmitted = false) {
+-  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted })
++  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted, device: deviceId() })
+   return data
+ }
+ 
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index e926bf1..4a0fe56 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -165,6 +165,25 @@ export type ChartWork = {
+ 
+ // ── auditor-facing ───────────────────────────────────────────────────────────
+ 
++/** Trainer: let go of the browser holding an auditor's session. Drafts are untouched. */
++export async function releaseAuditSession(sessionId: number, releasedBy: string) {
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/release`, { released_by: releasedBy })
++  return data
++}
++
++/** Trainer: add auditors who were missed; with allocate, they join the current cycle with a code. */
++export async function addAuditorsToBatch(batchId: number, auditors: { name: string; emp_id: string }[], addedBy: string) {
++  const { data } = await api.post(`/auditor/batches/${batchId}/auditors`, { auditors, added_by: addedBy, allocate: true })
++  return data as { added: { name: string; emp_id: string | null }[]; skipped_duplicates: string[];
++                   access_codes: { auditor_name: string; token: string; charts: number }[]; allocated: boolean }
++}
++
++/** Trainer: replace an auditor's access code; the old one stops working, the work stays. */
++export async function reissueAuditSession(sessionId: number, reissuedBy: string) {
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
++  return data as { session_id: number; old_token: string; token: string }
++}
++
+ export async function openAuditSession(token: string): Promise<AuditSessionData> {
+   const { data } = await api.get(`/auditor/sessions/by-token/${token}`, { params: { device: deviceId() } })
+   return data
+@@ -176,7 +195,7 @@ export async function saveAuditDraft(sessionId: number, charts: ChartWork[]) {
+ }
+ 
+ export async function submitAuditSession(sessionId: number, charts: ChartWork[]) {
+-  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts })
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts, device: deviceId() })
+   return data as {
+     submitted: boolean
+     show_results: boolean
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 47483a3..c6ad350 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -147,7 +147,9 @@ export async function addBatchNote(batchId: number, text: string, author: string
+ }
+ 
+ export async function addCodersToBatch(batchId: number, coders: { name: string; emp_id: string }[]) {
+-  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, { coders })
++  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, {
++    coders, added_by: localStorage.getItem("trainer_name")?.trim() || "",
++  })
+   return data as { added: string[]; skipped_duplicates: string[] }
+ }
+ 
+diff --git a/frontend/src/components/AddLatePerson.tsx b/frontend/src/components/AddLatePerson.tsx
+new file mode 100644
+index 0000000..cd4393f
+--- /dev/null
++++ b/frontend/src/components/AddLatePerson.tsx
+@@ -0,0 +1,52 @@
++import { useState } from 'react'
++import { UserPlus } from 'lucide-react'
++
++/**
++ * One person missed when the batch was set up: a name, an employee ID, Add.
++ * The screen that uses it decides what "add" does (an auditor joins the
++ * current cycle; an assessment candidate gets a paper) and reports the code.
++ */
++export function AddLatePerson({ what, onAdd, disabled, disabledReason }: {
++  what: string
++  onAdd: (name: string, empId: string) => Promise<boolean>
++  disabled?: boolean
++  disabledReason?: string
++}) {
++  const [open, setOpen] = useState(false)
++  const [name, setName] = useState('')
++  const [emp, setEmp] = useState('')
++  const [busy, setBusy] = useState(false)
++  const input = { padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12 }
++
++  if (!open) {
++    return (
++      <button onClick={() => setOpen(true)} disabled={disabled} title={disabled ? disabledReason : undefined}
++        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: 'none', border: '1px solid #e5e7eb',
++                 borderRadius: 7, padding: '4px 10px', fontSize: 12, fontWeight: 600, color: '#4f46e5',
++                 cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 }}>
++        <UserPlus size={13} /> Add {what}
++      </button>
++    )
++  }
++  async function submit() {
++    if (!name.trim()) return
++    setBusy(true)
++    try {
++      if (await onAdd(name.trim(), emp.trim())) { setName(''); setEmp(''); setOpen(false) }
++    } finally { setBusy(false) }
++  }
++  return (
++    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++      <input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="Name" style={{ ...input, width: 150 }} />
++      <input value={emp} onChange={e => setEmp(e.target.value)} placeholder="Employee ID"
++        onKeyDown={e => { if (e.key === 'Enter') submit() }} style={{ ...input, width: 110 }} />
++      <button onClick={submit} disabled={busy || !name.trim()}
++        style={{ padding: '6px 12px', borderRadius: 7, border: 'none', fontSize: 12, fontWeight: 700,
++                 background: name.trim() ? '#4f46e5' : '#e5e7eb', color: name.trim() ? '#fff' : '#9ca3af',
++                 cursor: name.trim() ? 'pointer' : 'not-allowed' }}>
++        {busy ? 'Adding…' : 'Add'}
++      </button>
++      <button onClick={() => setOpen(false)} style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', fontSize: 12 }}>Cancel</button>
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+new file mode 100644
+index 0000000..cb7fd5a
+--- /dev/null
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -0,0 +1,76 @@
++import { useCallback, useEffect, useState } from 'react'
++import { History } from 'lucide-react'
++import api from '../api/client'
++
++/**
++ * Everything done to a batch's access: devices released, codes reissued,
++ * and people added late.
++ * Newest first, paged from the server and scrolling inside its own height,
++ * because on a batch of hundreds this list is long.
++ */
++export interface SessionEventRow {
++  id: number; action: string; actor: string | null; person: string | null
++  emp_id: string | null; details: string | null; at: string | null
++}
++
++const LABEL: Record<string, { text: string; colour: string }> = {
++  release: { text: 'Device released', colour: '#c2410c' },
++  reissue: { text: 'New code', colour: '#4f46e5' },
++  add: { text: 'Added late', colour: '#059669' },
++}
++
++const PAGE = 20
++
++export function SessionActivity({ url, reloadKey }: { url: string; reloadKey?: unknown }) {
++  const [open, setOpen] = useState(false)
++  const [rows, setRows] = useState<SessionEventRow[]>([])
++  const [total, setTotal] = useState(0)
++
++  const load = useCallback(async (offset: number) => {
++    const { data } = await api.get(url, { params: { limit: PAGE, offset } })
++    setTotal(data.total)
++    setRows(prev => offset === 0 ? data.events : [...prev, ...data.events])
++  }, [url])
++
++  // The count is shown closed, so it loads once; the rows load when opened.
++  useEffect(() => { load(0).catch(() => {}) }, [load, reloadKey])
++
++  if (total === 0) return null
++  return (
++    <div style={{ marginTop: 10 }}>
++      <button onClick={() => setOpen(o => !o)}
++        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: 'none', border: 'none',
++                 cursor: 'pointer', color: '#6b7280', fontSize: 12, fontWeight: 600, padding: 0 }}>
++        <History size={13} /> {open ? 'Hide' : 'Show'} access activity ({total})
++      </button>
++      {open && (
++        <div style={{ marginTop: 8, maxHeight: 280, overflowY: 'auto', border: '1px solid #f3f4f6', borderRadius: 8 }}>
++          {rows.map(r => {
++            const l = LABEL[r.action] || { text: r.action, colour: '#374151' }
++            return (
++              <div key={r.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '6px 10px',
++                                       borderBottom: '1px solid #f9fafb', fontSize: 12 }}>
++                <span style={{ width: 150, flexShrink: 0, color: '#9ca3af', whiteSpace: 'nowrap' }}>
++                  {r.at ? new Date(r.at).toLocaleString() : ''}
++                </span>
++                <span style={{ width: 110, flexShrink: 0, fontWeight: 700, color: l.colour }}>{l.text}</span>
++                <span style={{ flex: 1, minWidth: 0, color: '#374151' }}>
++                  <strong>{r.person || '—'}</strong>{r.emp_id ? ` · ${r.emp_id}` : ''}
++                  {r.details && <span style={{ color: '#6b7280' }}> — {r.details}</span>}
++                </span>
++                <span style={{ flexShrink: 0, color: '#9ca3af' }}>{r.actor}</span>
++              </div>
++            )
++          })}
++          {rows.length < total && (
++            <button onClick={() => load(rows.length)}
++              style={{ width: '100%', padding: 8, background: '#f9fafb', border: 'none', cursor: 'pointer',
++                       fontSize: 12, color: '#4f46e5', fontWeight: 600 }}>
++              Show more ({total - rows.length} older)
++            </button>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index 0b71712..a84455d 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -466,6 +466,7 @@ export function PracticeSession() {
+     try {
+       const res = await api.post(`/practicelab/practice-sessions/${session.session_id}/submit`, {
+         entries: Object.values(entries),
++        device: deviceId(),
+       })
+       setSubmitResult(res.data)
+       setView('submitted')
+diff --git a/frontend/src/pages/TakeAssessmentSession.tsx b/frontend/src/pages/TakeAssessmentSession.tsx
+index 5019f3b..5f3a28f 100644
+--- a/frontend/src/pages/TakeAssessmentSession.tsx
++++ b/frontend/src/pages/TakeAssessmentSession.tsx
+@@ -130,7 +130,14 @@ export function TakeAssessmentSession() {
+     saveQueueRef.current[idx] = setTimeout(() => {
+       const q = questions[idx]
+       if (!q) return
+-      saveAnswer(token!, idx, q.question_id, letter).catch(() => {
++      saveAnswer(token!, idx, q.question_id, letter).catch((e: any) => {
++        // 409: another browser has taken this paper. Saying "check your
++        // connection" would have the coder keep answering into nothing.
++        if (e?.response?.status === 409) {
++          setErrorMsg(e.response.data?.detail || 'This paper is open on another device.')
++          setScreen('error')
++          return
++        }
+         toast.error('Auto-save failed — check your connection', { id: 'save-err' })
+       })
+     }, 1200)
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index ce0f262..ea5d9d2 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -1,10 +1,10 @@
+ import { useEffect, useState } from 'react'
+-import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle } from 'lucide-react'
++import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle, Unlock } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import {
+   listAssessmentHistory,
+   listAssessmentSessions, deleteAssessmentSessions,
+-  overrideAssessmentAnswer,
++  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, addLateCandidates,
+   downloadAssessmentResponsesXlsx,
+   exportAssessmentPDF, exportAnswerKey,
+   SessionRow,
+@@ -15,6 +15,8 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ 
+ /** Whoever is signed in on this browser, for the audit trail. */
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
++import { AddLatePerson } from '../../components/AddLatePerson'
++import { SessionActivity } from '../../components/SessionActivity'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+ 
+ const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
+@@ -248,6 +250,48 @@ export function SessionsView() {
+     } finally { setSaving(false) }
+   }
+ 
++  async function releaseDevice(row: SessionRow) {
++    if (!window.confirm(`Release the browser holding ${row.coder_name}'s paper?\n\n` +
++      'Their answers and remaining time are kept; they can carry on from another browser. ' +
++      'Do this only when they have asked — it is also how a second machine would get in.')) return
++    try {
++      await releaseAssessmentSession(row.session_id, trainerName())
++      toast.success(`Released — ${row.coder_name} can open the paper again`)
++      if (selectedId) loadSessions(selectedId as number)
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not release the session'))
++    }
++  }
++
++  async function addLate(name: string, empId: string): Promise<boolean> {
++    if (!selectedId) return false
++    try {
++      const out = await addLateCandidates(selectedId as number, [{ coder_name: name, employee_id: empId || undefined }], trainerName())
++      if (!out.added.length) { toast.error(`${name} is already on this assessment`); return false }
++      const a = out.added[0]
++      toast.success(`${name} added — Assessment ID ${a.session_token} (${a.questions} questions, ${out.duration_minutes} min)`, { duration: 8000 })
++      loadSessions(selectedId as number)
++      return true
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not add the candidate'))
++      return false
++    }
++  }
++
++  async function reissueCode(row: SessionRow) {
++    if (!window.confirm(`Issue ${row.coder_name} a new Assessment ID?\n\n` +
++      'The current ID stops working immediately. Their answers, remaining time and any result are kept. ' +
++      'The start window is not extended. Give them the new ID.')) return
++    try {
++      const out = await reissueAssessmentSession(row.session_id, trainerName())
++      navigator.clipboard?.writeText(out.token).catch(() => {})
++      toast.success(`New ID for ${row.coder_name}: ${out.token} (copied)`, { duration: 8000 })
++      if (selectedId) loadSessions(selectedId as number)
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not reissue the ID'))
++    }
++  }
++
+   function copyToken(token: string) {
+     navigator.clipboard.writeText(token)
+     toast.success('Assessment ID copied')
+@@ -288,6 +332,7 @@ export function SessionsView() {
+               </button>
+               {hasSessions && (
+                 <>
++                  <AddLatePerson what="candidate" onAdd={addLate} />
+                   <button style={s.btnOutline} onClick={copyPendingTokens}
+                     title="Copy only the ids for coders who have not sat it yet">
+                     <Copy size={13} /> Copy Pending IDs
+@@ -378,7 +423,7 @@ export function SessionsView() {
+             <table style={s.table}>
+               <thead>
+                 <tr style={s.thead}>
+-                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Review'].map(h => (
++                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Actions'].map(h => (
+                     <th key={h} style={s.th}>{h}</th>
+                   ))}
+                 </tr>
+@@ -395,7 +440,7 @@ export function SessionsView() {
+                       <td style={{ ...s.td, fontSize: 12, color: '#6b7280' }}>{row.employee_id || '—'}</td>
+                       <td style={s.td}>
+                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+-                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4 }}>
++                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4, whiteSpace: 'nowrap' }}>
+                             {row.session_token}
+                           </code>
+                           <button
+@@ -405,6 +450,13 @@ export function SessionsView() {
+                           >
+                             <Copy size={12} />
+                           </button>
++                          <button
++                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280', padding: 2 }}
++                            onClick={() => reissueCode(row)}
++                            title="Issue a new Assessment ID — the old one stops working; answers are kept"
++                          >
++                            <RefreshCw size={12} />
++                          </button>
+                         </div>
+                       </td>
+                       <td style={s.td}>
+@@ -458,6 +510,14 @@ export function SessionsView() {
+                           >
+                             <Eye size={12} /> Review
+                           </button>
++                        ) : row.held ? (
++                          <button
++                            title={`Held by a browser, active ${row.held_minutes_ago ?? 0} min ago`}
++                            style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 10px', background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa', borderRadius: 7, cursor: 'pointer', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' as const }}
++                            onClick={() => releaseDevice(row)}
++                          >
++                            <Unlock size={12} /> Release device
++                          </button>
+                         ) : (
+                           <span style={{ color: '#d1d5db', fontSize: 11 }}>—</span>
+                         )}
+@@ -471,6 +531,7 @@ export function SessionsView() {
+           {sessionTotal > SESSION_PAGE_SIZE && (
+             <Pager page={sessionPage} total={sessionTotal} pageSize={SESSION_PAGE_SIZE} onPage={setSessionPage} />
+           )}
++          {selectedId && <SessionActivity url={`/assessment/${selectedId}/session-events`} reloadKey={sessions} />}
+ 
+           <div style={{ fontSize: 12, color: '#9ca3af', display: 'flex', alignItems: 'center', gap: 6 }}>
+             <AlertCircle size={12} />
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index 411116a..1f1599d 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -3,19 +3,21 @@ import toast from 'react-hot-toast'
+ import {
+   AlertTriangle, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Copy,
+   Download, Eye, FileSearch, FileText, Loader, Plus, RefreshCw, Search, Shuffle, Square,
+-  Upload, X,
++  Unlock, Upload, X,
+ } from 'lucide-react'
+ import { AuditReview } from './AuditReview'
+ import {
+   closeAuditBatch, createAuditBatch, forceCloseAuditBatch, getAuditableCharts, getAuditBatch,
+   getAuditPlantings,
+   downloadAuditBatchReportPdf, downloadAuditBatchResults, listAuditBatches, regenerateAssignment,
+-  reopenAuditBatch, runAuditAllocation,
++  addAuditorsToBatch, releaseAuditSession, reissueAuditSession, reopenAuditBatch, runAuditAllocation,
+ } from '../../api/auditorApi'
+ import {
+   downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
+ } from '../../api'
+ import { CoderPicker } from '../../components/CoderPicker'
++import { AddLatePerson } from '../../components/AddLatePerson'
++import { SessionActivity } from '../../components/SessionActivity'
+ import { DIFFICULTIES } from '../practicelab/shared'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+@@ -758,6 +760,9 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+   const [chartSearch, setChartSearch] = useState('')
+   const [chartCat, setChartCat] = useState('')
+   const [chartDiff, setChartDiff] = useState('')
++  // The code list grows with the batch: past a dozen it gets a search, and it
++  // always scrolls inside its own height rather than lengthening the page.
++  const [codeSearch, setCodeSearch] = useState('')
+   const [searching, setSearching] = useState(false)
+   const [confirmingClose, setConfirmingClose] = useState(false)
+   const [closing, setClosing] = useState(false)
+@@ -910,6 +915,54 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+     toast.success('Copied')
+   }
+ 
++  async function releaseDevice(c: any) {
++    if (!window.confirm(`Release the browser holding ${c.auditor_name}'s session?\n\n` +
++      'Their drafts are kept; they can carry on from another browser. ' +
++      'Do this only when they have asked — it is also how a second machine would get in.')) return
++    try {
++      await releaseAuditSession(c.session_id, trainer)
++      toast.success(`Released — ${c.auditor_name} can open the session again`)
++      load()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not release the session')
++    }
++  }
++
++  async function addLate(name: string, empId: string): Promise<boolean> {
++    try {
++      const out = await addAuditorsToBatch(batchId, [{ name, emp_id: empId }], trainer)
++      if (out.skipped_duplicates.length) {
++        toast.error(`${name} is already on this batch`)
++        return false
++      }
++      const code = out.access_codes[0]
++      toast.success(code ? `${name} added to the current cycle — code ${code.token}` : `${name} added to the roster`,
++        { duration: 8000 })
++      load()
++      return true
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not add the auditor')
++      return false
++    }
++  }
++
++  async function reissueCode(c: any) {
++    if (!window.confirm(`Issue ${c.auditor_name} a new access code?\n\n` +
++      'The current code stops working immediately. Their drafts and results are kept. Give them the new code.')) return
++    try {
++      const out = await reissueAuditSession(c.session_id, trainer)
++      navigator.clipboard?.writeText(out.token).catch(() => {})
++      toast.success(`New code for ${c.auditor_name}: ${out.token} (copied)`, { duration: 8000 })
++      load()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
++    }
++  }
++
++  const codeNeedle = codeSearch.trim().toLowerCase()
++  const codeMatch = (c: any) => !codeNeedle ||
++    `${c.auditor_name} ${c.emp_id || ''} ${c.token}`.toLowerCase().includes(codeNeedle)
++
+   function copyAllAccessCodes() {
+     const text = codes.map(c =>
+       `${c.auditor_name}${c.emp_id ? ` (${c.emp_id})` : ''}\t${c.token}`).join('\n')
+@@ -1208,15 +1261,31 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+ 
+       {codes.length > 0 && (
+         <Panel title="Access code distribution"
+-          right={<button style={s.linkBtn} onClick={copyAllAccessCodes}>
+-            <Copy size={13} /> Copy all
+-          </button>}>
++          right={<div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
++            <AddLatePerson what="auditor" onAdd={addLate} disabled={batch.status !== 'Open'}
++              disabledReason="Reopen the batch to add an auditor" />
++            <button style={s.linkBtn} onClick={copyAllAccessCodes}>
++              <Copy size={13} /> Copy all
++            </button>
++          </div>}>
+           <div style={s.note}>
+             Access codes are grouped by allocation cycle. Emp ID is shown here so
+             same-name auditors can be distributed and tracked without ambiguity.
+           </div>
+-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
+-            {cycleEntries.map(([cycleId, cycleCodes]) => (
++          {codes.length > 12 && (
++            <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
++              <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />
++              <input value={codeSearch} onChange={e => setCodeSearch(e.target.value)}
++                placeholder={`Find an auditor among ${codes.length}`}
++                style={{ ...s.input, paddingLeft: 28, width: '100%', boxSizing: 'border-box' as const }} />
++            </div>
++          )}
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10,
++                        maxHeight: 460, overflowY: 'auto' as const }}>
++            {cycleEntries.map(([cycleId, allCycleCodes]) => {
++              const cycleCodes = (allCycleCodes as any[]).filter(codeMatch)
++              if (codeNeedle && cycleCodes.length === 0) return null
++              return (
+               <div key={cycleId}>
+                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7 }}>
+                   <span style={{ fontWeight: 800, fontSize: 12, color: '#374151' }}>
+@@ -1263,13 +1332,27 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+                             <FileSearch size={13} /> Review
+                           </button>
+                         )}
++                        <button style={{ ...s.linkBtn, color: '#6b7280' }}
++                          title="Replace this access code — the old one stops working; the work is kept"
++                          onClick={() => reissueCode(c)}>
++                          <RefreshCw size={13} /> New code
++                        </button>
++                        {c.held && (
++                          <button style={{ ...s.linkBtn, color: '#c2410c' }}
++                            title="A browser is holding this session. Release it if the auditor has to switch browsers."
++                            onClick={() => releaseDevice(c)}>
++                            <Unlock size={13} /> Release device
++                          </button>
++                        )}
+                       </div>
+                     </div>
+                   ))}
+                 </div>
+               </div>
+-            ))}
++              )
++            })}
+           </div>
++          <SessionActivity url={`/auditor/batches/${batchId}/session-events`} reloadKey={batch} />
+         </Panel>
+       )}
+ 
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index 5aa84c3..a002866 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -1,7 +1,7 @@
+ import { useState, useEffect, useCallback } from 'react'
+ import { GradingFeedback } from '../../components/GradingFeedback'
+ import { DpoStrip, SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
+-import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye } from 'lucide-react'
++import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye, Unlock, RefreshCw } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import RandomisationStatsCard from '../../components/RandomisationStatsCard'
+ import { CoderPicker } from '../../components/CoderPicker'
+@@ -15,6 +15,7 @@ import {
+ import api from '../../api/client'
+ import { SPECIALTY_COLORS } from '../../theme'
+ import { trainerName } from './shared'
++import { SessionActivity } from '../../components/SessionActivity'
+ import { InsightsPanel } from './InsightsPanel'
+ import styles from './styles'
+ import { vocab } from './directVocab'
+@@ -917,6 +918,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+   const [expanded, setExpanded] = useState(false)
+   const [reviewData, setReviewData] = useState<any>(null)
+   const [reviewLoading, setReviewLoading] = useState(false)
++  // The list grows with the batch: a search past a dozen, and its own scroll.
++  const [who, setWho] = useState('')
+ 
+   const loadSessions = useCallback(() => {
+     api.get(`/practicelab/practice-sessions/batch/${batchId}`).then(res => {
+@@ -980,6 +983,25 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+     }
+   }
+ 
++  // A code that was shared or lost is replaced; the old one stops working and
++  // the coder's work stays on the session.
++  async function reissueSession(sessionId: number, coderName: string) {
++    if (!confirm(`Issue ${coderName} a new access code?\n\nThe current code stops working immediately. Their saved work and results are kept. Give them the new code.`)) return
++    try {
++      const res = await api.post(`/practicelab/practice-sessions/${sessionId}/reissue`, { reissued_by: trainerName() })
++      navigator.clipboard?.writeText(res.data.token).catch(() => {})
++      toast.success(`New code for ${coderName}: ${res.data.token} (copied)`, { duration: 8000 })
++      loadSessions()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
++    }
++  }
++
++  const needle = who.trim().toLowerCase()
++  const shown = needle
++    ? existing.filter(s => `${s.coder_name} ${s.token}`.toLowerCase().includes(needle))
++    : existing
++
+   async function regrade(sessionId: number) {
+     try {
+       const res = await api.post(`/practicelab/practice-sessions/${sessionId}/regrade`)
+@@ -1059,9 +1081,14 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       </div>
+ 
++      {expanded && existing.length > 12 && (
++        <input value={who} onChange={e => setWho(e.target.value)}
++          placeholder={`Find a coder among ${existing.length}`}
++          style={{ padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12, width: 260, marginBottom: 8 }} />
++      )}
+       {expanded && existing.length > 0 && (
+-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+-          {existing.map((s, i) => (
++        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 460, overflowY: 'auto' as const }}>
++          {shown.map((s, i) => (
+             <div key={s.session_id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', background: i % 2 === 0 ? '#f9fafb' : '#fff', borderRadius: 8, border: '1px solid #f3f4f6' }}>
+               <span style={{ fontWeight: 600, fontSize: 13, flex: 1 }}>{s.coder_name}</span>
+               <code style={{ fontSize: 13, background: '#ede9fe', color: '#7c3aed', padding: '2px 8px', borderRadius: 6, letterSpacing: 1 }}>{s.token}</code>
+@@ -1073,6 +1100,22 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+               <span style={{ fontSize: 11, fontWeight: 700, color: statusColor(s.status), width: 70, textAlign: 'center' as const }}>
+                 {s.status === 'submitted' ? '✓ Submitted' : s.status === 'in_progress' ? 'In Progress' : 'Pending'}
+               </span>
++              {s.held && (
++                <button
++                  onClick={() => releaseSession(s.session_id, s.coder_name)}
++                  title={`A browser is holding this session (active ${s.held_minutes_ago ?? 0} min ago). Release it if the coder has to switch browsers.`}
++                  style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 6, cursor: 'pointer', color: '#c2410c', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
++                >
++                  <Unlock size={12} /> Release device
++                </button>
++              )}
++              <button
++                onClick={() => reissueSession(s.session_id, s.coder_name)}
++                title="Replace this access code — the old one stops working; the coder's work is kept"
++                style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', color: '#6b7280', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
++              >
++                <RefreshCw size={12} /> New code
++              </button>
+               {s.status === 'submitted' && (
+                 <>
+                   <button
+@@ -1102,6 +1145,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       )}
+ 
++      <SessionActivity url={`/practicelab/batches/${batchId}/session-events`} reloadKey={existing} />
++
+       {tokens && !expanded && (
+         <div style={{ fontSize: 12, color: '#059669' }}>Practice sessions generated — click Show to see them.</div>
+       )}
+-- 
+2.43.0
+

@@ -1,0 +1,20 @@
+NEW ROUTES
+  GET   /assessment/analytics/batch-tni.xlsx    batch_name (required), batch_key
+        sheets: Topics, Questions, Coder Actions, Coder Misses, Weak Coders by Topic, Progress
+
+RESPONSE CHANGES (plain-dict routes — not visible in the OpenAPI document)
+  GET /assessment/analytics/batch-drill/{batch_name} (the batch drill-down):
+      weak_below and strong_at are now 85 (were the coaching bands); NEW amber_at = 75
+      topic_summary[].band (red | amber | green | low_evidence)
+      NEW tni: {bands, evidence, papers[], strong_coder_count, summary, topics[], coder_actions[], questions{}}
+        topics[]: topic, band, accuracy_pct, correct, total, questions, gap
+                  (check_questions | group | individual | watch), insights[], top_wrong[], missed[],
+                  suspect_questions[], splits, weak_coders[], coders_in_topic, spellings[], chart_matches, progress[]
+        coder_actions[] (TRAINER ONLY): coder_name, employee_id, accuracy_pct,
+                  topics[] {topic, band, accuracy_pct, correct, total, first_pct, latest_pct, missed[] {ref, chose, times}}
+        questions{ref}: question_id, question_text, topic, question_type, difficulty, accuracy_pct, correct,
+                  answers, wrong_count, top_wrong, key_text, flags[]
+  Topic names are merged on case and spacing in every assessment topic reader.
+  Batch PDF: the TNI and Topic Accuracy sections are replaced by the TNI section. Coder PDF: strong/weak at 85/75.
+
+No schema change.

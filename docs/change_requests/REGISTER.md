@@ -39,8 +39,13 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [002-Dec](CR-002-Dec/CR-002-Dec.md) | Dec 2026 | Accuracy (DPO) counts every code's POA, the same in both modules | B | Yes | None | `6a1954f` | After CR-001-Dec |
 | [003-Dec](CR-003-Dec/CR-003-Dec.md) | Dec 2026 | Coder and auditor parity; exports, reports and analytics standardised | C+D | No | audit_chart_drafts.flagged, audit_batches.use_dpo BOOLEAN | `64dc6f8` | After CR-002-Dec; backend first, then frontend patch |
 | [004-Dec](CR-004-Dec/CR-004-Dec.md) | Dec 2026 | Trainers always see Accuracy (DPO); the batch switch governs only the coder | C | No | None | `aca3f54` | After CR-003-Dec; backend first |
+| [005-Dec](CR-005-Dec/CR-005-Dec.md) | Dec 2026 | Assessment question results, and correcting a question's key for the whole assessment | C | Yes | assessment_responses.voided | `40920df` | After CR-004-Dec; backend first |
+| [006-Dec](CR-006-Dec/CR-006-Dec.md) | Dec 2026 | Auditor Matrix tab bounded for large batches | A | No | None | `73fa587` | Any time |
+| [007-Dec](CR-007-Dec/CR-007-Dec.md) | Dec 2026 | Access management in all three modules | C | No | session_events (new table); assessment_sessions.active_device, last_seen_at | `66b11cd` | After CR-005-Dec; backend first |
+| [008-Dec](CR-008-Dec/CR-008-Dec.md) | Dec 2026 | Join link with Employee ID and PIN | C | No | join_windows (new table) | `f35d8eb` | After CR-007-Dec; backend first; route /join/* to index.html |
+| [009-Dec](CR-009-Dec/CR-009-Dec.md) | Dec 2026 | Assessment batch TNI revamp, and the batch TNI workbook | C | No | None | `ae97e6b` | After CR-005-Dec; backend first |
 
-Built 01 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
+Built 08 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 
 **Backlog: proposed, not built**
 

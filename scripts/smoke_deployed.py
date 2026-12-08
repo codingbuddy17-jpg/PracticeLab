@@ -165,6 +165,8 @@ def main() -> int:
         # Named, so a reader does not mistake silence for a pass.
         print("  note skipped — pass --session <id of a submitted practice session>")
 
+    _december_checks(s)
+
     if args.write:
         print("\nWRITES — the half that reads cannot cover")
         if not args.passphrase:
@@ -180,6 +182,46 @@ def main() -> int:
     print("PASS")
     return 0
 
+
+
+def _app_404(s, label, path, says):
+    """
+    A route that answers a made-up id with its OWN not-found message.
+
+    A route that was never deployed also answers 404, but with FastAPI's bare
+    "Not Found" — so the message, not the status, is what proves it is there.
+    """
+    code, body = call(s.base, path)
+    detail = body.get("detail", "") if isinstance(body, dict) else str(body)
+    s.expect(label, code == 404 and says in detail,
+             "got %s %s" % (code, str(body)[:160]))
+
+
+def _december_checks(s):
+    """
+    CR-005-Dec to CR-009-Dec, with no data needed: id 0 never exists. The
+    session-event and join reads query the two NEW tables, so a 500 here means
+    session_events or join_windows was not created.
+    """
+    print("\nDecember CRs (no data needed)")
+    _app_404(s, "CR-005-Dec question summary route", "/assessment/0/question-summary",
+             "Assessment not found")
+    for mod, path in (("practicelab", "/practicelab/batches/0/session-events"),
+                      ("auditor", "/auditor/batches/0/session-events"),
+                      ("assessment", "/assessment/0/session-events")):
+        code, body = call(s.base, path)
+        s.expect("CR-007-Dec %s access activity (session_events table)" % mod,
+                 code == 200 and isinstance(body, dict) and "events" in body,
+                 "got %s %s" % (code, str(body)[:160]))
+    code, body = call(s.base, "/joining/manage/practicelab/0")
+    s.expect("CR-008-Dec joining status (join_windows table)",
+             code == 200 and isinstance(body, dict) and body.get("open") is False,
+             "got %s %s" % (code, str(body)[:160]))
+    _app_404(s, "CR-008-Dec join link refuses an unknown link", "/joining/ZZZZZZZZ",
+             "join link is not valid")
+    _app_404(s, "CR-009-Dec batch TNI workbook route",
+             "/assessment/analytics/batch-tni.xlsx?batch_name=__smoke_no_such_batch__",
+             "Batch not found")
 
 
 REVIEW_STATUSES = {"correct", "wrong", "missed", "extra", "different", "order", "info"}

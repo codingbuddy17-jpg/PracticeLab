@@ -1,0 +1,698 @@
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 6055584..5d8eea0 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -3,6 +3,7 @@ import api from './client'
+ import { adminAuth } from './adminAuth'
+ import { getPassphrase, rememberPassphrase } from './assessmentAuth'
+ import { downloadFile } from './download'
++import { deviceId } from '../hooks/useDeviceId'
+ 
+ export interface AssessmentQuestionStat {
+   specialty: string
+@@ -316,19 +317,41 @@ export interface SessionRow {
+   auto_submitted: boolean
+   /** A trainer has corrected at least one answer on this session. */
+   corrected: boolean
++  /** A browser is holding this paper now; released by the trainer if it is the wrong one. */
++  held?: boolean
++  held_minutes_ago?: number | null
+   score_pct: number | null
+   correct_count: number | null
+   total_questions: number | null
+   time_taken_seconds: number | null
+ }
+ 
++/** Let go of the browser holding a paper. Answers and the clock are untouched. */
++export async function releaseAssessmentSession(sessionId: number, releasedBy: string) {
++  const { data } = await api.post(`/assessment/sessions/${sessionId}/release`, { released_by: releasedBy })
++  return data
++}
++
++/** Add candidates who were missed: each gets a paper drawn from this assessment's questions and an ID. */
++export async function addLateCandidates(assessmentId: number, coders: { coder_name: string; employee_id?: string }[], addedBy: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/sessions/add`, { coders, added_by: addedBy })
++  return data as { added: { session_id: number; coder_name: string; session_token: string; questions: number }[];
++                   skipped_duplicates: string[]; duration_minutes: number }
++}
++
++/** Replace a paper's Assessment ID; the old one stops working, answers and clock stay. */
++export async function reissueAssessmentSession(sessionId: number, reissuedBy: string) {
++  const { data } = await api.post(`/assessment/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
++  return data as { session_id: number; old_token: string; token: string }
++}
++
+ export async function getSessionInfo(token: string) {
+   const { data } = await api.get(`/assessment/take/${token}`)
+   return data
+ }
+ 
+ export async function startSession(token: string) {
+-  const { data } = await api.post(`/assessment/take/${token}/start`)
++  const { data } = await api.post(`/assessment/take/${token}/start`, null, { params: { device: deviceId() } })
+   return data
+ }
+ 
+@@ -337,12 +360,13 @@ export async function saveAnswer(token: string, questionIndex: number, questionI
+     question_index: questionIndex,
+     question_id: questionId,
+     selected_answer: selectedAnswer,
++    device: deviceId(),
+   })
+   return data
+ }
+ 
+ export async function submitSession(token: string, autoSubmitted = false) {
+-  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted })
++  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted, device: deviceId() })
+   return data
+ }
+ 
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index e926bf1..4a0fe56 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -165,6 +165,25 @@ export type ChartWork = {
+ 
+ // ── auditor-facing ───────────────────────────────────────────────────────────
+ 
++/** Trainer: let go of the browser holding an auditor's session. Drafts are untouched. */
++export async function releaseAuditSession(sessionId: number, releasedBy: string) {
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/release`, { released_by: releasedBy })
++  return data
++}
++
++/** Trainer: add auditors who were missed; with allocate, they join the current cycle with a code. */
++export async function addAuditorsToBatch(batchId: number, auditors: { name: string; emp_id: string }[], addedBy: string) {
++  const { data } = await api.post(`/auditor/batches/${batchId}/auditors`, { auditors, added_by: addedBy, allocate: true })
++  return data as { added: { name: string; emp_id: string | null }[]; skipped_duplicates: string[];
++                   access_codes: { auditor_name: string; token: string; charts: number }[]; allocated: boolean }
++}
++
++/** Trainer: replace an auditor's access code; the old one stops working, the work stays. */
++export async function reissueAuditSession(sessionId: number, reissuedBy: string) {
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
++  return data as { session_id: number; old_token: string; token: string }
++}
++
+ export async function openAuditSession(token: string): Promise<AuditSessionData> {
+   const { data } = await api.get(`/auditor/sessions/by-token/${token}`, { params: { device: deviceId() } })
+   return data
+@@ -176,7 +195,7 @@ export async function saveAuditDraft(sessionId: number, charts: ChartWork[]) {
+ }
+ 
+ export async function submitAuditSession(sessionId: number, charts: ChartWork[]) {
+-  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts })
++  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts, device: deviceId() })
+   return data as {
+     submitted: boolean
+     show_results: boolean
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 47483a3..c6ad350 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -147,7 +147,9 @@ export async function addBatchNote(batchId: number, text: string, author: string
+ }
+ 
+ export async function addCodersToBatch(batchId: number, coders: { name: string; emp_id: string }[]) {
+-  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, { coders })
++  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, {
++    coders, added_by: localStorage.getItem("trainer_name")?.trim() || "",
++  })
+   return data as { added: string[]; skipped_duplicates: string[] }
+ }
+ 
+diff --git a/frontend/src/components/AddLatePerson.tsx b/frontend/src/components/AddLatePerson.tsx
+new file mode 100644
+index 0000000..cd4393f
+--- /dev/null
++++ b/frontend/src/components/AddLatePerson.tsx
+@@ -0,0 +1,52 @@
++import { useState } from 'react'
++import { UserPlus } from 'lucide-react'
++
++/**
++ * One person missed when the batch was set up: a name, an employee ID, Add.
++ * The screen that uses it decides what "add" does (an auditor joins the
++ * current cycle; an assessment candidate gets a paper) and reports the code.
++ */
++export function AddLatePerson({ what, onAdd, disabled, disabledReason }: {
++  what: string
++  onAdd: (name: string, empId: string) => Promise<boolean>
++  disabled?: boolean
++  disabledReason?: string
++}) {
++  const [open, setOpen] = useState(false)
++  const [name, setName] = useState('')
++  const [emp, setEmp] = useState('')
++  const [busy, setBusy] = useState(false)
++  const input = { padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12 }
++
++  if (!open) {
++    return (
++      <button onClick={() => setOpen(true)} disabled={disabled} title={disabled ? disabledReason : undefined}
++        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: 'none', border: '1px solid #e5e7eb',
++                 borderRadius: 7, padding: '4px 10px', fontSize: 12, fontWeight: 600, color: '#4f46e5',
++                 cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 }}>
++        <UserPlus size={13} /> Add {what}
++      </button>
++    )
++  }
++  async function submit() {
++    if (!name.trim()) return
++    setBusy(true)
++    try {
++      if (await onAdd(name.trim(), emp.trim())) { setName(''); setEmp(''); setOpen(false) }
++    } finally { setBusy(false) }
++  }
++  return (
++    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++      <input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="Name" style={{ ...input, width: 150 }} />
++      <input value={emp} onChange={e => setEmp(e.target.value)} placeholder="Employee ID"
++        onKeyDown={e => { if (e.key === 'Enter') submit() }} style={{ ...input, width: 110 }} />
++      <button onClick={submit} disabled={busy || !name.trim()}
++        style={{ padding: '6px 12px', borderRadius: 7, border: 'none', fontSize: 12, fontWeight: 700,
++                 background: name.trim() ? '#4f46e5' : '#e5e7eb', color: name.trim() ? '#fff' : '#9ca3af',
++                 cursor: name.trim() ? 'pointer' : 'not-allowed' }}>
++        {busy ? 'Adding…' : 'Add'}
++      </button>
++      <button onClick={() => setOpen(false)} style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', fontSize: 12 }}>Cancel</button>
++    </div>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+new file mode 100644
+index 0000000..cb7fd5a
+--- /dev/null
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -0,0 +1,76 @@
++import { useCallback, useEffect, useState } from 'react'
++import { History } from 'lucide-react'
++import api from '../api/client'
++
++/**
++ * Everything done to a batch's access: devices released, codes reissued,
++ * and people added late.
++ * Newest first, paged from the server and scrolling inside its own height,
++ * because on a batch of hundreds this list is long.
++ */
++export interface SessionEventRow {
++  id: number; action: string; actor: string | null; person: string | null
++  emp_id: string | null; details: string | null; at: string | null
++}
++
++const LABEL: Record<string, { text: string; colour: string }> = {
++  release: { text: 'Device released', colour: '#c2410c' },
++  reissue: { text: 'New code', colour: '#4f46e5' },
++  add: { text: 'Added late', colour: '#059669' },
++}
++
++const PAGE = 20
++
++export function SessionActivity({ url, reloadKey }: { url: string; reloadKey?: unknown }) {
++  const [open, setOpen] = useState(false)
++  const [rows, setRows] = useState<SessionEventRow[]>([])
++  const [total, setTotal] = useState(0)
++
++  const load = useCallback(async (offset: number) => {
++    const { data } = await api.get(url, { params: { limit: PAGE, offset } })
++    setTotal(data.total)
++    setRows(prev => offset === 0 ? data.events : [...prev, ...data.events])
++  }, [url])
++
++  // The count is shown closed, so it loads once; the rows load when opened.
++  useEffect(() => { load(0).catch(() => {}) }, [load, reloadKey])
++
++  if (total === 0) return null
++  return (
++    <div style={{ marginTop: 10 }}>
++      <button onClick={() => setOpen(o => !o)}
++        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: 'none', border: 'none',
++                 cursor: 'pointer', color: '#6b7280', fontSize: 12, fontWeight: 600, padding: 0 }}>
++        <History size={13} /> {open ? 'Hide' : 'Show'} access activity ({total})
++      </button>
++      {open && (
++        <div style={{ marginTop: 8, maxHeight: 280, overflowY: 'auto', border: '1px solid #f3f4f6', borderRadius: 8 }}>
++          {rows.map(r => {
++            const l = LABEL[r.action] || { text: r.action, colour: '#374151' }
++            return (
++              <div key={r.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '6px 10px',
++                                       borderBottom: '1px solid #f9fafb', fontSize: 12 }}>
++                <span style={{ width: 150, flexShrink: 0, color: '#9ca3af', whiteSpace: 'nowrap' }}>
++                  {r.at ? new Date(r.at).toLocaleString() : ''}
++                </span>
++                <span style={{ width: 110, flexShrink: 0, fontWeight: 700, color: l.colour }}>{l.text}</span>
++                <span style={{ flex: 1, minWidth: 0, color: '#374151' }}>
++                  <strong>{r.person || '—'}</strong>{r.emp_id ? ` · ${r.emp_id}` : ''}
++                  {r.details && <span style={{ color: '#6b7280' }}> — {r.details}</span>}
++                </span>
++                <span style={{ flexShrink: 0, color: '#9ca3af' }}>{r.actor}</span>
++              </div>
++            )
++          })}
++          {rows.length < total && (
++            <button onClick={() => load(rows.length)}
++              style={{ width: '100%', padding: 8, background: '#f9fafb', border: 'none', cursor: 'pointer',
++                       fontSize: 12, color: '#4f46e5', fontWeight: 600 }}>
++              Show more ({total - rows.length} older)
++            </button>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index 0b71712..a84455d 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -466,6 +466,7 @@ export function PracticeSession() {
+     try {
+       const res = await api.post(`/practicelab/practice-sessions/${session.session_id}/submit`, {
+         entries: Object.values(entries),
++        device: deviceId(),
+       })
+       setSubmitResult(res.data)
+       setView('submitted')
+diff --git a/frontend/src/pages/TakeAssessmentSession.tsx b/frontend/src/pages/TakeAssessmentSession.tsx
+index 5019f3b..5f3a28f 100644
+--- a/frontend/src/pages/TakeAssessmentSession.tsx
++++ b/frontend/src/pages/TakeAssessmentSession.tsx
+@@ -130,7 +130,14 @@ export function TakeAssessmentSession() {
+     saveQueueRef.current[idx] = setTimeout(() => {
+       const q = questions[idx]
+       if (!q) return
+-      saveAnswer(token!, idx, q.question_id, letter).catch(() => {
++      saveAnswer(token!, idx, q.question_id, letter).catch((e: any) => {
++        // 409: another browser has taken this paper. Saying "check your
++        // connection" would have the coder keep answering into nothing.
++        if (e?.response?.status === 409) {
++          setErrorMsg(e.response.data?.detail || 'This paper is open on another device.')
++          setScreen('error')
++          return
++        }
+         toast.error('Auto-save failed — check your connection', { id: 'save-err' })
+       })
+     }, 1200)
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index ce0f262..ea5d9d2 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -1,10 +1,10 @@
+ import { useEffect, useState } from 'react'
+-import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle } from 'lucide-react'
++import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle, Unlock } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import {
+   listAssessmentHistory,
+   listAssessmentSessions, deleteAssessmentSessions,
+-  overrideAssessmentAnswer,
++  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, addLateCandidates,
+   downloadAssessmentResponsesXlsx,
+   exportAssessmentPDF, exportAnswerKey,
+   SessionRow,
+@@ -15,6 +15,8 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ 
+ /** Whoever is signed in on this browser, for the audit trail. */
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
++import { AddLatePerson } from '../../components/AddLatePerson'
++import { SessionActivity } from '../../components/SessionActivity'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+ 
+ const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
+@@ -248,6 +250,48 @@ export function SessionsView() {
+     } finally { setSaving(false) }
+   }
+ 
++  async function releaseDevice(row: SessionRow) {
++    if (!window.confirm(`Release the browser holding ${row.coder_name}'s paper?\n\n` +
++      'Their answers and remaining time are kept; they can carry on from another browser. ' +
++      'Do this only when they have asked — it is also how a second machine would get in.')) return
++    try {
++      await releaseAssessmentSession(row.session_id, trainerName())
++      toast.success(`Released — ${row.coder_name} can open the paper again`)
++      if (selectedId) loadSessions(selectedId as number)
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not release the session'))
++    }
++  }
++
++  async function addLate(name: string, empId: string): Promise<boolean> {
++    if (!selectedId) return false
++    try {
++      const out = await addLateCandidates(selectedId as number, [{ coder_name: name, employee_id: empId || undefined }], trainerName())
++      if (!out.added.length) { toast.error(`${name} is already on this assessment`); return false }
++      const a = out.added[0]
++      toast.success(`${name} added — Assessment ID ${a.session_token} (${a.questions} questions, ${out.duration_minutes} min)`, { duration: 8000 })
++      loadSessions(selectedId as number)
++      return true
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not add the candidate'))
++      return false
++    }
++  }
++
++  async function reissueCode(row: SessionRow) {
++    if (!window.confirm(`Issue ${row.coder_name} a new Assessment ID?\n\n` +
++      'The current ID stops working immediately. Their answers, remaining time and any result are kept. ' +
++      'The start window is not extended. Give them the new ID.')) return
++    try {
++      const out = await reissueAssessmentSession(row.session_id, trainerName())
++      navigator.clipboard?.writeText(out.token).catch(() => {})
++      toast.success(`New ID for ${row.coder_name}: ${out.token} (copied)`, { duration: 8000 })
++      if (selectedId) loadSessions(selectedId as number)
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not reissue the ID'))
++    }
++  }
++
+   function copyToken(token: string) {
+     navigator.clipboard.writeText(token)
+     toast.success('Assessment ID copied')
+@@ -288,6 +332,7 @@ export function SessionsView() {
+               </button>
+               {hasSessions && (
+                 <>
++                  <AddLatePerson what="candidate" onAdd={addLate} />
+                   <button style={s.btnOutline} onClick={copyPendingTokens}
+                     title="Copy only the ids for coders who have not sat it yet">
+                     <Copy size={13} /> Copy Pending IDs
+@@ -378,7 +423,7 @@ export function SessionsView() {
+             <table style={s.table}>
+               <thead>
+                 <tr style={s.thead}>
+-                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Review'].map(h => (
++                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Actions'].map(h => (
+                     <th key={h} style={s.th}>{h}</th>
+                   ))}
+                 </tr>
+@@ -395,7 +440,7 @@ export function SessionsView() {
+                       <td style={{ ...s.td, fontSize: 12, color: '#6b7280' }}>{row.employee_id || '—'}</td>
+                       <td style={s.td}>
+                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+-                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4 }}>
++                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4, whiteSpace: 'nowrap' }}>
+                             {row.session_token}
+                           </code>
+                           <button
+@@ -405,6 +450,13 @@ export function SessionsView() {
+                           >
+                             <Copy size={12} />
+                           </button>
++                          <button
++                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280', padding: 2 }}
++                            onClick={() => reissueCode(row)}
++                            title="Issue a new Assessment ID — the old one stops working; answers are kept"
++                          >
++                            <RefreshCw size={12} />
++                          </button>
+                         </div>
+                       </td>
+                       <td style={s.td}>
+@@ -458,6 +510,14 @@ export function SessionsView() {
+                           >
+                             <Eye size={12} /> Review
+                           </button>
++                        ) : row.held ? (
++                          <button
++                            title={`Held by a browser, active ${row.held_minutes_ago ?? 0} min ago`}
++                            style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 10px', background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa', borderRadius: 7, cursor: 'pointer', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' as const }}
++                            onClick={() => releaseDevice(row)}
++                          >
++                            <Unlock size={12} /> Release device
++                          </button>
+                         ) : (
+                           <span style={{ color: '#d1d5db', fontSize: 11 }}>—</span>
+                         )}
+@@ -471,6 +531,7 @@ export function SessionsView() {
+           {sessionTotal > SESSION_PAGE_SIZE && (
+             <Pager page={sessionPage} total={sessionTotal} pageSize={SESSION_PAGE_SIZE} onPage={setSessionPage} />
+           )}
++          {selectedId && <SessionActivity url={`/assessment/${selectedId}/session-events`} reloadKey={sessions} />}
+ 
+           <div style={{ fontSize: 12, color: '#9ca3af', display: 'flex', alignItems: 'center', gap: 6 }}>
+             <AlertCircle size={12} />
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index 411116a..1f1599d 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -3,19 +3,21 @@ import toast from 'react-hot-toast'
+ import {
+   AlertTriangle, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Copy,
+   Download, Eye, FileSearch, FileText, Loader, Plus, RefreshCw, Search, Shuffle, Square,
+-  Upload, X,
++  Unlock, Upload, X,
+ } from 'lucide-react'
+ import { AuditReview } from './AuditReview'
+ import {
+   closeAuditBatch, createAuditBatch, forceCloseAuditBatch, getAuditableCharts, getAuditBatch,
+   getAuditPlantings,
+   downloadAuditBatchReportPdf, downloadAuditBatchResults, listAuditBatches, regenerateAssignment,
+-  reopenAuditBatch, runAuditAllocation,
++  addAuditorsToBatch, releaseAuditSession, reissueAuditSession, reopenAuditBatch, runAuditAllocation,
+ } from '../../api/auditorApi'
+ import {
+   downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
+ } from '../../api'
+ import { CoderPicker } from '../../components/CoderPicker'
++import { AddLatePerson } from '../../components/AddLatePerson'
++import { SessionActivity } from '../../components/SessionActivity'
+ import { DIFFICULTIES } from '../practicelab/shared'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+@@ -758,6 +760,9 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+   const [chartSearch, setChartSearch] = useState('')
+   const [chartCat, setChartCat] = useState('')
+   const [chartDiff, setChartDiff] = useState('')
++  // The code list grows with the batch: past a dozen it gets a search, and it
++  // always scrolls inside its own height rather than lengthening the page.
++  const [codeSearch, setCodeSearch] = useState('')
+   const [searching, setSearching] = useState(false)
+   const [confirmingClose, setConfirmingClose] = useState(false)
+   const [closing, setClosing] = useState(false)
+@@ -910,6 +915,54 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+     toast.success('Copied')
+   }
+ 
++  async function releaseDevice(c: any) {
++    if (!window.confirm(`Release the browser holding ${c.auditor_name}'s session?\n\n` +
++      'Their drafts are kept; they can carry on from another browser. ' +
++      'Do this only when they have asked — it is also how a second machine would get in.')) return
++    try {
++      await releaseAuditSession(c.session_id, trainer)
++      toast.success(`Released — ${c.auditor_name} can open the session again`)
++      load()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not release the session')
++    }
++  }
++
++  async function addLate(name: string, empId: string): Promise<boolean> {
++    try {
++      const out = await addAuditorsToBatch(batchId, [{ name, emp_id: empId }], trainer)
++      if (out.skipped_duplicates.length) {
++        toast.error(`${name} is already on this batch`)
++        return false
++      }
++      const code = out.access_codes[0]
++      toast.success(code ? `${name} added to the current cycle — code ${code.token}` : `${name} added to the roster`,
++        { duration: 8000 })
++      load()
++      return true
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not add the auditor')
++      return false
++    }
++  }
++
++  async function reissueCode(c: any) {
++    if (!window.confirm(`Issue ${c.auditor_name} a new access code?\n\n` +
++      'The current code stops working immediately. Their drafts and results are kept. Give them the new code.')) return
++    try {
++      const out = await reissueAuditSession(c.session_id, trainer)
++      navigator.clipboard?.writeText(out.token).catch(() => {})
++      toast.success(`New code for ${c.auditor_name}: ${out.token} (copied)`, { duration: 8000 })
++      load()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
++    }
++  }
++
++  const codeNeedle = codeSearch.trim().toLowerCase()
++  const codeMatch = (c: any) => !codeNeedle ||
++    `${c.auditor_name} ${c.emp_id || ''} ${c.token}`.toLowerCase().includes(codeNeedle)
++
+   function copyAllAccessCodes() {
+     const text = codes.map(c =>
+       `${c.auditor_name}${c.emp_id ? ` (${c.emp_id})` : ''}\t${c.token}`).join('\n')
+@@ -1208,15 +1261,31 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+ 
+       {codes.length > 0 && (
+         <Panel title="Access code distribution"
+-          right={<button style={s.linkBtn} onClick={copyAllAccessCodes}>
+-            <Copy size={13} /> Copy all
+-          </button>}>
++          right={<div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
++            <AddLatePerson what="auditor" onAdd={addLate} disabled={batch.status !== 'Open'}
++              disabledReason="Reopen the batch to add an auditor" />
++            <button style={s.linkBtn} onClick={copyAllAccessCodes}>
++              <Copy size={13} /> Copy all
++            </button>
++          </div>}>
+           <div style={s.note}>
+             Access codes are grouped by allocation cycle. Emp ID is shown here so
+             same-name auditors can be distributed and tracked without ambiguity.
+           </div>
+-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
+-            {cycleEntries.map(([cycleId, cycleCodes]) => (
++          {codes.length > 12 && (
++            <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
++              <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />
++              <input value={codeSearch} onChange={e => setCodeSearch(e.target.value)}
++                placeholder={`Find an auditor among ${codes.length}`}
++                style={{ ...s.input, paddingLeft: 28, width: '100%', boxSizing: 'border-box' as const }} />
++            </div>
++          )}
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10,
++                        maxHeight: 460, overflowY: 'auto' as const }}>
++            {cycleEntries.map(([cycleId, allCycleCodes]) => {
++              const cycleCodes = (allCycleCodes as any[]).filter(codeMatch)
++              if (codeNeedle && cycleCodes.length === 0) return null
++              return (
+               <div key={cycleId}>
+                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7 }}>
+                   <span style={{ fontWeight: 800, fontSize: 12, color: '#374151' }}>
+@@ -1263,13 +1332,27 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+                             <FileSearch size={13} /> Review
+                           </button>
+                         )}
++                        <button style={{ ...s.linkBtn, color: '#6b7280' }}
++                          title="Replace this access code — the old one stops working; the work is kept"
++                          onClick={() => reissueCode(c)}>
++                          <RefreshCw size={13} /> New code
++                        </button>
++                        {c.held && (
++                          <button style={{ ...s.linkBtn, color: '#c2410c' }}
++                            title="A browser is holding this session. Release it if the auditor has to switch browsers."
++                            onClick={() => releaseDevice(c)}>
++                            <Unlock size={13} /> Release device
++                          </button>
++                        )}
+                       </div>
+                     </div>
+                   ))}
+                 </div>
+               </div>
+-            ))}
++              )
++            })}
+           </div>
++          <SessionActivity url={`/auditor/batches/${batchId}/session-events`} reloadKey={batch} />
+         </Panel>
+       )}
+ 
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index 5aa84c3..a002866 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -1,7 +1,7 @@
+ import { useState, useEffect, useCallback } from 'react'
+ import { GradingFeedback } from '../../components/GradingFeedback'
+ import { DpoStrip, SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
+-import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye } from 'lucide-react'
++import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye, Unlock, RefreshCw } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import RandomisationStatsCard from '../../components/RandomisationStatsCard'
+ import { CoderPicker } from '../../components/CoderPicker'
+@@ -15,6 +15,7 @@ import {
+ import api from '../../api/client'
+ import { SPECIALTY_COLORS } from '../../theme'
+ import { trainerName } from './shared'
++import { SessionActivity } from '../../components/SessionActivity'
+ import { InsightsPanel } from './InsightsPanel'
+ import styles from './styles'
+ import { vocab } from './directVocab'
+@@ -917,6 +918,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+   const [expanded, setExpanded] = useState(false)
+   const [reviewData, setReviewData] = useState<any>(null)
+   const [reviewLoading, setReviewLoading] = useState(false)
++  // The list grows with the batch: a search past a dozen, and its own scroll.
++  const [who, setWho] = useState('')
+ 
+   const loadSessions = useCallback(() => {
+     api.get(`/practicelab/practice-sessions/batch/${batchId}`).then(res => {
+@@ -980,6 +983,25 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+     }
+   }
+ 
++  // A code that was shared or lost is replaced; the old one stops working and
++  // the coder's work stays on the session.
++  async function reissueSession(sessionId: number, coderName: string) {
++    if (!confirm(`Issue ${coderName} a new access code?\n\nThe current code stops working immediately. Their saved work and results are kept. Give them the new code.`)) return
++    try {
++      const res = await api.post(`/practicelab/practice-sessions/${sessionId}/reissue`, { reissued_by: trainerName() })
++      navigator.clipboard?.writeText(res.data.token).catch(() => {})
++      toast.success(`New code for ${coderName}: ${res.data.token} (copied)`, { duration: 8000 })
++      loadSessions()
++    } catch (e: any) {
++      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
++    }
++  }
++
++  const needle = who.trim().toLowerCase()
++  const shown = needle
++    ? existing.filter(s => `${s.coder_name} ${s.token}`.toLowerCase().includes(needle))
++    : existing
++
+   async function regrade(sessionId: number) {
+     try {
+       const res = await api.post(`/practicelab/practice-sessions/${sessionId}/regrade`)
+@@ -1059,9 +1081,14 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       </div>
+ 
++      {expanded && existing.length > 12 && (
++        <input value={who} onChange={e => setWho(e.target.value)}
++          placeholder={`Find a coder among ${existing.length}`}
++          style={{ padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12, width: 260, marginBottom: 8 }} />
++      )}
+       {expanded && existing.length > 0 && (
+-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+-          {existing.map((s, i) => (
++        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 460, overflowY: 'auto' as const }}>
++          {shown.map((s, i) => (
+             <div key={s.session_id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', background: i % 2 === 0 ? '#f9fafb' : '#fff', borderRadius: 8, border: '1px solid #f3f4f6' }}>
+               <span style={{ fontWeight: 600, fontSize: 13, flex: 1 }}>{s.coder_name}</span>
+               <code style={{ fontSize: 13, background: '#ede9fe', color: '#7c3aed', padding: '2px 8px', borderRadius: 6, letterSpacing: 1 }}>{s.token}</code>
+@@ -1073,6 +1100,22 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+               <span style={{ fontSize: 11, fontWeight: 700, color: statusColor(s.status), width: 70, textAlign: 'center' as const }}>
+                 {s.status === 'submitted' ? '✓ Submitted' : s.status === 'in_progress' ? 'In Progress' : 'Pending'}
+               </span>
++              {s.held && (
++                <button
++                  onClick={() => releaseSession(s.session_id, s.coder_name)}
++                  title={`A browser is holding this session (active ${s.held_minutes_ago ?? 0} min ago). Release it if the coder has to switch browsers.`}
++                  style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 6, cursor: 'pointer', color: '#c2410c', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
++                >
++                  <Unlock size={12} /> Release device
++                </button>
++              )}
++              <button
++                onClick={() => reissueSession(s.session_id, s.coder_name)}
++                title="Replace this access code — the old one stops working; the coder's work is kept"
++                style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', color: '#6b7280', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
++              >
++                <RefreshCw size={12} /> New code
++              </button>
+               {s.status === 'submitted' && (
+                 <>
+                   <button
+@@ -1102,6 +1145,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+         </div>
+       )}
+ 
++      <SessionActivity url={`/practicelab/batches/${batchId}/session-events`} reloadKey={existing} />
++
+       {tokens && !expanded && (
+         <div style={{ fontSize: 12, color: '#059669' }}>Practice sessions generated — click Show to see them.</div>
+       )}

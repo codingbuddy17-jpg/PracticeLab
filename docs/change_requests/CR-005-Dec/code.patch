@@ -1,0 +1,1672 @@
+From 40920dff247627a4dc38a3af118a3b43ce5e6048 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 02:07:05 +0000
+Subject: [PATCH] CR-005-Dec: Assessment question results and key correction
+
+Open a question in the assessment drill-down to see who answered it right
+or wrong (and which wrong option each chose), and correct its key or void
+it for the whole assessment. A re-key matches options by TEXT, since each
+coder saw them shuffled, and re-grades every submitted paper; a coder still
+sitting is graded on the new key at submit. A voided answer is kept but
+counts for no one: assessment_responses.voided, honoured by answered() so
+every accuracy figure drops it at once. A trainer's per-answer override
+still wins over a re-key.
+
+The responses export gains Question Summary and Answers by Person sheets
+from the same summary service, and its row colour now uses the paper's own
+pass mark rather than a fixed 80.
+
+Schema: assessment_responses.voided (_add_col).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                           |   4 +
+ backend/models/assessment.py                  |   5 +
+ backend/routers/assessment_pkg/analytics.py   |  21 +-
+ backend/routers/assessment_pkg/export.py      | 147 +++++++-
+ backend/routers/assessment_pkg/take.py        |   8 +-
+ .../services/assessment_question_summary.py   | 146 ++++++++
+ backend/services/assessment_rekey.py          | 244 ++++++++++++++
+ backend/services/assessment_scoring.py        |  46 ++-
+ .../tests/test_assessment_question_rekey.py   | 314 ++++++++++++++++++
+ frontend/src/api/assessmentApi.ts             |  41 +++
+ .../src/pages/assessment/SessionsView.tsx     |  19 +-
+ .../analytics/AssessmentDrillTab.tsx          |  84 ++++-
+ .../assessment/analytics/QuestionDetail.tsx   | 202 +++++++++++
+ 13 files changed, 1244 insertions(+), 37 deletions(-)
+ create mode 100644 backend/services/assessment_question_summary.py
+ create mode 100644 backend/services/assessment_rekey.py
+ create mode 100644 backend/tests/test_assessment_question_rekey.py
+ create mode 100644 frontend/src/pages/assessment/analytics/QuestionDetail.tsx
+
+diff --git a/backend/database.py b/backend/database.py
+index 5d8187b..326632d 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -476,6 +476,10 @@ def _run_migrations():
+     _add_col("assessment_responses", "override_reason", "TEXT")
+     _add_col("assessment_responses", "override_by", "VARCHAR(100)")
+     _add_col("assessment_responses", "override_at", "TIMESTAMP")
++    # A question voided on a paper after it was sat drops out of every score
++    # and figure for that paper (CR-005-Dec).
++    _add_col("assessment_responses", "voided",
++             "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
+ 
+     _run(f"""CREATE TABLE IF NOT EXISTS assessment_results (
+         id INTEGER PRIMARY KEY,
+diff --git a/backend/models/assessment.py b/backend/models/assessment.py
+index 1ccc48f..58a6899 100644
+--- a/backend/models/assessment.py
++++ b/backend/models/assessment.py
+@@ -224,6 +224,11 @@ class AssessmentResponse(Base):
+     override_by = Column(String(100), nullable=True)
+     override_at = Column(DateTime(timezone=True), nullable=True)
+     answered_at = Column(DateTime(timezone=True), nullable=True)
++    # The question was voided for this paper after the fact (a broken or
++    # ambiguous question): it no longer counts for anyone, right or wrong, so
++    # it leaves both the score and every accuracy figure. The answer itself is
++    # kept, and un-voiding restores it exactly. Set by services/assessment_rekey.
++    voided = Column(Boolean, nullable=False, default=False)
+ 
+     session = relationship("AssessmentSession", back_populates="responses")
+ 
+diff --git a/backend/routers/assessment_pkg/analytics.py b/backend/routers/assessment_pkg/analytics.py
+index b6f176d..98adde7 100644
+--- a/backend/routers/assessment_pkg/analytics.py
++++ b/backend/routers/assessment_pkg/analytics.py
+@@ -25,9 +25,7 @@ router = APIRouter()
+ # rescore_session rewrites) while every breakdown recomputed from responses stayed
+ # stale. The tab did not lag corrections uniformly; it disagreed with ITSELF,
+ # headline against breakdown, which is the version that destroys trust in a number.
+-from services.assessment_scoring import answered, effective_correct
+-
+-DEFAULT_PASS_THRESHOLD = 90.0
++from services.assessment_scoring import answered, effective_correct, is_voided, DEFAULT_PASS_THRESHOLD
+ # A pass RATE is the share of a cohort who passed; a pass THRESHOLD is the score
+ # one paper must reach. Judging a 78% pass rate against the 90 score bar reads
+ # the cohort as failing when it is doing fine. Mirrors PASS_RATE_TARGET in the
+@@ -404,6 +402,8 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
+                     "question_text": q.get("question_text", ""),
+                     "topic": q.get("topic", "Unknown"),
+                     "difficulty": q.get("difficulty", "Unknown"),
++                    "voided": is_voided(q),
++                    "key_corrected": bool(q.get("rekey_history")),
+                     "correct": 0,
+                     "total": 0,
+                 }
+@@ -443,13 +443,18 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
+             "accuracy_pct": acc,
+             "correct": d["correct"],
+             "total": d["total"],
++            "voided": d.get("voided", False),
++            "key_corrected": d.get("key_corrected", False),
+         })
+-    # Sort most-missed first (None accuracy = no responses = put last)
+-    question_accuracy.sort(key=lambda x: (x["accuracy_pct"] is None, x["accuracy_pct"] if x["accuracy_pct"] is not None else 999))
++    # Sort most-missed first (None accuracy = no responses = put last; voided last of all)
++    question_accuracy.sort(key=lambda x: (x["voided"], x["accuracy_pct"] is None, x["accuracy_pct"] if x["accuracy_pct"] is not None else 999))
++    # A voided question counts for no one, so it is listed but kept out of
++    # the topic and difficulty figures below.
++    scored_questions = [q for q in question_accuracy if not q["voided"]]
+ 
+     # Topic breakdown
+     topic_map: Dict[str, Dict] = {}
+-    for q in question_accuracy:
++    for q in scored_questions:
+         t = q["topic"]
+         if t not in topic_map:
+             topic_map[t] = {"accuracies": [], "count": 0, "correct": 0, "total": 0}
+@@ -473,7 +478,7 @@ def analytics_by_assessment(assessment_id: int, db: Session = Depends(get_db)):
+     # Difficulty calibration
+     difficulty_expected = {"Easy": 85.0, "Medium": 70.0, "Hard": 55.0}
+     diff_map: Dict[str, Dict] = {}
+-    for q in question_accuracy:
++    for q in scored_questions:
+         d = q["difficulty"]
+         diff_map.setdefault(d, {"accuracies": [], "count": 0, "correct": 0, "total": 0})
+         diff_map[d]["count"] += 1
+@@ -1499,6 +1504,8 @@ def analytics_question_signals(
+ 
+     stats: Dict[tuple, Dict] = {}
+     for r in responses:
++        if r.voided:
++            continue
+         qid = r.question_id
+         key = _question_signal_key(session_assessment.get(r.session_id), qid)
+         d = stats.setdefault(key, {"question_id": qid, "attempts": 0, "correct": 0, "blank": 0,
+diff --git a/backend/routers/assessment_pkg/export.py b/backend/routers/assessment_pkg/export.py
+index 119bb13..7eba5b2 100644
+--- a/backend/routers/assessment_pkg/export.py
++++ b/backend/routers/assessment_pkg/export.py
+@@ -3,7 +3,7 @@ Assessment export router — PDF test papers, answer keys, summary.
+ """
+ import io
+ import zipfile
+-from typing import List, Dict, Any
++from typing import Any, Dict, List, Optional
+ 
+ from fastapi import APIRouter, Depends, HTTPException
+ from pydantic import BaseModel
+@@ -26,7 +26,12 @@ from openpyxl.utils import get_column_letter
+ 
+ from database import get_db
+ from routers.assessment_pkg.security import require_passphrase
+-from services.assessment_scoring import effective_correct, rescore_session
++from services.assessment_scoring import (
++    DEFAULT_PASS_THRESHOLD, effective_correct, is_voided, rescore_session,
++)
++from services.assessment_question_summary import question_summary
++from services.assessment_rekey import change_question
++from services.excel_style import standard_sheet, PASS_FILL, FAIL_FILL, PASS_FONT, FAIL_FONT
+ from services.timeutil import utc_now
+ from models import (
+     GeneratedAssessment, GeneratedAssessmentStudent,
+@@ -301,6 +306,7 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
+ 
+     # Find max question count across all coders
+     max_q = max((len(questions_for(s)) for s in sessions), default=0)
++    pass_mark = float(assessment.pass_threshold) if assessment.pass_threshold else DEFAULT_PASS_THRESHOLD
+ 
+     # ── Build workbook ────────────────────────────────────────────────────────
+     wb = openpyxl.Workbook()
+@@ -360,7 +366,9 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
+         total_q   = result.total_questions if result else len(questions)
+         status    = sess.status.capitalize() if sess.status else "—"
+ 
+-        row_fill = pass_fill if (score_pct is not None and score_pct >= 80) else (fail_fill if score_pct is not None else None)
++        # Judged against THIS paper's pass mark. It was a fixed 80, so a coder
++        # could read green in the file and FAIL on the screen.
++        row_fill = pass_fill if (score_pct is not None and score_pct >= pass_mark) else (fail_fill if score_pct is not None else None)
+ 
+         def cell(col, val, fill=None, align=None):
+             c = ws.cell(row=row_i, column=col, value=val)
+@@ -401,6 +409,10 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
+             result_symbol  = "✓ Correct" if is_correct else ("✗ Wrong" if is_correct is False else "—")
+             if corrected:
+                 result_symbol += " (corrected)"
++            if is_voided(q):
++                # Counts for no one, so it must not read as right or wrong.
++                is_correct = None
++                result_symbol = "Voided, not scored"
+             q_fill = correct_fill if is_correct else (wrong_fill if is_correct is False else None)
+ 
+             c1 = ws.cell(row=row_i, column=base, value=q.get("question_text", ""))
+@@ -431,6 +443,8 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
+ 
+     ws.freeze_panes = "A2"
+ 
++    _question_sheets(wb, assessment_id, db, assessment.assessment_name)
++
+     buf = io.BytesIO()
+     wb.save(buf)
+     buf.seek(0)
+@@ -442,6 +456,123 @@ def export_responses_excel(assessment_id: int, db: Session = Depends(get_db)):
+     )
+ 
+ 
++def _names(people: list, with_choice: bool = False) -> str:
++    out = []
++    for p in people:
++        label = p["coder_name"] + (f" ({p['employee_id']})" if p.get("employee_id") else "")
++        if with_choice:
++            label += f" chose: {p.get('chose') or '(no answer)'}"
++        if p.get("corrected"):
++            label += " [corrected]"
++        out.append(label)
++    # One line, never wrapped: with a few hundred coders a name-per-line cell
++    # made its row hundreds of lines tall. Answers by Person is the sheet for
++    # reading names one at a time.
++    return "; ".join(out)
++
++
++def _question_sheets(wb, assessment_id: int, db: Session, name: str) -> None:
++    """
++    The two views keyed by QUESTION rather than by coder.
++
++    The Responses sheet cannot answer "who missed this question": every coder
++    sat a different set in a different order, so its Q3 column is a different
++    question on every row. Question Summary gives one row per question with
++    the people in each outcome; Answers by Person gives one row per coder per
++    question, which filters and pivots by question, topic or person.
++    """
++    rows = question_summary(db, assessment_id)
++    summary = []
++    for q in rows:
++        if q["voided"]:
++            status = "Voided, not scored"
++        else:
++            status = "Key corrected" if q["rekey_history"] else ""
++        summary.append([
++            q["question_id"], q["topic"], q["specialty"], q["difficulty"], q["question_text"],
++            q["correct_text"], status, q["papers"], q["total"], q["correct"],
++            q["accuracy_pct"] if q["accuracy_pct"] is not None else "NA",
++            len(q["skipped_by"]),
++            "; ".join(f"{o['text']}: {o['count']}" for o in q["options"] if o["count"]),
++            _names(q["correct_by"]), _names(q["wrong_by"], with_choice=True), _names(q["skipped_by"]),
++        ])
++    ws = standard_sheet(
++        wb, "Question Summary", f"{name}: who answered each question",
++        "One row per question, most-missed first. % correct is correct ÷ answered (submitted papers only); "
++        "a trainer's correction counts; a voided question counts for no one. Options are matched by text, "
++        "because every coder saw them in a different order.",
++        ["Question ID", "Topic", "Specialty", "Difficulty", "Question", "Correct answer", "Status",
++         "On papers", "Answered", "Correct", "% correct", "Not answered", "Answers chosen",
++         "Answered correctly", "Answered wrong (and what they chose)", "Not answered (who)"],
++        summary)
++    # Wrap the question text only. The name and tally columns (13 onward) stay
++    # on one line, so a row's height does not grow with the size of the batch.
++    for row in ws.iter_rows(min_row=4):
++        for c in row:
++            c.alignment = Alignment(vertical="top", wrap_text=c.column < 13)
++
++    people = []
++    for q in rows:
++        for outcome, group in (("Correct", q["correct_by"]), ("Wrong", q["wrong_by"]),
++                               ("Not answered", q["skipped_by"])):
++            for p in group:
++                people.append([
++                    p["coder_name"], p.get("employee_id") or "NA", q["question_id"], q["topic"],
++                    q["difficulty"], q["question_text"],
++                    p.get("chose") if outcome == "Wrong" else (q["correct_text"] if outcome == "Correct" else "NA"),
++                    q["correct_text"], outcome + (" (corrected)" if p.get("corrected") else ""),
++                ])
++    people.sort(key=lambda r: (str(r[0]).lower(), str(r[2])))
++    ws2 = standard_sheet(
++        wb, "Answers by Person", f"{name}: every answer, one row per coder per question",
++        "Filter by question to see who got it wrong, or by coder to see their misses. "
++        "Voided questions are left out. Submitted papers only.",
++        ["Coder", "Employee ID", "Question ID", "Topic", "Difficulty", "Question", "Their answer",
++         "Correct answer", "Result"],
++        people)
++    for row in ws2.iter_rows(min_row=4, min_col=9, max_col=9):
++        for c in row:
++            ok = str(c.value or "").startswith("Correct")
++            if str(c.value or "").startswith(("Correct", "Wrong")):
++                c.fill = PASS_FILL if ok else FAIL_FILL
++                c.font = PASS_FONT if ok else FAIL_FONT
++
++
++@router.get("/{assessment_id}/question-summary")
++def get_question_summary(assessment_id: int, db: Session = Depends(get_db)):
++    """
++    Per question: the correct answer, the option tally, and who answered it
++    right, wrong (with their choice) or not at all. Open, like the rest of the
++    trainer analytics, at the user's decision (2026-12); changing a question
++    (below) stays passphrase-gated because it moves scores.
++    """
++    _get_assessment_or_404(assessment_id, db)
++    return {"assessment_id": assessment_id, "questions": question_summary(db, assessment_id)}
++
++
++class QuestionChange(BaseModel):
++    action: str                       # rekey | void | unvoid
++    reason: str
++    trainer_name: str
++    correct_text: Optional[str] = None   # rekey: the right option, by its text
++    update_bank: bool = False
++
++
++@router.post("/{assessment_id}/question/{question_id}/change")
++def change_assessment_question(
++    assessment_id: int, question_id: str, payload: QuestionChange,
++    db: Session = Depends(get_db), _: None = Depends(require_passphrase),
++):
++    """
++    Correct a question's key, or void it, across every paper of one assessment,
++    re-grading what was already submitted. See services/assessment_rekey.
++    """
++    return change_question(
++        db, assessment_id, question_id, action=payload.action,
++        trainer=payload.trainer_name, reason=payload.reason,
++        correct_text=payload.correct_text, update_bank=payload.update_bank)
++
++
+ @router.get("/{assessment_id}/session/{session_id}/review")
+ def get_session_review(assessment_id: int, session_id: int, db: Session = Depends(get_db)):
+     """
+@@ -505,7 +636,7 @@ def get_session_review(assessment_id: int, session_id: int, db: Session = Depend
+             "selected_answer": selected,
+             "correct_answer": correct,
+             # What it counts as NOW — the trainer's verdict where one exists.
+-            "is_correct": effective_correct(resp) if resp else False,
++            "is_correct": (effective_correct(resp) if resp else False) and not is_voided(q),
+             # What the grader decided, kept alongside so a correction reads as
+             # a correction rather than as the original truth.
+             "auto_is_correct": bool(resp.is_correct) if resp else False,
+@@ -515,6 +646,9 @@ def get_session_review(assessment_id: int, session_id: int, db: Session = Depend
+             "override_at": (resp.override_at.isoformat()
+                             if resp and resp.override_at else None),
+             "answered": selected is not None,
++            # Voided after the sitting: shown, never counted.
++            "voided": is_voided(q),
++            "key_corrected": bool(q.get("rekey_history")),
+         })
+ 
+     return {
+@@ -588,6 +722,11 @@ def override_response(
+     ).first()
+     if not resp:
+         raise HTTPException(status_code=404, detail="No answer recorded for that question")
++    if resp.voided:
++        # Counts for no one, so a verdict on it would change nothing and read
++        # as if it did. Restore the question first if it should count again.
++        raise HTTPException(status_code=400,
++                            detail="This question is voided for the assessment, so it is not scored.")
+ 
+     was = effective_correct(resp)
+     resp.override_is_correct = payload.is_correct
+diff --git a/backend/routers/assessment_pkg/take.py b/backend/routers/assessment_pkg/take.py
+index 3c795b8..27d4174 100644
+--- a/backend/routers/assessment_pkg/take.py
++++ b/backend/routers/assessment_pkg/take.py
+@@ -87,7 +87,13 @@ def _questions_for_session(session: AssessmentSession, db: Session):
+ # paper, and telling a coder mid-question that this one is "Hard" invites them
+ # to second-guess an answer they had right — it grades their nerve rather than
+ # their coding.
+-_TRAINER_ONLY_FIELDS = {"correct_answer", "difficulty"}
++#
++# A key corrected after generation leaves its history on the frozen paper
++# (services/assessment_rekey): the old and new answers in words, and the
++# original letter. A coder still sitting the paper must receive none of it —
++# rekey_history names the right answer outright.
++_TRAINER_ONLY_FIELDS = {"correct_answer", "difficulty", "original_correct_answer",
++                        "rekey_history", "voided", "void_history"}
+ 
+ 
+ def _strip_answers(questions: list) -> list:
+diff --git a/backend/services/assessment_question_summary.py b/backend/services/assessment_question_summary.py
+new file mode 100644
+index 0000000..4ed5b3b
+--- /dev/null
++++ b/backend/services/assessment_question_summary.py
+@@ -0,0 +1,146 @@
++"""
++Who got each question of one assessment right, who got it wrong, and what
++they chose instead.
++
++Every coder sits a different random set in a different option order, so the
++responses export's "Q3" column is a different question on every row and
++cannot answer "who missed this question". This builds the view keyed by the
++QUESTION instead. Built once and used by the trainer's drill-down and by the
++"Question Summary" and "Answers by Person" sheets of the responses export,
++so the screen and the file cannot disagree.
++
++Options are compared by TEXT, never by letter: a letter only means something
++against the paper it was served on.
++
++Counting follows the module's own rules (services/assessment_scoring): a
++trainer's correction is the verdict that counts, a voided question counts for
++no one, and only submitted sessions are judged.
++"""
++import json
++from typing import Dict, List, Optional
++
++from sqlalchemy.orm import Session
++
++from models import (
++    AssessmentResponse, AssessmentSession, GeneratedAssessmentStudent,
++)
++from services.assessment_scoring import answered, effective_correct, is_voided
++
++LETTERS = ("A", "B", "C", "D")
++
++
++def parse_paper(raw) -> List[dict]:
++    if isinstance(raw, str):
++        try:
++            raw = json.loads(raw)
++        except Exception:
++            return []
++    return raw if isinstance(raw, list) else []
++
++
++def option_text(q: dict, letter: Optional[str]) -> str:
++    if not letter:
++        return ""
++    return str(q.get(f"option_{letter.lower()}") or "").strip()
++
++
++def person(sess: AssessmentSession) -> dict:
++    return {"session_id": sess.id, "coder_name": sess.coder_name,
++            "employee_id": sess.employee_id}
++
++
++def question_summary(db: Session, assessment_id: int) -> List[dict]:
++    """
++    One entry per distinct question on the assessment, most-missed first.
++
++    Each carries the counts (correct / answered, accuracy), the option tally
++    by text, and three lists of people: answered correctly, answered wrongly
++    (with what they chose), and not answered.
++    """
++    slots = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.assessment_id == assessment_id
++    ).all()
++    papers: Dict[int, List[dict]] = {s.id: parse_paper(s.questions_json) for s in slots}
++    first_paper = papers[slots[0].id] if slots else []
++
++    sessions = db.query(AssessmentSession).filter(
++        AssessmentSession.assessment_id == assessment_id,
++        AssessmentSession.status == "submitted",
++    ).order_by(AssessmentSession.coder_name).all()
++    responses = db.query(AssessmentResponse).filter(
++        AssessmentResponse.session_id.in_([s.id for s in sessions] or [-1])
++    ).all()
++    by_session: Dict[int, Dict[str, AssessmentResponse]] = {}
++    for r in responses:
++        by_session.setdefault(r.session_id, {})[r.question_id] = r
++
++    out: Dict[str, dict] = {}
++
++    def entry(q: dict) -> dict:
++        qid = q.get("question_id", "")
++        e = out.get(qid)
++        if e is None:
++            e = out[qid] = {
++                "question_id": qid,
++                "question_text": q.get("question_text", ""),
++                "topic": q.get("topic") or "Unknown",
++                "specialty": q.get("specialty") or "Unknown",
++                "difficulty": q.get("difficulty") or "Unknown",
++                "correct_text": option_text(q, q.get("correct_answer")),
++                "options": {},
++                "voided": is_voided(q),
++                "void_info": q.get("voided") if isinstance(q.get("voided"), dict) else None,
++                "rekey_history": list(q.get("rekey_history") or []),
++                "correct": 0, "total": 0, "papers": 0,
++                "correct_by": [], "wrong_by": [], "skipped_by": [],
++            }
++            for letter in LETTERS:
++                t = option_text(q, letter)
++                if t:
++                    e["options"].setdefault(t, 0)
++        return e
++
++    # Every question that was issued, even if nobody has submitted yet.
++    for paper in papers.values():
++        for q in paper:
++            if q.get("question_id"):
++                entry(q)
++
++    for sess in sessions:
++        paper = papers.get(sess.student_slot_id) or first_paper
++        mine = by_session.get(sess.id, {})
++        for q in paper:
++            qid = q.get("question_id")
++            if not qid:
++                continue
++            e = entry(q)
++            e["papers"] += 1
++            if e["voided"]:
++                continue
++            r = mine.get(qid)
++            who = person(sess)
++            if r is None or not answered(r):
++                e["skipped_by"].append(who)
++                continue
++            e["total"] += 1
++            chose = option_text(q, r.selected_answer)
++            if chose:
++                e["options"][chose] = e["options"].get(chose, 0) + 1
++            if r.override_is_correct is not None:
++                who["corrected"] = True
++            if effective_correct(r):
++                e["correct"] += 1
++                e["correct_by"].append(who)
++            else:
++                who["chose"] = chose or "(no answer)"
++                e["wrong_by"].append(who)
++
++    rows = []
++    for e in out.values():
++        e["accuracy_pct"] = round(e["correct"] / e["total"] * 100, 1) if e["total"] else None
++        e["options"] = [{"text": t, "count": n, "is_key": t == e["correct_text"]}
++                        for t, n in sorted(e["options"].items(), key=lambda kv: -kv[1])]
++        rows.append(e)
++    rows.sort(key=lambda x: (x["voided"], x["accuracy_pct"] is None,
++                             x["accuracy_pct"] if x["accuracy_pct"] is not None else 999))
++    return rows
+diff --git a/backend/services/assessment_rekey.py b/backend/services/assessment_rekey.py
+new file mode 100644
+index 0000000..14c5842
+--- /dev/null
++++ b/backend/services/assessment_rekey.py
+@@ -0,0 +1,244 @@
++"""
++Correcting a question's key, or voiding the question, on a paper already sat.
++
++Each coder's paper is frozen at generation (GeneratedAssessmentStudent.
++questions_json) so that editing the bank never changes an exam someone has
++taken. The cost of that rule was that a wrong key found AFTER the sitting
++could only be fixed one coder at a time, with a per-answer override. This
++fixes it once for the whole assessment:
++
++  rekey   the right answer is another option. It is chosen by TEXT, because
++          option order is shuffled per coder, and each paper's letter is found
++          from that text. Every submitted answer to the question is re-graded
++          against it and every affected score recalculated.
++  void    the question is broken or genuinely ambiguous. It stops counting for
++          everyone: out of the score, out of the total, out of every accuracy
++          figure. Answers are kept, so `unvoid` restores the paper exactly.
++
++Scoped to ONE assessment. The same bank question on other papers is left
++alone unless the trainer also asks to correct the bank, which changes papers
++generated from now on, never papers already issued.
++
++A trainer's per-answer correction still wins over the key: it was a judgement
++about one coder's answer and the key change does not undo it. Coders still
++sitting the paper are graded against the new key when they submit, because
++scoring reads the frozen paper at submit time.
++
++Moves scores, so every change is written to the assessment audit log with the
++trainer's name and reason, and the paper keeps a history of its key.
++"""
++import copy
++from typing import Dict, List, Optional
++
++from fastapi import HTTPException
++from sqlalchemy import case, false, true, update
++from sqlalchemy.orm import Session
++from sqlalchemy.orm.attributes import flag_modified
++
++from models import (
++    AssessmentAuditLog, AssessmentQuestion, AssessmentResponse,
++    AssessmentResult, AssessmentSession, GeneratedAssessment,
++    GeneratedAssessmentStudent,
++)
++from services.assessment_question_summary import LETTERS, option_text, parse_paper
++from services.assessment_scoring import DEFAULT_PASS_THRESHOLD, apply_score, effective_correct
++from services.timeutil import utc_now
++
++
++def _letter_for(q: dict, text: str) -> Optional[str]:
++    want = (text or "").strip()
++    for letter in LETTERS:
++        if option_text(q, letter) == want:
++            return letter
++    return None
++
++
++def _chunks(ids: list, size: int = 500):
++    for i in range(0, len(ids), size):
++        yield ids[i:i + size]
++
++
++def _passed(score: Optional[float], mark: float) -> Optional[bool]:
++    return None if score is None else score >= mark
++
++
++def change_question(db: Session, assessment_id: int, question_id: str, *,
++                    action: str, trainer: str, reason: str,
++                    correct_text: Optional[str] = None,
++                    update_bank: bool = False) -> dict:
++    """Apply `action` (rekey / void / unvoid) and return what moved."""
++    if action not in ("rekey", "void", "unvoid"):
++        raise HTTPException(400, "Action must be rekey, void or unvoid.")
++    reason = (reason or "").strip()
++    trainer = (trainer or "").strip()
++    if len(reason) < 5:
++        raise HTTPException(400, "A reason is required: say why the question is being changed.")
++    if not trainer:
++        raise HTTPException(400, "Trainer name is required.")
++
++    paper_row = db.query(GeneratedAssessment).filter(GeneratedAssessment.id == assessment_id).first()
++    if not paper_row:
++        raise HTTPException(404, "Assessment not found")
++    mark = float(paper_row.pass_threshold) if paper_row.pass_threshold else DEFAULT_PASS_THRESHOLD
++
++    slots = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.assessment_id == assessment_id).all()
++    now = utc_now().isoformat()
++    touched: Dict[int, Optional[str]] = {}     # slot id -> the key letter on that paper now
++    old_text = new_text = None
++    for slot in slots:
++        paper = copy.deepcopy(parse_paper(slot.questions_json))
++        hit = next((q for q in paper if q.get("question_id") == question_id), None)
++        if hit is None:
++            continue
++        old_text = old_text or option_text(hit, hit.get("correct_answer"))
++        if action == "rekey":
++            letter = _letter_for(hit, correct_text or "")
++            if letter is None:
++                raise HTTPException(400, "That answer is not one of this question's options.")
++            new_text = option_text(hit, letter)
++            if letter != hit.get("correct_answer"):
++                hit.setdefault("original_correct_answer", hit.get("correct_answer"))
++                hit.setdefault("rekey_history", []).append({
++                    "from": old_text, "to": new_text, "by": trainer, "at": now, "reason": reason})
++                hit["correct_answer"] = letter
++            touched[slot.id] = letter
++        elif action == "void":
++            if not hit.get("voided"):
++                hit["voided"] = {"by": trainer, "at": now, "reason": reason}
++            touched[slot.id] = None
++        else:
++            if hit.get("voided"):
++                hit.setdefault("void_history", []).append(
++                    {**hit["voided"], "restored_by": trainer, "restored_at": now, "restore_reason": reason})
++                hit.pop("voided", None)
++            touched[slot.id] = None
++        slot.questions_json = paper
++        flag_modified(slot, "questions_json")
++
++    if not touched:
++        raise HTTPException(404, "That question is not on this assessment.")
++    if action == "rekey" and new_text == old_text:
++        raise HTTPException(400, "That is already the answer key for this question.")
++
++    # Re-grade the answers already submitted. Sessions not yet submitted are
++    # graded against the corrected paper when they submit.
++    #
++    # Three queries for the whole assessment, then scored in memory: a batch of
++    # 200 coders was ~800 round trips one coder at a time, which against the
++    # production database is the better part of a minute (CLAUDE.md, executemany).
++    papers = {s.id: parse_paper(s.questions_json) for s in slots if s.id in touched}
++    sessions = db.query(AssessmentSession).filter(
++        AssessmentSession.assessment_id == assessment_id,
++        AssessmentSession.student_slot_id.in_(list(touched)),
++    ).all()
++    results = {r.session_id: r for r in db.query(AssessmentResult).filter(
++        AssessmentResult.session_id.in_([s.id for s in sessions] or [-1])).all()}
++    answers: Dict[int, List[AssessmentResponse]] = {}
++    for r in db.query(AssessmentResponse).filter(
++            AssessmentResponse.session_id.in_(list(results) or [-1])).all():
++        answers.setdefault(r.session_id, []).append(r)
++    # Scored in memory on detached copies, then written back in GROUPED
++    # statements below. Left attached, the ORM would flush one UPDATE per
++    # response and per result — psycopg2 sends an UPDATE batch one row per
++    # round trip, the same cost the reads above were batched to avoid.
++    for rows in answers.values():
++        for r in rows:
++            db.expunge(r)
++    for res in results.values():
++        db.expunge(res)
++
++    moved: List[dict] = []
++    to_correct = to_wrong = 0
++    by_letter: Dict[str, List[int]] = {}       # rekey: sessions whose paper keys the answer as this letter
++    score_groups: Dict[tuple, List[int]] = {}  # (correct, total, pct) -> result ids
++    for sess in sessions:
++        res = results.get(sess.id)
++        if res is None:
++            continue
++        before_score = res.score_pct
++        mine = answers.get(sess.id, [])
++        if action == "rekey":
++            by_letter.setdefault(touched[sess.student_slot_id], []).append(sess.id)
++        r = next((x for x in mine if x.question_id == question_id), None)
++        if r is not None:
++            was = None if r.voided else effective_correct(r)
++            if action == "rekey":
++                letter = touched[sess.student_slot_id]
++                r.is_correct = bool(r.selected_answer) and r.selected_answer == letter
++            else:
++                r.voided = action == "void"
++            now_ok = None if r.voided else effective_correct(r)
++            if was is not None and now_ok is not None and was != now_ok:
++                if now_ok:
++                    to_correct += 1
++                else:
++                    to_wrong += 1
++        apply_score(res, mine, papers.get(sess.student_slot_id) or [])
++        score_groups.setdefault((res.correct_count, res.total_questions, res.score_pct), []).append(res.id)
++        if res.score_pct != before_score:
++            moved.append({
++                "coder_name": sess.coder_name, "employee_id": sess.employee_id,
++                "score_before": before_score, "score_after": res.score_pct,
++                "passed_before": _passed(before_score, mark),
++                "passed_after": _passed(res.score_pct, mark),
++            })
++
++    # At most four statements for the answers (one per key letter) and one per
++    # distinct score for the results — a few dozen at any batch size.
++    R = AssessmentResponse.__table__
++    if action == "rekey":
++        for letter, ids in by_letter.items():
++            for chunk in _chunks(ids):
++                db.execute(update(R).where(R.c.question_id == question_id, R.c.session_id.in_(chunk))
++                           .values(is_correct=case((R.c.selected_answer == letter, true()), else_=false())))
++    else:
++        ids = [s.id for s in sessions if s.id in results]
++        for chunk in _chunks(ids):
++            db.execute(update(R).where(R.c.question_id == question_id, R.c.session_id.in_(chunk))
++                       .values(voided=(action == "void")))
++    T = AssessmentResult.__table__
++    for (correct, total, pct), ids in score_groups.items():
++        for chunk in _chunks(ids):
++            db.execute(update(T).where(T.c.id.in_(chunk))
++                       .values(correct_count=correct, total_questions=total, score_pct=pct))
++
++    bank_note = None
++    if update_bank:
++        bank = db.query(AssessmentQuestion).filter(AssessmentQuestion.question_id == question_id).first()
++        if bank is None:
++            bank_note = "Not in the question bank (a standalone question), so only this paper changed."
++        elif action == "rekey":
++            letter = _letter_for({f"option_{k.lower()}": getattr(bank, f"option_{k.lower()}") for k in LETTERS},
++                                 new_text or "")
++            if letter is None:
++                bank_note = "The bank question's options have been edited since, so the bank key was not changed."
++            else:
++                bank.correct_answer = letter
++                bank_note = f"Question bank key set to {letter}."
++        elif action == "void":
++            bank.status = "Inactive"
++            bank_note = "Question retired in the bank (Inactive), so new papers will not draw it."
++        else:
++            bank_note = "Un-voiding does not change the bank; reactivate the question there if it is fixed."
++
++    flips = sum(1 for m in moved if m["passed_before"] != m["passed_after"])
++    verb = {"rekey": f"key changed from \"{old_text}\" to \"{new_text}\"",
++            "void": "voided (counts for no one)",
++            "unvoid": "restored (counts again)"}[action]
++    db.add(AssessmentAuditLog(
++        trainer_name=trainer, action=f"question-{action}",
++        details=(f"Assessment {assessment_id} ({paper_row.assessment_name}), question {question_id}: "
++                 f"{verb}. {len(moved)} score(s) changed, {flips} pass/fail result(s) changed."
++                 f"{' ' + bank_note if bank_note else ''} Reason: {reason}"),
++    ))
++    db.commit()
++    return {
++        "assessment_id": assessment_id, "question_id": question_id, "action": action,
++        "old_key": old_text, "new_key": new_text if action == "rekey" else None,
++        "papers_changed": len(touched),
++        "scores_changed": len(moved), "pass_fail_changed": flips,
++        "answers_now_correct": to_correct, "answers_now_wrong": to_wrong,
++        "changes": sorted(moved, key=lambda m: (m["coder_name"] or "").lower()),
++        "bank": bank_note, "pass_mark": mark,
++    }
+diff --git a/backend/services/assessment_scoring.py b/backend/services/assessment_scoring.py
+index 4308fe9..715bf92 100644
+--- a/backend/services/assessment_scoring.py
++++ b/backend/services/assessment_scoring.py
+@@ -22,6 +22,11 @@ from models import (
+ )
+ from services.timeutil import as_utc, utc_now
+ 
++# The bar a paper with no pass_threshold of its own is judged against. One
++# home, because the drill-down, the exports and a re-key's pass/fail count must
++# all judge the same paper the same way.
++DEFAULT_PASS_THRESHOLD = 90.0
++
+ 
+ def questions_for_session(session: AssessmentSession, db: Session) -> list:
+     """This coder's dedicated question set, as served."""
+@@ -49,9 +54,24 @@ def answered(response: AssessmentResponse) -> bool:
+     accuracy denominator. A trainer can still correct such a response, so an
+     override makes it count.
+     """
++    if getattr(response, "voided", False):
++        # A voided question counts for no one, so it is not "attempted" for any
++        # figure — every accuracy reader gates on this function, which is how a
++        # void reaches them all at once rather than reader by reader.
++        return False
+     return response.is_correct is not None or response.override_is_correct is not None
+ 
+ 
++def is_voided(question: dict) -> bool:
++    """Whether a frozen paper question has been voided for its assessment."""
++    return bool(question.get("voided"))
++
++
++def scored_total(questions: list) -> int:
++    """How many questions on a paper count towards its score."""
++    return sum(1 for q in questions if not is_voided(q))
++
++
+ def effective_correct(response: AssessmentResponse) -> bool:
+     """
+     Whether this answer counts as right — the trainer's verdict where one
+@@ -82,14 +102,25 @@ def rescore_session(session: AssessmentSession, db: Session) -> Optional[Assessm
+     responses = db.query(AssessmentResponse).filter(
+         AssessmentResponse.session_id == session.id
+     ).all()
+-    correct = sum(1 for r in responses if effective_correct(r))
++    apply_score(result, responses, questions_for_session(session, db))
++    return result
++
+ 
++def apply_score(result: AssessmentResult, responses: list, questions: list) -> None:
++    """
++    Write a result's correct count, total and score from responses already in
++    hand. Split out so a change touching every coder at once (a key corrected
++    for a whole assessment) can load everything in a few queries and score in
++    memory, rather than paying three round trips per coder.
++    """
++    correct = sum(1 for r in responses if not r.voided and effective_correct(r))
+     result.correct_count = correct
+     # total_questions comes from the paper, not the answer count: a question the
+-    # coder never reached still counts against them.
+-    total = result.total_questions or len(responses)
++    # coder never reached still counts against them. A voided question counts
++    # for nobody, answered or not, so it leaves the total too.
++    total = scored_total(questions) if questions else (result.total_questions or len(responses))
++    result.total_questions = total
+     result.score_pct = round((correct / total) * 100, 1) if total else 0.0
+-    return result
+ 
+ 
+ def score_session(session: AssessmentSession, db: Session, questions: Optional[list] = None):
+@@ -101,6 +132,7 @@ def score_session(session: AssessmentSession, db: Session, questions: Optional[l
+         questions = questions_for_session(session, db)
+ 
+     q_map = {q["question_id"]: q["correct_answer"] for q in questions}
++    voided = {q["question_id"] for q in questions if is_voided(q)}
+ 
+     responses = db.query(AssessmentResponse).filter(
+         AssessmentResponse.session_id == session.id
+@@ -110,10 +142,12 @@ def score_session(session: AssessmentSession, db: Session, questions: Optional[l
+     for r in responses:
+         expected = q_map.get(r.question_id)
+         r.is_correct = (r.selected_answer == expected) if r.selected_answer and expected else False
+-        if r.is_correct:
++        # Voided while this coder was still sitting the paper.
++        r.voided = r.question_id in voided
++        if r.is_correct and not r.voided:
+             correct += 1
+ 
+-    total = len(questions)
++    total = scored_total(questions)
+     now = utc_now()
+     started = as_utc(session.started_at)
+ 
+diff --git a/backend/tests/test_assessment_question_rekey.py b/backend/tests/test_assessment_question_rekey.py
+new file mode 100644
+index 0000000..38e8827
+--- /dev/null
++++ b/backend/tests/test_assessment_question_rekey.py
+@@ -0,0 +1,314 @@
++"""
++Who got each question right or wrong, and correcting a question's key after
++the paper was sat (CR-005-Dec).
++
++Every coder's paper is frozen with its own option order, so these tests sit
++real papers and pick answers BY TEXT, the same way the feature works. The pool
++is the whole paper (12 of 12), so every coder carries every question and the
++cases are forced rather than left to the random draw.
++"""
++import io
++import json
++
++from openpyxl import load_workbook
++
++from conftest import seed_question_pool
++from xlsx_layout import load_content
++
++from models import (
++    AssessmentAuditLog, AssessmentQuestion, AssessmentResponse, AssessmentResult,
++    AssessmentSession, GeneratedAssessmentStudent,
++)
++
++AUTH = {"passphrase": "test-passphrase"}
++TARGET = "IP-DRG-E0"
++
++
++def _paper(db, sess):
++    slot = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.id == sess.student_slot_id).first()
++    qs = slot.questions_json
++    return json.loads(qs) if isinstance(qs, str) else qs
++
++
++def _letter(q, text):
++    return next(l for l in "ABCD" if q[f"option_{l.lower()}"] == text)
++
++
++def _sit_three(client, db, threshold=90, submit=(True, True, True)):
++    """
++    Three coders sit all 12 questions correctly, except on TARGET:
++    Ann picks Option A (the key), Ben picks Option B, Cal leaves it blank.
++    """
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Rekey", "batch_name": "W1",
++        "coders": [{"coder_name": n, "employee_id": e}
++                   for n, e in (("Ann", "E1"), ("Ben", "E2"), ("Cal", "E3"))],
++        "duration_minutes": 30, "total_questions": 12,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False,
++        "randomise": True, "pass_threshold": threshold,
++    }).json()
++    aid = gen["assessment_id"]
++    tokens = {s["coder_name"]: s["session_token"] for s in gen["sessions"]}
++    picks = {"Ann": "Option A", "Ben": "Option B", "Cal": None}
++    for (name, token), do_submit in zip(tokens.items(), submit):
++        client.post(f"/assessment/take/{token}/start")
++        sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first()
++        for i, q in enumerate(_paper(db, sess)):
++            if q["question_id"] == TARGET:
++                if picks[name] is None:
++                    continue
++                pick = _letter(q, picks[name])
++            else:
++                pick = q["correct_answer"]
++            client.post(f"/assessment/take/{token}/answer", json={
++                "question_index": i, "question_id": q["question_id"], "selected_answer": pick})
++        if do_submit:
++            client.post(f"/assessment/take/{token}/submit", json={"auto_submitted": False})
++    return aid, tokens
++
++
++def _score(db, token):
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first()
++    return db.query(AssessmentResult).filter(AssessmentResult.session_id == sess.id).first()
++
++
++def _change(client, aid, **body):
++    body = {"reason": "Key was wrong per OCG", "trainer_name": "Tess", **body}
++    return client.post(f"/assessment/{aid}/question/{TARGET}/change", params=AUTH, json=body)
++
++
++def _target(client, aid):
++    rows = client.get(f"/assessment/{aid}/question-summary", params=AUTH).json()["questions"]
++    return next(r for r in rows if r["question_id"] == TARGET)
++
++
++# ── 1. Who got each question right or wrong ──────────────────────────────────
++
++def test_summary_names_each_outcome_and_what_the_wrong_ones_chose(client, db):
++    aid, _ = _sit_three(client, db)
++    t = _target(client, aid)
++    assert [p["coder_name"] for p in t["correct_by"]] == ["Ann"]
++    assert [(p["coder_name"], p["chose"]) for p in t["wrong_by"]] == [("Ben", "Option B")]
++    assert [p["coder_name"] for p in t["skipped_by"]] == ["Cal"]
++    assert t["correct_text"] == "Option A"
++    assert (t["correct"], t["total"], t["accuracy_pct"]) == (1, 2, 50.0)
++    # Tallied by TEXT even though each coder saw a different letter order.
++    tally = {o["text"]: o["count"] for o in t["options"]}
++    assert tally["Option A"] == 1 and tally["Option B"] == 1
++
++
++def test_summary_is_open_to_view_without_the_passphrase(client, db):
++    """The user's decision: who answered what is a trainer view, not a secret."""
++    aid, _ = _sit_three(client, db)
++    assert client.get(f"/assessment/{aid}/question-summary").status_code == 200
++
++
++def test_responses_export_has_question_sheets_with_names(client, db):
++    aid, _ = _sit_three(client, db)
++    wb = load_content(client.get(f"/assessment/{aid}/export-responses.xlsx").content)
++    assert {"Responses", "Question Summary", "Answers by Person"} <= set(wb.sheetnames)
++    ws = wb["Question Summary"]
++    head = [c.value for c in ws[1]]
++    row = next(r for r in ws.iter_rows(min_row=2, values_only=True) if r[0] == TARGET)
++    rec = dict(zip(head, row))
++    assert rec["Answered correctly"] == "Ann (E1)"
++    # Names sit on one unwrapped line, so a big batch cannot make the row tall.
++    names_cell = next(c for c in ws[1] if c.value == "Answered correctly").column
++    assert not ws.cell(row=2, column=names_cell).alignment.wrap_text
++    assert rec["Answered wrong (and what they chose)"] == "Ben (E2) chose: Option B"
++    assert rec["Not answered (who)"] == "Cal (E3)"
++    people = wb["Answers by Person"]
++    head = [c.value for c in people[1]]
++    ben = [dict(zip(head, r)) for r in people.iter_rows(min_row=2, values_only=True)
++           if r[0] == "Ben" and r[2] == TARGET]
++    assert ben and ben[0]["Result"] == "Wrong" and ben[0]["Their answer"] == "Option B"
++
++
++def test_responses_row_colour_uses_the_papers_own_pass_mark(client, db):
++    """Ben's 11 of 12 is 91.7%: green under the old fixed 80, a FAIL at this paper's 95."""
++    aid, _ = _sit_three(client, db, threshold=95)
++    ws = load_workbook(io.BytesIO(client.get(f"/assessment/{aid}/export-responses.xlsx").content))["Responses"]
++    ben = next(r for r in ws.iter_rows(min_row=2) if r[0].value == "Ben")   # 11 of 12
++    assert ben[0].fill.fgColor.rgb.endswith("FEE2E2")   # fail fill, not the old fixed-80 green
++
++
++# ── 2. Correcting the key ─────────────────────────────────────────────────────
++
++def test_rekey_regrades_every_submitted_paper_and_reports_pass_fail_moves(client, db):
++    aid, tokens = _sit_three(client, db, threshold=90)
++    before = {n: _score(db, t).score_pct for n, t in tokens.items()}
++    assert before["Ann"] == 100.0 and before["Ben"] < 100.0
++
++    out = _change(client, aid, action="rekey", correct_text="Option B")
++    assert out.status_code == 200, out.text
++    body = out.json()
++    assert body["old_key"] == "Option A" and body["new_key"] == "Option B"
++    assert body["answers_now_correct"] == 1 and body["answers_now_wrong"] == 1
++    db.expire_all()
++    after = {n: _score(db, t).score_pct for n, t in tokens.items()}
++    assert after["Ann"] == before["Ben"] and after["Ben"] == before["Ann"]
++    assert after["Cal"] == before["Cal"]                 # blank stays blank
++    # Every paper now carries B's letter as its key, with a history.
++    for t in tokens.values():
++        sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == t).first()
++        q = next(q for q in _paper(db, sess) if q["question_id"] == TARGET)
++        assert q[f"option_{q['correct_answer'].lower()}"] == "Option B"
++        assert q["rekey_history"][0]["from"] == "Option A"
++    log = db.query(AssessmentAuditLog).filter(AssessmentAuditLog.action == "question-rekey").one()
++    assert "Key was wrong per OCG" in log.details and log.trainer_name == "Tess"
++
++
++def test_rekey_leaves_a_trainers_own_correction_standing(client, db):
++    aid, tokens = _sit_three(client, db)
++    ben = db.query(AssessmentSession).filter(AssessmentSession.session_token == tokens["Ben"]).first()
++    idx = next(i for i, q in enumerate(_paper(db, ben)) if q["question_id"] == TARGET)
++    client.post(f"/assessment/{aid}/session/{ben.id}/response/{idx}/override", params=AUTH,
++                json={"is_correct": False, "reason": "Discussed: guessed", "trainer_name": "Tess"})
++    _change(client, aid, action="rekey", correct_text="Option B")
++    db.expire_all()
++    t = _target(client, aid)
++    assert "Ben" in [p["coder_name"] for p in t["wrong_by"]]
++
++
++def test_a_coder_still_sitting_is_graded_against_the_new_key_and_never_sees_it(client, db):
++    aid, tokens = _sit_three(client, db, submit=(True, False, True))
++    _change(client, aid, action="rekey", correct_text="Option B")
++    # Resuming re-serves the paper: it must carry no trace of the key.
++    served = client.post(f"/assessment/take/{tokens['Ben']}/start")
++    assert served.status_code == 200
++    q = next(q for q in served.json()["questions"] if q["question_id"] == TARGET)
++    assert not {"correct_answer", "rekey_history", "original_correct_answer"} & set(q)
++    client.post(f"/assessment/take/{tokens['Ben']}/submit", json={"auto_submitted": False})
++    db.expire_all()
++    assert _score(db, tokens["Ben"]).score_pct == 100.0
++
++
++def test_rekey_to_an_option_that_does_not_exist_is_refused(client, db):
++    aid, _ = _sit_three(client, db)
++    assert _change(client, aid, action="rekey", correct_text="Option Z").status_code == 400
++    assert _change(client, aid, action="rekey", correct_text="Option A").status_code == 400
++
++
++def test_change_needs_the_passphrase_and_a_reason(client, db):
++    aid, _ = _sit_three(client, db)
++    r = client.post(f"/assessment/{aid}/question/{TARGET}/change",
++                    json={"action": "void", "reason": "broken", "trainer_name": "T"})
++    assert r.status_code == 403
++    assert _change(client, aid, action="void", reason="no").status_code == 400
++
++
++def test_bank_is_corrected_only_when_asked(client, db):
++    aid, _ = _sit_three(client, db)
++    _change(client, aid, action="rekey", correct_text="Option B")
++    bank = db.query(AssessmentQuestion).filter(AssessmentQuestion.question_id == TARGET).one()
++    assert bank.correct_answer == "A"
++    _change(client, aid, action="rekey", correct_text="Option C", update_bank=True)
++    db.expire_all()
++    assert db.query(AssessmentQuestion).filter(AssessmentQuestion.question_id == TARGET).one().correct_answer == "C"
++
++
++# ── Voiding ───────────────────────────────────────────────────────────────────
++
++def test_void_drops_the_question_from_every_score_and_figure(client, db):
++    aid, tokens = _sit_three(client, db)
++    assert _change(client, aid, action="void").status_code == 200
++    db.expire_all()
++    for name in ("Ann", "Ben", "Cal"):
++        res = _score(db, tokens[name])
++        assert res.total_questions == 11
++        assert res.correct_count == 11 and res.score_pct == 100.0
++    t = _target(client, aid)
++    assert t["voided"] and t["total"] == 0 and not t["wrong_by"]
++    drill = client.get(f"/assessment/analytics/assessment/{aid}").json()
++    row = next(q for q in drill["question_accuracy"] if q["question_id"] == TARGET)
++    assert row["voided"] and row["total"] == 0
++    assert sum(tp["total"] for tp in drill["topic_breakdown"]) == 11 * 3 - 0
++    # The review shows it, uncounted.
++    ann = db.query(AssessmentSession).filter(AssessmentSession.session_token == tokens["Ann"]).first()
++    rev = client.get(f"/assessment/{aid}/session/{ann.id}/review").json()
++    vq = next(q for q in rev["questions"] if q["question_id"] == TARGET)
++    assert vq["voided"] and vq["is_correct"] is False
++
++
++def test_a_voided_answer_cannot_be_corrected_one_coder_at_a_time(client, db):
++    aid, tokens = _sit_three(client, db)
++    _change(client, aid, action="void")
++    ben = db.query(AssessmentSession).filter(AssessmentSession.session_token == tokens["Ben"]).first()
++    idx = next(i for i, q in enumerate(_paper(db, ben)) if q["question_id"] == TARGET)
++    r = client.post(f"/assessment/{aid}/session/{ben.id}/response/{idx}/override", params=AUTH,
++                    json={"is_correct": True, "reason": "Should count", "trainer_name": "Tess"})
++    assert r.status_code == 400
++
++
++def test_unvoid_restores_the_paper_exactly(client, db):
++    aid, tokens = _sit_three(client, db)
++    before = {n: (_score(db, t).correct_count, _score(db, t).total_questions) for n, t in tokens.items()}
++    _change(client, aid, action="void")
++    _change(client, aid, action="unvoid")
++    db.expire_all()
++    after = {n: (_score(db, t).correct_count, _score(db, t).total_questions) for n, t in tokens.items()}
++    assert after == before
++    assert db.query(AssessmentResponse).filter(AssessmentResponse.voided.is_(True)).count() == 0
++
++
++# ── Scale ─────────────────────────────────────────────────────────────────────
++
++def _sit_many(client, db, n):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Scale", "batch_name": "W1",
++        "coders": [{"coder_name": f"Coder {i:03}", "employee_id": f"E{i:03}"} for i in range(n)],
++        "duration_minutes": 30, "total_questions": 12,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False, "randomise": True,
++    }).json()
++    for s in gen["sessions"]:
++        t = s["session_token"]
++        client.post(f"/assessment/take/{t}/start")
++        sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == t).first()
++        for i, q in enumerate(_paper(db, sess)):
++            client.post(f"/assessment/take/{t}/answer", json={
++                "question_index": i, "question_id": q["question_id"], "selected_answer": q["correct_answer"]})
++        client.post(f"/assessment/take/{t}/submit", json={"auto_submitted": False})
++    return gen["assessment_id"]
++
++
++def _statements(engine, fn):
++    """(statements other than the per-paper write, per-paper write ROWS) issued by fn()."""
++    from sqlalchemy import event
++    seen = {"other": 0, "paper_rows": 0}
++
++    def count(conn, cursor, statement, params, context, executemany):
++        if statement.lstrip().upper().startswith("UPDATE GENERATED_ASSESSMENT_STUDENTS"):
++            seen["paper_rows"] += len(params) if executemany else 1
++        else:
++            # Row by row: psycopg2 sends an executemany one row per round trip,
++            # so counting the CALL would hide exactly the cost being guarded.
++            seen["other"] += len(params) if executemany else 1
++    event.listen(engine, "before_cursor_execute", count)
++    try:
++        fn()
++    finally:
++        event.remove(engine, "before_cursor_execute", count)
++    return seen
++
++
++def test_rekey_and_void_cost_a_fixed_number_of_statements_whatever_the_batch(client, db, engine):
++    """
++    A batch of 200 one coder at a time was ~800 round trips. Everything but the
++    paper itself (one row per coder: each paper has its own option order) must
++    be a fixed handful of statements, so 25 coders cost what 3 do.
++    """
++    aid = _sit_many(client, db, 25)
++    rekey = _statements(engine, lambda: _change(client, aid, action="rekey", correct_text="Option B"))
++    void = _statements(engine, lambda: _change(client, aid, action="void"))
++    assert rekey["paper_rows"] == 25 and void["paper_rows"] == 25
++    # Reads, grouped writes, the audit log and the request's own overhead.
++    assert rekey["other"] <= 25, rekey
++    assert void["other"] <= 25, void
++    db.expire_all()
++    assert all(r.score_pct == 100.0 and r.total_questions == 11
++               for r in db.query(AssessmentResult).all())
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 19e8041..6055584 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -375,6 +375,47 @@ export async function getAssessmentAnalyticsByAssessment(assessmentId: number) {
+   return data
+ }
+ 
++export interface QuestionPerson {
++  session_id: number; coder_name: string; employee_id: string | null
++  chose?: string; corrected?: boolean
++}
++export interface QuestionSummaryRow {
++  question_id: string; question_text: string; topic: string; specialty: string; difficulty: string
++  correct_text: string; voided: boolean; rekey_history: { from: string; to: string; by: string; at: string; reason: string }[]
++  options: { text: string; count: number; is_key: boolean }[]
++  correct: number; total: number; papers: number; accuracy_pct: number | null
++  correct_by: QuestionPerson[]; wrong_by: QuestionPerson[]; skipped_by: QuestionPerson[]
++}
++
++/**
++ * Per question: the key, the option tally, and who answered right, wrong
++ * (with their choice) or not at all. Open to view; changing a question is gated.
++ */
++export async function getAssessmentQuestionSummary(assessmentId: number) {
++  const { data } = await api.get(`/assessment/${assessmentId}/question-summary`)
++  return data.questions as QuestionSummaryRow[]
++}
++
++/**
++ * Correct a question's key (by option TEXT), void it, or restore it, across
++ * every paper of one assessment. Re-grades submitted papers; audit-logged.
++ */
++export async function changeAssessmentQuestion(
++  assessmentId: number, questionId: string,
++  body: { action: 'rekey' | 'void' | 'unvoid'; reason: string; trainer_name: string
++          correct_text?: string; update_bank?: boolean },
++  passphrase?: string,
++) {
++  const { data } = await api.post(
++    `/assessment/${assessmentId}/question/${encodeURIComponent(questionId)}/change`,
++    body, adminAuth(passphrase ?? getPassphrase()))
++  return data as {
++    old_key: string; new_key: string | null; papers_changed: number
++    scores_changed: number; pass_fail_changed: number
++    answers_now_correct: number; answers_now_wrong: number; bank: string | null
++  }
++}
++
+ export async function getAssessmentAnalyticsCoder(
+   coderName: string,
+   employeeId?: string,
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index 693b9cd..ce0f262 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -45,6 +45,9 @@ interface ReviewQuestion {
+   override_by: string | null
+   override_at: string | null
+   answered: boolean
++  /** Voided for the whole assessment after the sitting: shown, never counted. */
++  voided?: boolean
++  key_corrected?: boolean
+ }
+ interface ReviewData {
+   coder_name: string
+@@ -509,9 +512,9 @@ export function SessionsView() {
+                 {/* Questions */}
+                 <div style={{ padding: '16px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+                   {reviewData.questions.map((q, qi) => (
+-                    <div key={qi} style={{ border: `1.5px solid ${q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
++                    <div key={qi} style={{ border: `1.5px solid ${q.voided ? '#e5e7eb' : q.answered ? (q.is_correct ? '#86efac' : '#fca5a5') : '#e5e7eb'}`, borderRadius: 10, overflow: 'hidden' }}>
+                       {/* Q header */}
+-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
++                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '12px 16px', background: q.voided ? '#fafafa' : q.answered ? (q.is_correct ? '#f0fdf4' : '#fef2f2') : '#fafafa' }}>
+                         <span style={{ fontWeight: 800, fontSize: 12, color: '#6b7280', minWidth: 28 }}>Q{qi + 1}</span>
+                         <div style={{ flex: 1 }}>
+                           <div style={{ fontSize: 13, fontWeight: 600, color: '#111', lineHeight: 1.5 }}>{q.question_text}</div>
+@@ -522,7 +525,15 @@ export function SessionsView() {
+                           </div>
+                         </div>
+                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+-                          {q.answered ? (
++                          {q.key_corrected && (
++                            <span title="The answer key was corrected after this paper was sat; it is graded on the corrected key."
++                              style={{ fontSize: 10, fontWeight: 800, color: '#7c3aed', background: '#ede9fe', borderRadius: 20, padding: '2px 8px' }}>
++                              KEY CORRECTED
++                            </span>
++                          )}
++                          {q.voided ? (
++                            <span style={{ fontSize: 12, color: '#6b7280', fontWeight: 700 }}>Voided, not scored</span>
++                          ) : q.answered ? (
+                             q.is_correct
+                               ? <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#15803d' }}><CheckCircle size={14} /> Correct</span>
+                               : <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 700, color: '#dc2626' }}><XCircle size={14} /> Wrong</span>
+@@ -535,7 +546,7 @@ export function SessionsView() {
+                               CORRECTED
+                             </span>
+                           )}
+-                          {q.answered && (
++                          {q.answered && !q.voided && (
+                             <button
+                               onClick={() => { setCorrecting(correcting === qi ? null : qi); setReason(q.override_reason || '') }}
+                               style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', padding: 0 }}>
+diff --git a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+index 874149c..0457fdc 100644
+--- a/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
++++ b/frontend/src/pages/assessment/analytics/AssessmentDrillTab.tsx
+@@ -1,7 +1,10 @@
+ import { useState, useEffect, useMemo } from 'react'
+ import toast from 'react-hot-toast'
+ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Cell } from 'recharts'
+-import { getAssessmentAnalyticsByAssessment, listAssessmentHistory } from '../../../api'
++import { ChevronDown, ChevronRight } from 'lucide-react'
++import { getAssessmentAnalyticsByAssessment, getAssessmentQuestionSummary, listAssessmentHistory, QuestionSummaryRow } from '../../../api'
++import { errorMessage } from '../../../api/errors'
++import { QuestionDetail, VOIDED_BADGE, REKEY_BADGE } from './QuestionDetail'
+ import { scoreColor, bandColor, fmt, fmtTime, KpiCard, Panel, DiffBadge, PassBadge, LoadingSpinner, EmptyState, rateColor, inputStyle } from './helpers'
+ import { usePagination } from '../../../components/Paginator'
+ 
+@@ -12,6 +15,8 @@ export function AssessmentDrillTab() {
+   const [loading, setLoading] = useState(false)
+   const [listLoading, setListLoading] = useState(true)
+   const [assessmentQuery, setAssessmentQuery] = useState('')
++  // Bumped after a question's key is corrected, so the figures reload.
++  const [reloadKey, setReloadKey] = useState(0)
+ 
+   const filteredAssessments = useMemo(() => {
+     const q = assessmentQuery.trim().toLowerCase()
+@@ -36,13 +41,14 @@ export function AssessmentDrillTab() {
+ 
+   useEffect(() => {
+     if (selectedId == null) return
+-    setLoading(true)
+-    setData(null)
++    // A reload after a key change keeps the screen in place rather than
++    // blanking it, so the trainer stays on the question they just changed.
++    if (!reloadKey) { setLoading(true); setData(null) }
+     getAssessmentAnalyticsByAssessment(selectedId)
+       .then(setData)
+       .catch(() => toast.error('Failed to load assessment analytics'))
+       .finally(() => setLoading(false))
+-  }, [selectedId])
++  }, [selectedId, reloadKey])
+ 
+   return (
+     <div>
+@@ -61,7 +67,7 @@ export function AssessmentDrillTab() {
+             <select
+               style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #e5e7eb', fontSize: 13, background: 'white', cursor: 'pointer', minWidth: 300 }}
+               value={selectedId ?? ''}
+-              onChange={(e) => setSelectedId(e.target.value ? Number(e.target.value) : null)}
++              onChange={(e) => { setReloadKey(0); setSelectedId(e.target.value ? Number(e.target.value) : null) }}
+             >
+               <option value="">— Choose an assessment —</option>
+               {filteredAssessments.map((a: any) => (
+@@ -80,7 +86,7 @@ export function AssessmentDrillTab() {
+       {loading && <LoadingSpinner />}
+       {!loading && selectedId && !data && <EmptyState message="No data found for this assessment." />}
+       {!loading && !selectedId && <EmptyState message="Select an assessment above to see detailed analytics." />}
+-      {data && !loading && <AssessmentDrillContent data={data} />}
++      {data && !loading && <AssessmentDrillContent data={data} onChanged={() => setReloadKey(k => k + 1)} />}
+     </div>
+   )
+ }
+@@ -156,8 +162,36 @@ function CoderResultsTable({ rows, passThreshold }: { rows: any[]; passThreshold
+   )
+ }
+ 
+-function QuestionAccuracyTable({ rows }: { rows: any[] }) {
++function QuestionAccuracyTable({ rows, assessmentId, onChanged }: {
++  rows: any[]; assessmentId: number; onChanged: () => void
++}) {
+   const [query, setQuery] = useState('')
++  // Who answered what, loaded once on the first question opened.
++  const [openId, setOpenId] = useState<string | null>(null)
++  const [summary, setSummary] = useState<Record<string, QuestionSummaryRow> | null>(null)
++  const [summaryLoading, setSummaryLoading] = useState(false)
++
++  async function loadSummary() {
++    setSummaryLoading(true)
++    try {
++      const qs = await getAssessmentQuestionSummary(assessmentId)
++      setSummary(Object.fromEntries(qs.map(q => [q.question_id, q])))
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not load who answered what'))
++    } finally { setSummaryLoading(false) }
++  }
++
++  function toggle(qid: string) {
++    const next = openId === qid ? null : qid
++    setOpenId(next)
++    if (next && !summary && !summaryLoading) loadSummary()
++  }
++
++  function changed() {
++    setSummary(null)
++    loadSummary()
++    onChanged()
++  }
+   const [topic, setTopic] = useState('')
+   const [difficulty, setDifficulty] = useState('')
+   const [missedOnly, setMissedOnly] = useState(false)
+@@ -207,11 +241,17 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+             </tr>
+           </thead>
+           <tbody>
+-            {pageData.map((q: any, i: number) => (
+-              <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
++            {pageData.map((q: any) => [
++              <tr key={q.question_id} onClick={() => toggle(q.question_id)}
++                style={{ borderBottom: '1px solid #f3f4f6', cursor: 'pointer', background: openId === q.question_id ? '#faf5ff' : undefined }}>
+                 <td style={{ padding: '9px 12px', minWidth: 320 }}>
+-                  <div style={{ fontWeight: 600, color: '#111', fontSize: 12 }}>{q.question_id}</div>
+-                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4 }}>{q.question_text}</div>
++                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#111', fontSize: 12 }}>
++                    {openId === q.question_id ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
++                    {q.question_id}
++                    {q.voided && <span style={VOIDED_BADGE}>VOIDED</span>}
++                    {q.key_corrected && <span style={REKEY_BADGE}>KEY CORRECTED</span>}
++                  </div>
++                  <div style={{ color: '#6b7280', fontSize: 11, marginTop: 2, lineHeight: 1.4, paddingLeft: 19 }}>{q.question_text}</div>
+                 </td>
+                 <td style={{ padding: '9px 12px', color: '#374151', fontSize: 12 }}>{q.topic}</td>
+                 <td style={{ padding: '9px 12px' }}><DiffBadge diff={q.difficulty} /></td>
+@@ -228,8 +268,19 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+                   </div>
+                 </td>
+                 <td style={{ padding: '9px 12px', color: '#6b7280', fontSize: 12 }}>{q.correct}/{q.total}</td>
+-              </tr>
+-            ))}
++              </tr>,
++              openId === q.question_id && (
++                <tr key={`${q.question_id}-detail`}>
++                  <td colSpan={5} style={{ padding: 0 }}>
++                    {summary && summary[q.question_id] ? (
++                      <QuestionDetail assessmentId={assessmentId} q={summary[q.question_id]} onChanged={changed} />
++                    ) : (
++                      <div style={{ padding: '12px 16px', fontSize: 12, color: '#9ca3af' }}>Loading…</div>
++                    )}
++                  </td>
++                </tr>
++              ),
++            ])}
+           </tbody>
+         </table>
+         {filteredRows.length === 0 && <EmptyState message="No questions match the current filters." />}
+@@ -239,7 +290,7 @@ function QuestionAccuracyTable({ rows }: { rows: any[] }) {
+   )
+ }
+ 
+-function AssessmentDrillContent({ data }: { data: any }) {
++function AssessmentDrillContent({ data, onChanged }: { data: any; onChanged: () => void }) {
+   const statusCounts = data.status_counts || {}
+   return (
+     <div>
+@@ -354,7 +405,10 @@ function AssessmentDrillContent({ data }: { data: any }) {
+ 
+       {data.question_accuracy && data.question_accuracy.length > 0 && (
+         <Panel title="Question Accuracy (Most-Missed First)">
+-          <QuestionAccuracyTable rows={data.question_accuracy} />
++          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>
++            Open a question to see who answered it right or wrong, and to correct its key or void it.
++          </div>
++          <QuestionAccuracyTable rows={data.question_accuracy} assessmentId={data.assessment_id} onChanged={onChanged} />
+         </Panel>
+       )}
+     </div>
+diff --git a/frontend/src/pages/assessment/analytics/QuestionDetail.tsx b/frontend/src/pages/assessment/analytics/QuestionDetail.tsx
+new file mode 100644
+index 0000000..ac3b32f
+--- /dev/null
++++ b/frontend/src/pages/assessment/analytics/QuestionDetail.tsx
+@@ -0,0 +1,202 @@
++import { useState } from 'react'
++import toast from 'react-hot-toast'
++import { CheckCircle, XCircle, MinusCircle } from 'lucide-react'
++import { changeAssessmentQuestion, QuestionPerson, QuestionSummaryRow } from '../../../api'
++import { getPassphrase, rememberPassphrase, forgetPassphrase } from '../../../api/assessmentAuth'
++import { errorMessage } from '../../../api/errors'
++import { inputStyle } from './helpers'
++
++/**
++ * One question of one assessment, opened from the drill-down: who answered it
++ * right, who answered it wrong and with what, who left it blank — and, for a
++ * question that turns out to be wrong, the one place its key is corrected or
++ * the question voided for everyone who sat it.
++ *
++ * Options are shown and chosen by TEXT: every coder saw them in a different
++ * order, so a letter means nothing outside one paper.
++ */
++
++const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
++
++export const VOIDED_BADGE = { fontSize: 10, fontWeight: 800, color: '#6b7280', background: '#f3f4f6',
++                              borderRadius: 20, padding: '2px 8px' } as const
++export const REKEY_BADGE = { fontSize: 10, fontWeight: 800, color: '#7c3aed', background: '#ede9fe',
++                             borderRadius: 20, padding: '2px 8px' } as const
++
++function People({ title, icon, people, colour, choice }: {
++  title: string; icon: any; people: QuestionPerson[]; colour: string; choice?: boolean
++}) {
++  return (
++    <div style={{ flex: 1, minWidth: 200 }}>
++      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: colour, marginBottom: 6 }}>
++        {icon} {title} ({people.length})
++      </div>
++      {people.length === 0
++        ? <div style={{ fontSize: 12, color: '#9ca3af' }}>No one</div>
++        : (
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 220, overflowY: 'auto' }}>
++            {people.map(p => (
++              <div key={p.session_id} style={{ fontSize: 12, color: '#374151' }}>
++                <strong>{p.coder_name}</strong>
++                {p.employee_id && <span style={{ color: '#9ca3af' }}> · {p.employee_id}</span>}
++                {choice && <div style={{ fontSize: 11, color: '#9a3412', paddingLeft: 8 }}>chose: {p.chose}</div>}
++                {p.corrected && <span style={{ ...REKEY_BADGE, marginLeft: 6 }}>CORRECTED</span>}
++              </div>
++            ))}
++          </div>
++        )}
++    </div>
++  )
++}
++
++export function QuestionDetail({ assessmentId, q, onChanged }: {
++  assessmentId: number; q: QuestionSummaryRow; onChanged: () => void
++}) {
++  const [mode, setMode] = useState<'' | 'rekey' | 'void' | 'unvoid'>('')
++  const [newKey, setNewKey] = useState('')
++  const [reason, setReason] = useState('')
++  const [bank, setBank] = useState(false)
++  const [saving, setSaving] = useState(false)
++  // Viewing is open; CHANGING a question moves scores, so it needs the
++  // passphrase — asked here only when this tab has not already proved it.
++  const [pass, setPass] = useState('')
++  // Each list scrolls inside a fixed height, so the page never grows with the
++  // batch; past a handful of names, a search finds one person across all three.
++  const [who, setWho] = useState('')
++  const everyone = q.correct_by.length + q.wrong_by.length + q.skipped_by.length
++  const match = (p: QuestionPerson) => !who.trim() ||
++    `${p.coder_name} ${p.employee_id || ''}`.toLowerCase().includes(who.trim().toLowerCase())
++
++  async function apply() {
++    if (!mode) return
++    if (reason.trim().length < 5) { toast.error('Enter a reason before changing the question.'); return }
++    if (mode === 'rekey' && !newKey) { toast.error('Choose the correct answer.'); return }
++    const what = mode === 'rekey'
++      ? `Change the correct answer to "${newKey}"`
++      : mode === 'void' ? 'Void this question so it counts for no one' : 'Restore this question so it counts again'
++    if (!window.confirm(`${what} on every paper of this assessment?\n\nSubmitted papers are re-graded now, and the change is recorded in the audit log with your name.`)) return
++    const passphrase = getPassphrase() || pass.trim()
++    if (!passphrase) { toast.error('Enter the trainer passphrase.'); return }
++    setSaving(true)
++    try {
++      const out = await changeAssessmentQuestion(assessmentId, q.question_id, {
++        action: mode, reason: reason.trim(), trainer_name: trainerName(),
++        correct_text: mode === 'rekey' ? newKey : undefined, update_bank: bank,
++      }, passphrase)
++      if (pass.trim()) rememberPassphrase(pass.trim())
++      setPass('')
++      toast.success(`${out.scores_changed} score${out.scores_changed === 1 ? '' : 's'} changed` +
++        (out.pass_fail_changed ? `, ${out.pass_fail_changed} pass/fail result${out.pass_fail_changed === 1 ? '' : 's'} changed` : ''))
++      if (out.bank) toast(out.bank)
++      setMode(''); setReason(''); setNewKey(''); setBank(false)
++      onChanged()
++    } catch (e: any) {
++      if (e?.response?.status === 403) forgetPassphrase()
++      toast.error(errorMessage(e, 'Could not change the question'))
++    } finally { setSaving(false) }
++  }
++
++  const ready = !!mode && reason.trim().length >= 5 && (mode !== 'rekey' || !!newKey) && !saving
++    && (!!getPassphrase() || !!pass.trim())
++  const choice = (m: typeof mode, label: string) => (
++    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#374151', cursor: 'pointer' }}>
++      <input type="radio" checked={mode === m} onChange={() => setMode(m)} /> {label}
++    </label>
++  )
++
++  return (
++    <div style={{ padding: '14px 16px', background: '#fafafa', borderTop: '1px solid #f3f4f6' }}>
++      <div style={{ fontSize: 12, color: '#374151', marginBottom: 10 }}>
++        Correct answer: <strong style={{ color: '#15803d' }}>{q.correct_text || '—'}</strong>
++        {q.voided && <span style={{ ...VOIDED_BADGE, marginLeft: 8 }}>VOIDED · NOT SCORED</span>}
++      </div>
++
++      {/* A voided question is not tallied, so its counts would all read 0 — as if nobody answered. */}
++      {q.options.length > 0 && !q.voided && (
++        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 14 }}>
++          {q.options.map(o => {
++            const pct = q.total ? Math.round(o.count / q.total * 100) : 0
++            return (
++              <div key={o.text} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
++                <div style={{ width: 120, height: 6, background: '#e5e7eb', borderRadius: 3, flexShrink: 0 }}>
++                  <div style={{ width: `${pct}%`, height: '100%', borderRadius: 3, background: o.is_key ? '#16a34a' : '#f97316' }} />
++                </div>
++                <span style={{ width: 70, flexShrink: 0, color: '#6b7280' }}>{o.count} ({pct}%)</span>
++                <span style={{ color: o.is_key ? '#15803d' : '#374151', fontWeight: o.is_key ? 700 : 400 }}>{o.text}</span>
++              </div>
++            )
++          })}
++        </div>
++      )}
++
++      {!q.voided && everyone > 12 && (
++        <input value={who} onChange={e => setWho(e.target.value)} placeholder={`Find a coder among ${everyone}`}
++          style={{ ...inputStyle, width: 260, marginBottom: 10 }} />
++      )}
++      {!q.voided && (
++        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 14 }}>
++          <People title="Answered correctly" icon={<CheckCircle size={13} />} people={q.correct_by.filter(match)} colour="#15803d" />
++          <People title="Answered wrong" icon={<XCircle size={13} />} people={q.wrong_by.filter(match)} colour="#dc2626" choice />
++          <People title="Not answered" icon={<MinusCircle size={13} />} people={q.skipped_by.filter(match)} colour="#6b7280" />
++        </div>
++      )}
++
++      {q.rekey_history.length > 0 && (
++        <div style={{ fontSize: 11, color: '#6b21a8', marginBottom: 12 }}>
++          {q.rekey_history.map((h, i) => (
++            <div key={i}>Key changed from "{h.from}" to "{h.to}" by {h.by} on {new Date(h.at).toLocaleDateString()}: {h.reason}</div>
++          ))}
++        </div>
++      )}
++
++      <div style={{ borderTop: '1px dashed #e5e7eb', paddingTop: 12 }}>
++        <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 8 }}>Is this question wrong?</div>
++        <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginBottom: 8 }}>
++          {!q.voided && choice('rekey', 'Correct the answer key')}
++          {!q.voided && choice('void', 'Void the question')}
++          {q.voided && choice('unvoid', 'Restore the question')}
++        </div>
++        {mode === 'rekey' && (
++          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8, paddingLeft: 4 }}>
++            {q.options.filter(o => !o.is_key).map(o => (
++              <label key={o.text} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
++                <input type="radio" checked={newKey === o.text} onChange={() => setNewKey(o.text)} /> {o.text}
++              </label>
++            ))}
++          </div>
++        )}
++        {mode && (
++          <>
++            <textarea value={reason} onChange={e => setReason(e.target.value)} rows={2}
++              placeholder={mode === 'void' ? 'e.g. Two options are defensible under OCG I.C.9.a.3' : 'e.g. Key was wrong per OCG Section II.C'}
++              style={{ ...inputStyle, width: '100%', fontFamily: 'inherit', resize: 'vertical', boxSizing: 'border-box' }} />
++            {!getPassphrase() && (
++              <input type="password" autoComplete="current-password" value={pass} onChange={e => setPass(e.target.value)}
++                placeholder="Trainer passphrase (required to change scores)"
++                style={{ ...inputStyle, width: 300, marginTop: 8 }} />
++            )}
++            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 8, flexWrap: 'wrap' }}>
++              {mode !== 'unvoid' && (
++                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151' }}>
++                  <input type="checkbox" checked={bank} onChange={e => setBank(e.target.checked)} />
++                  {mode === 'rekey' ? 'Also correct it in the question bank' : 'Also retire it in the question bank'}
++                </label>
++              )}
++              <button disabled={!ready} onClick={apply}
++                style={{ padding: '7px 14px', borderRadius: 8, border: 'none', fontSize: 12, fontWeight: 700,
++                         background: ready ? '#7c3aed' : '#e5e7eb', color: ready ? '#fff' : '#9ca3af',
++                         cursor: ready ? 'pointer' : 'not-allowed' }}>
++                {saving ? 'Saving…' : 'Apply to every paper'}
++              </button>
++              <span style={{ fontSize: 11, color: '#9ca3af' }}>
++                {mode === 'void'
++                  ? 'Leaves every score and total; answers are kept so it can be restored.'
++                  : 'Submitted papers are re-graded now; anyone still sitting is graded on the new key.'}
++              </span>
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  )
++}
+-- 
+2.43.0
+

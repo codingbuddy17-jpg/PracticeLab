@@ -1,0 +1,17 @@
+NEW ROUTES (prefix /joining — NOT /join, which is the SPA page)
+  GET   /joining/manage/{module}/{batch_id}          trainer: is joining open, link_code, PIN, expiry, counts
+  POST  /joining/manage/{module}/{batch_id}/open     body By {by}; a NEW link and PIN each time; 12 hours at most
+  POST  /joining/manage/{module}/{batch_id}/close    body By {by}
+  GET   /joining/{link_code}                         person: batch name and module, or 404 for an unknown/closed link
+  POST  /joining/{link_code}                         body JoinRequest {emp_id, pin, device}
+        -> the person's OWN existing access code; never creates or changes one
+  module is practicelab | auditor | assessment
+
+NEW SCHEMAS
+  By, JoinRequest
+
+SCHEMA (added automatically at startup)
+  NEW TABLE join_windows (ORM; create_all builds it)
+
+FRONTEND ROUTE
+  /join/{link_code}  — a web server in front of the SPA must serve index.html for /join/*
