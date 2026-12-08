@@ -199,6 +199,10 @@ class AssessmentSession(Base):
     auto_submitted = Column(Boolean, default=False, nullable=False)
     status = Column(String(20), nullable=False, default="pending")
     last_saved_at = Column(DateTime(timezone=True), nullable=True)
+    # The browser holding this paper (services/session_claim). A trainer
+    # releases it when a coder's own browser changes mid-sitting.
+    active_device = Column(String(64), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     responses = relationship("AssessmentResponse", back_populates="session", cascade="all, delete-orphan")

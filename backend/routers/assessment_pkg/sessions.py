@@ -24,6 +24,7 @@ from models import (
     GeneratedAssessment, GeneratedAssessmentStudent, AssessmentSession,
     AssessmentResult, AssessmentResponse,
 )
+from services import session_claim, session_events
 
 router = APIRouter()
 
@@ -262,6 +263,12 @@ def list_sessions(assessment_id: int,
             "correct_count": result.correct_count if result else None,
             "total_questions": result.total_questions if result else None,
             "time_taken_seconds": result.time_taken_seconds if result else None,
+            # A browser is holding this paper right now — what a trainer asked
+            # "why can't I get in?" needs to see before releasing it.
+            "held": bool(s.active_device) and s.status == "in_progress"
+                    and not session_claim.is_stale(s.last_seen_at, now),
+            "held_minutes_ago": (max(0, int((now - as_utc(s.last_seen_at)).total_seconds() // 60))
+                                 if s.last_seen_at else None),
         })
 
     # The bar this paper was judged against, so the screen colours scores
@@ -300,6 +307,86 @@ def list_sessions(assessment_id: int,
     }
 
 
+class ReleaseSession(BaseModel):
+    released_by: str = ""
+
+
+@router.post("/sessions/{session_id}/release")
+def release_session(session_id: int, payload: ReleaseSession, db: Session = Depends(get_db)):
+    """
+    Let go of the browser holding this paper, so the coder can carry on from
+    another one — a crashed machine, a different browser, cleared site data.
+
+    Clears the hold and nothing else: answers saved so far and the time limit
+    are untouched, so the coder resumes exactly where they were with the clock
+    still running. Recorded in the audit log, because it is also how a second
+    machine would be let in.
+    """
+    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
+    if not s:
+        raise HTTPException(status_code=404, detail="Assessment session not found")
+    s.active_device = None
+    s.last_seen_at = None
+    session_events.record(
+        db, "assessment", s.assessment_id, "release", actor=payload.released_by,
+        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
+        details="Released the browser holding the paper; answers and time limit unchanged.")
+    db.commit()
+    return {"released": True, "session_id": session_id}
+
+
+class ReissueSession(BaseModel):
+    reissued_by: str = ""
+
+
+@router.post("/sessions/{session_id}/reissue")
+def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depends(get_db)):
+    """
+    New Assessment ID for this paper; the old one stops working at once.
+
+    Answers, the clock and any result stay on the session. The start window
+    (expires_at) is NOT extended — a reissue replaces a code, it does not give
+    anyone more time.
+    """
+    from services.session_tokens import unique_token
+    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
+    if not s:
+        raise HTTPException(status_code=404, detail="Assessment session not found")
+    old = s.session_token
+    s.session_token = unique_token(db, _make_token, "assessment_sessions", "session_token")
+    s.active_device = None
+    s.last_seen_at = None
+    session_events.record(
+        db, "assessment", s.assessment_id, "reissue", actor=payload.reissued_by,
+        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
+        details=f"New Assessment ID issued; the old ID {old} no longer works. Answers unchanged.")
+    db.commit()
+    return {"session_id": session_id, "old_token": old, "token": s.session_token}
+
+
+class AddPeople(BaseModel):
+    coders: List[CoderItem]
+    added_by: str = ""
+
+
+@router.post("/{assessment_id}/sessions/add")
+def add_late_people(assessment_id: int, payload: AddPeople, db: Session = Depends(get_db)):
+    """
+    Add someone who was missed, after the papers were generated. Each gets a
+    paper drawn from this assessment's own questions and an Assessment ID;
+    nobody else's paper or code changes. See services/assessment_late.
+    """
+    from services.assessment_late import add_people
+    out = add_people(db, assessment_id, [c.dict() for c in payload.coders])
+    for a in out["added"]:
+        session_events.record(
+            db, "assessment", assessment_id, "add", actor=payload.added_by,
+            session_id=a["session_id"], person=a["coder_name"], emp_id=a["employee_id"],
+            details=f"Added late with a {a['questions']}-question paper drawn from this assessment's questions.")
+    db.commit()
+    return out
+
+
 @router.delete("/{assessment_id}/sessions")
 def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
     """Delete all sessions for an assessment (only if none submitted yet)."""
@@ -327,3 +414,10 @@ def delete_sessions(assessment_id: int, db: Session = Depends(get_db)):
     ).delete(synchronize_session=False)
     db.commit()
     return {"deleted": True}
+
+
+@router.get("/{assessment_id}/session-events")
+def assessment_session_events(assessment_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+         db: Session = Depends(get_db)):
+    """Who was released, reissued, added or joined on this assessment, newest first (paged)."""
+    return session_events.recent(db, "assessment", assessment_id, limit=limit, offset=offset)

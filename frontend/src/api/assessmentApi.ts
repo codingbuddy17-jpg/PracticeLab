@@ -3,6 +3,7 @@ import api from './client'
 import { adminAuth } from './adminAuth'
 import { getPassphrase, rememberPassphrase } from './assessmentAuth'
 import { downloadFile } from './download'
+import { deviceId } from '../hooks/useDeviceId'
 
 export interface AssessmentQuestionStat {
   specialty: string
@@ -316,10 +317,32 @@ export interface SessionRow {
   auto_submitted: boolean
   /** A trainer has corrected at least one answer on this session. */
   corrected: boolean
+  /** A browser is holding this paper now; released by the trainer if it is the wrong one. */
+  held?: boolean
+  held_minutes_ago?: number | null
   score_pct: number | null
   correct_count: number | null
   total_questions: number | null
   time_taken_seconds: number | null
+}
+
+/** Let go of the browser holding a paper. Answers and the clock are untouched. */
+export async function releaseAssessmentSession(sessionId: number, releasedBy: string) {
+  const { data } = await api.post(`/assessment/sessions/${sessionId}/release`, { released_by: releasedBy })
+  return data
+}
+
+/** Add candidates who were missed: each gets a paper drawn from this assessment's questions and an ID. */
+export async function addLateCandidates(assessmentId: number, coders: { coder_name: string; employee_id?: string }[], addedBy: string) {
+  const { data } = await api.post(`/assessment/${assessmentId}/sessions/add`, { coders, added_by: addedBy })
+  return data as { added: { session_id: number; coder_name: string; session_token: string; questions: number }[];
+                   skipped_duplicates: string[]; duration_minutes: number }
+}
+
+/** Replace a paper's Assessment ID; the old one stops working, answers and clock stay. */
+export async function reissueAssessmentSession(sessionId: number, reissuedBy: string) {
+  const { data } = await api.post(`/assessment/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
+  return data as { session_id: number; old_token: string; token: string }
 }
 
 export async function getSessionInfo(token: string) {
@@ -328,7 +351,7 @@ export async function getSessionInfo(token: string) {
 }
 
 export async function startSession(token: string) {
-  const { data } = await api.post(`/assessment/take/${token}/start`)
+  const { data } = await api.post(`/assessment/take/${token}/start`, null, { params: { device: deviceId() } })
   return data
 }
 
@@ -337,12 +360,13 @@ export async function saveAnswer(token: string, questionIndex: number, questionI
     question_index: questionIndex,
     question_id: questionId,
     selected_answer: selectedAnswer,
+    device: deviceId(),
   })
   return data
 }
 
 export async function submitSession(token: string, autoSubmitted = false) {
-  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted })
+  const { data } = await api.post(`/assessment/take/${token}/submit`, { auto_submitted: autoSubmitted, device: deviceId() })
   return data
 }
 

@@ -8,11 +8,12 @@ from services.timeutil import as_utc
 from services.assessment_scoring import score_session
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
+from services import session_claim
 from models import (
     AssessmentSession, AssessmentResponse, AssessmentResult,
     GeneratedAssessment, GeneratedAssessmentStudent,
@@ -59,6 +60,23 @@ def _get_session(token: str, db: Session) -> AssessmentSession:
     if not s:
         raise HTTPException(status_code=404, detail="Assessment not found. Check your session ID.")
     return s
+
+
+def _claim(s: AssessmentSession, device: str, now: datetime) -> None:
+    """
+    One browser works a paper at a time.
+
+    The session code was the whole credential, so the same code opened on a
+    second machine let two people sit one paper — or one person sit it with a
+    colleague answering beside them. Starting, answering and submitting all
+    claim it; another browser is refused until the first goes quiet or a
+    trainer releases it (POST /assessment/sessions/{id}/release). An empty
+    device (an older page) is let through unprotected, as before.
+    """
+    if not device:
+        return
+    s.active_device = session_claim.check(s.active_device, s.last_seen_at, device, now)
+    s.last_seen_at = now
 
 
 def _questions_for_session(session: AssessmentSession, db: Session):
@@ -161,7 +179,7 @@ def get_session_info(token: str, db: Session = Depends(get_db)):
 # ── POST /take/{token}/start ──────────────────────────────────────────────────
 
 @router.post("/take/{token}/start")
-def start_session(token: str, db: Session = Depends(get_db)):
+def start_session(token: str, device: str = Query(default=""), db: Session = Depends(get_db)):
     """
     Start the assessment — sets started_at and time_limit_ends_at.
     Idempotent: if already in_progress, returns current state (resume).
@@ -175,12 +193,13 @@ def start_session(token: str, db: Session = Depends(get_db)):
     if s.status == "pending" and now > as_utc(s.expires_at):
         raise HTTPException(status_code=410, detail="Session expired — cannot start.")
 
+    _claim(s, device, now)
     if s.status == "pending":
         from datetime import timedelta
         s.status = "in_progress"
         s.started_at = now
         s.time_limit_ends_at = now + timedelta(minutes=s.duration_minutes)
-        db.commit()
+    db.commit()
 
     questions = _questions_for_session(s, db)
 
@@ -209,6 +228,7 @@ class AnswerPayload(BaseModel):
     question_index: int
     question_id: str
     selected_answer: Optional[str] = None  # None = clear answer
+    device: str = ""
 
 
 @router.post("/take/{token}/answer")
@@ -223,6 +243,7 @@ def save_answer(token: str, payload: AnswerPayload, db: Session = Depends(get_db
     # Enforce time limit
     if s.time_limit_ends_at and now > as_utc(s.time_limit_ends_at):
         raise HTTPException(status_code=410, detail="Time limit exceeded. Assessment will be auto-submitted.")
+    _claim(s, payload.device, now)
 
     existing = db.query(AssessmentResponse).filter(
         AssessmentResponse.session_id == s.id,
@@ -250,6 +271,7 @@ def save_answer(token: str, payload: AnswerPayload, db: Session = Depends(get_db
 
 class SubmitPayload(BaseModel):
     auto_submitted: bool = False
+    device: str = ""
 
 
 @router.post("/take/{token}/submit")
@@ -266,6 +288,7 @@ def submit_session(token: str, payload: SubmitPayload, db: Session = Depends(get
 
     if s.status != "in_progress":
         raise HTTPException(status_code=400, detail="Session is not in progress.")
+    _claim(s, payload.device, now)
 
     # Shared with the overdue sweep so both paths score identically.
     score_session(s, db, _questions_for_session(s, db))

@@ -147,7 +147,9 @@ export async function addBatchNote(batchId: number, text: string, author: string
 }
 
 export async function addCodersToBatch(batchId: number, coders: { name: string; emp_id: string }[]) {
-  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, { coders })
+  const { data } = await api.post(`/practicelab/batches/${batchId}/coders`, {
+    coders, added_by: localStorage.getItem("trainer_name")?.trim() || "",
+  })
   return data as { added: string[]; skipped_duplicates: string[] }
 }
 

@@ -18,6 +18,7 @@ from models.assessment import (
 from models.codes import (
     CcExclusion, CodeDescription, CodeSetVersion, DrgWeight, PcsCodeAxis,
 )
+from models.access import SessionEvent
 from models.auditor import (
     AuditSource, AuditAction,
     AuditKeySet, AuditBatch, AuditBatchAuditor, AuditAllocationCycle,
@@ -41,5 +42,6 @@ __all__ = [
     "AuditKeySet", "AuditBatch", "AuditBatchAuditor", "AuditAllocationCycle",
     "AuditAssignment", "AuditSession", "AuditChartDraft", "AuditResult",
     "AuditScoringConfig",
+    "SessionEvent",
     "CodeSetVersion", "CodeDescription", "PcsCodeAxis", "CcExclusion", "DrgWeight",
 ]

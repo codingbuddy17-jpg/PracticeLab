@@ -165,6 +165,25 @@ export type ChartWork = {
 
 // ── auditor-facing ───────────────────────────────────────────────────────────
 
+/** Trainer: let go of the browser holding an auditor's session. Drafts are untouched. */
+export async function releaseAuditSession(sessionId: number, releasedBy: string) {
+  const { data } = await api.post(`/auditor/sessions/${sessionId}/release`, { released_by: releasedBy })
+  return data
+}
+
+/** Trainer: add auditors who were missed; with allocate, they join the current cycle with a code. */
+export async function addAuditorsToBatch(batchId: number, auditors: { name: string; emp_id: string }[], addedBy: string) {
+  const { data } = await api.post(`/auditor/batches/${batchId}/auditors`, { auditors, added_by: addedBy, allocate: true })
+  return data as { added: { name: string; emp_id: string | null }[]; skipped_duplicates: string[];
+                   access_codes: { auditor_name: string; token: string; charts: number }[]; allocated: boolean }
+}
+
+/** Trainer: replace an auditor's access code; the old one stops working, the work stays. */
+export async function reissueAuditSession(sessionId: number, reissuedBy: string) {
+  const { data } = await api.post(`/auditor/sessions/${sessionId}/reissue`, { reissued_by: reissuedBy })
+  return data as { session_id: number; old_token: string; token: string }
+}
+
 export async function openAuditSession(token: string): Promise<AuditSessionData> {
   const { data } = await api.get(`/auditor/sessions/by-token/${token}`, { params: { device: deviceId() } })
   return data
@@ -176,7 +195,7 @@ export async function saveAuditDraft(sessionId: number, charts: ChartWork[]) {
 }
 
 export async function submitAuditSession(sessionId: number, charts: ChartWork[]) {
-  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts })
+  const { data } = await api.post(`/auditor/sessions/${sessionId}/submit`, { charts, device: deviceId() })
   return data as {
     submitted: boolean
     show_results: boolean

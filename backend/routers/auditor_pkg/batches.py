@@ -22,6 +22,7 @@ from models import (
     AuditBatchAuditor, AuditResult, AuditSession, AuditSource, BatchStatus,
     Chart,
 )
+from services import session_claim, session_events
 from services.allocation import draw_for_person
 from services.audit_observations import load_observations_bulk, summarise
 from services.audit_allocation import (
@@ -68,6 +69,10 @@ class AllocationRun(BaseModel):
     exclude_auditors: list[str] = []
     manual_chart_ids: list[int] = []
     manual_set_ids: dict[int, int] = Field(default_factory=dict)
+    # Late arrivals: allocate ONLY these auditors (name or emp id) into the
+    # LATEST cycle rather than opening a new one, so they sit the same cycle as
+    # everyone else and get the same chart versions. Empty = normal run.
+    late_auditors: list[str] = []
 
 
 @router.post("/batches")
@@ -322,6 +327,10 @@ def _tokens_by_cycle(sessions) -> dict:
             "auditor_name": s.auditor_name, "token": s.token,
             "emp_id": s.emp_id,
             "status": s.status, "session_id": s.id,
+            # A browser is holding this session now — what a trainer asked
+            # "why can't they get in?" needs to see before releasing it.
+            "held": bool(s.active_device) and s.status != "submitted"
+                    and not session_claim.is_stale(s.last_seen_at),
         })
     return out
 
@@ -351,12 +360,34 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
                 and (a.emp_id or "").strip().lower() not in excluded]
     if not auditors:
         raise HTTPException(400, "All auditors are excluded")
+    late = {n.strip().lower() for n in payload.late_auditors if n.strip()}
+    last = (db.query(AuditAllocationCycle)
+            .filter(AuditAllocationCycle.batch_id == batch_id)
+            .order_by(AuditAllocationCycle.cycle_number.desc()).first())
+    if late:
+        if last is None:
+            raise HTTPException(400, "No allocation has run yet — run one for everyone first.")
+        auditors = [a for a in auditors
+                    if _auditor_key(a.auditor_name, a.emp_id).lower() in late
+                    or a.auditor_name.strip().lower() in late]
+        holding = {_auditor_key(x.auditor_name, x.emp_id).lower() for x in db.query(AuditSession)
+                   .filter(AuditSession.batch_id == batch_id, AuditSession.cycle_id == last.id).all()}
+        auditors = [a for a in auditors
+                    if _auditor_key(a.auditor_name, a.emp_id).lower() not in holding]
+        if not auditors:
+            raise HTTPException(400, "Everyone named already has a code in the current cycle.")
 
     want = payload.charts_per_auditor or batch.charts_per_auditor
     if want < 1:
         raise HTTPException(400, "charts_per_auditor must be at least 1")
 
     pool = chart_pool(db, batch)
+    if late and batch.allocation_mode == "manual" and not payload.manual_chart_ids:
+        # Hand-picked: the cycle's charts were the trainer's pick, which is not
+        # stored, so a late auditor gets the charts that cycle actually used.
+        used = {a.chart_id for a in db.query(AuditAssignment.chart_id).filter(
+            AuditAssignment.batch_id == batch_id, AuditAssignment.cycle_id == last.id).all()}
+        pool = [c for c in pool if c.id in used]
     if payload.manual_chart_ids:
         allowed = set(payload.manual_chart_ids)
         picked = [c for c in pool if c.id in allowed]
@@ -422,22 +453,25 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
     chart_uses: dict[int, set] = {}
     for a in existing:
         key = _auditor_key(a.auditor_name, a.emp_id)
-        chart_uses.setdefault(a.chart_id, set()).add(a.cycle_id)
+        # Joining the current cycle late must see the use count everyone else
+        # in it saw, or rotation hands the newcomer a different version.
+        if not (late and a.cycle_id == last.id):
+            chart_uses.setdefault(a.chart_id, set()).add(a.cycle_id)
         seen_counts.setdefault(key, {})
         seen_counts[key][a.chart_id] = seen_counts[key].get(a.chart_id, 0) + 1
         by_cycle.setdefault((key, a.cycle_id), set()).add(a.chart_id)
     for (key, _cycle), ids in by_cycle.items():
         prior_sets.setdefault(key, []).append(ids)
 
-    last = (db.query(AuditAllocationCycle)
-            .filter(AuditAllocationCycle.batch_id == batch_id)
-            .order_by(AuditAllocationCycle.cycle_number.desc()).first())
-    cycle_number = (last.cycle_number + 1) if last else 1
-    cycle = AuditAllocationCycle(
-        batch_id=batch_id, cycle_number=cycle_number, run_by=payload.run_by,
-        charts_allocated=0, pool_notes=[])
-    db.add(cycle)
-    db.flush()
+    if late:
+        cycle, cycle_number = last, last.cycle_number
+    else:
+        cycle_number = (last.cycle_number + 1) if last else 1
+        cycle = AuditAllocationCycle(
+            batch_id=batch_id, cycle_number=cycle_number, run_by=payload.run_by,
+            charts_allocated=0, pool_notes=[])
+        db.add(cycle)
+        db.flush()
 
     # Per chart rather than one query, because E/M charts read a different
     # table. audit_key_for is the single place that knows which.
@@ -517,11 +551,66 @@ def run_allocation(batch_id: int, payload: AllocationRun, db: Session = Depends(
                        "token": session.token,
                        "charts": len(drawn)})
 
-    cycle.charts_allocated = total
-    cycle.pool_notes = notes
+    if late:
+        cycle.charts_allocated = (cycle.charts_allocated or 0) + total
+        cycle.pool_notes = list(cycle.pool_notes or []) + notes
+    else:
+        cycle.charts_allocated = total
+        cycle.pool_notes = notes
     db.commit()
     return {"cycle_id": cycle.id, "cycle_number": cycle_number,
             "charts_allocated": total, "pool_notes": notes, "access_codes": issued}
+
+
+class AddAuditors(BaseModel):
+    auditors: list[AuditorEntry]
+    added_by: str = ""
+    # Also hand them charts and a code in the current cycle, in the same step.
+    allocate: bool = True
+
+
+@router.post("/batches/{batch_id}/auditors")
+def add_auditors(batch_id: int, payload: AddAuditors, db: Session = Depends(get_db)):
+    """
+    Add auditors who were missed to an open batch — the PracticeLab
+    add-coders twin. Someone already on the roster (same emp id, or same name)
+    is skipped. With `allocate`, they are also given charts and a code in the
+    CURRENT cycle, so they sit it with everyone else.
+    """
+    batch = get_batch_or_404(db, batch_id)
+    if batch.status != BatchStatus.OPEN:
+        raise HTTPException(400, "Cannot add auditors to a closed batch")
+    roster = db.query(AuditBatchAuditor).filter(AuditBatchAuditor.batch_id == batch_id).all()
+    names = {a.auditor_name.strip().lower() for a in roster}
+    emps = {(a.emp_id or "").strip().lower() for a in roster if (a.emp_id or "").strip()}
+    added, skipped = [], []
+    for entry in payload.auditors:
+        name, emp = entry.name.strip(), (entry.emp_id or "").strip()
+        if not name:
+            continue
+        if name.lower() in names or (emp and emp.lower() in emps):
+            skipped.append(name)
+            continue
+        db.add(AuditBatchAuditor(batch_id=batch_id, auditor_name=name, emp_id=emp or None))
+        names.add(name.lower())
+        if emp:
+            emps.add(emp.lower())
+        added.append({"name": name, "emp_id": emp or None})
+        session_events.record(db, "auditor", batch_id, "add", actor=payload.added_by,
+                              person=name, emp_id=emp or None,
+                              details="Added to the roster late.")
+    db.commit()
+
+    issued: list = []
+    has_cycle = db.query(AuditAllocationCycle.id).filter(
+        AuditAllocationCycle.batch_id == batch_id).first() is not None
+    if payload.allocate and added and has_cycle:
+        out = run_allocation(batch_id, AllocationRun(
+            run_by=payload.added_by or "Trainer",
+            late_auditors=[a["emp_id"] or a["name"] for a in added]), db)
+        issued = out["access_codes"]
+    return {"added": added, "skipped_duplicates": skipped, "access_codes": issued,
+            "allocated": bool(issued)}
 
 
 @router.get("/batches/{batch_id}/plantings")
@@ -849,3 +938,10 @@ def _split_auditor_key(raw: Optional[str]) -> tuple[Optional[str], Optional[str]
         return emp or None, name or None
     text = raw.strip()
     return None, text or None
+
+
+@router.get("/batches/{batch_id}/session-events")
+def auditor_session_events(batch_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+         db: Session = Depends(get_db)):
+    """Who was released, reissued, added or joined on this batch, newest first (paged)."""
+    return session_events.recent(db, "auditor", batch_id, limit=limit, offset=offset)

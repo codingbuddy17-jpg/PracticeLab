@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_, func
 from pydantic import BaseModel
 from database import get_db
+from services import session_events
 from services.em_audit_key import (EM_KEY_SPECIALTIES,
                                    chart_ids_with_keys as em_key_chart_ids)
 from models import (
@@ -140,6 +141,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
 
 class AddCoders(BaseModel):
     coders: list[CoderEntry]
+    added_by: str = ""
 
 
 @router.post("/batches/{batch_id}/coders")
@@ -163,6 +165,9 @@ def add_coders_to_batch(batch_id: int, payload: AddCoders, db: Session = Depends
             skipped.append(name)
         else:
             db.add(BatchCoder(batch_id=batch_id, coder_name=name, emp_id=emp_id))
+            session_events.record(db, "practicelab", batch_id, "add", actor=payload.added_by,
+                                  person=name, emp_id=emp_id or None,
+                                  details="Added to the batch between cycles.")
             added.append(name)
             existing_names.add(name)  # prevent duplicates within same request
             if emp_id:
@@ -894,3 +899,10 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
         "coders": [{"name": c.coder_name, "emp_id": c.emp_id or "",
                     "charts": coder_map.get(c.coder_name, [])} for c in coders],
     }
+
+
+@router.get("/batches/{batch_id}/session-events")
+def practicelab_session_events(batch_id: int, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+         db: Session = Depends(get_db)):
+    """Who was released, reissued, added or joined on this batch, newest first (paged)."""
+    return session_events.recent(db, "practicelab", batch_id, limit=limit, offset=offset)

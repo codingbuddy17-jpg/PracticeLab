@@ -480,6 +480,9 @@ def _run_migrations():
     # and figure for that paper (CR-005-Dec).
     _add_col("assessment_responses", "voided",
              "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0")
+    # session_events is an ORM table (create_all builds it whole); this covers a
+    # deployment that took the management tools before the join link.
+    _add_col("session_events", "window_id", "INTEGER")
 
     _run(f"""CREATE TABLE IF NOT EXISTS assessment_results (
         id INTEGER PRIMARY KEY,
@@ -554,7 +557,9 @@ def _run_migrations():
     # before its CREATE fails against a table that is not there yet — silently,
     # because migrations are non-fatal. audit_sessions hid it by having an ORM
     # model, which built the columns regardless.
-    for _tbl in ("practice_sessions", "audit_sessions"):
+    # assessment_sessions joined them later: the same code open on two machines
+    # is the same problem on a timed paper, and a lock needs a release.
+    for _tbl in ("practice_sessions", "audit_sessions", "assessment_sessions"):
         _add_col(_tbl, "active_device", "VARCHAR(64)")
         _add_col(_tbl, "last_seen_at", "TIMESTAMP")
 

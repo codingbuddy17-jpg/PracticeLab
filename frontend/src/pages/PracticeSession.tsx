@@ -466,6 +466,7 @@ export function PracticeSession() {
     try {
       const res = await api.post(`/practicelab/practice-sessions/${session.session_id}/submit`, {
         entries: Object.values(entries),
+        device: deviceId(),
       })
       setSubmitResult(res.data)
       setView('submitted')

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { GradingFeedback } from '../../components/GradingFeedback'
 import { DpoStrip, SubmissionReview, ReviewExportButton, ReviewHeader, describeFromReview } from '../../components/SubmissionReview'
-import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye } from 'lucide-react'
+import { Loader, Download, BarChart2, Search, CheckSquare, Square, CheckCircle, Circle, AlertCircle, ChevronDown, ChevronRight, Key, Copy, Eye, Unlock, RefreshCw } from 'lucide-react'
 import toast from 'react-hot-toast'
 import RandomisationStatsCard from '../../components/RandomisationStatsCard'
 import { CoderPicker } from '../../components/CoderPicker'
@@ -15,6 +15,7 @@ import {
 import api from '../../api/client'
 import { SPECIALTY_COLORS } from '../../theme'
 import { trainerName } from './shared'
+import { SessionActivity } from '../../components/SessionActivity'
 import { InsightsPanel } from './InsightsPanel'
 import styles from './styles'
 import { vocab } from './directVocab'
@@ -917,6 +918,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
   const [expanded, setExpanded] = useState(false)
   const [reviewData, setReviewData] = useState<any>(null)
   const [reviewLoading, setReviewLoading] = useState(false)
+  // The list grows with the batch: a search past a dozen, and its own scroll.
+  const [who, setWho] = useState('')
 
   const loadSessions = useCallback(() => {
     api.get(`/practicelab/practice-sessions/batch/${batchId}`).then(res => {
@@ -979,6 +982,25 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
       toast.error(e?.response?.data?.detail || 'Could not release the session')
     }
   }
+
+  // A code that was shared or lost is replaced; the old one stops working and
+  // the coder's work stays on the session.
+  async function reissueSession(sessionId: number, coderName: string) {
+    if (!confirm(`Issue ${coderName} a new access code?\n\nThe current code stops working immediately. Their saved work and results are kept. Give them the new code.`)) return
+    try {
+      const res = await api.post(`/practicelab/practice-sessions/${sessionId}/reissue`, { reissued_by: trainerName() })
+      navigator.clipboard?.writeText(res.data.token).catch(() => {})
+      toast.success(`New code for ${coderName}: ${res.data.token} (copied)`, { duration: 8000 })
+      loadSessions()
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
+    }
+  }
+
+  const needle = who.trim().toLowerCase()
+  const shown = needle
+    ? existing.filter(s => `${s.coder_name} ${s.token}`.toLowerCase().includes(needle))
+    : existing
 
   async function regrade(sessionId: number) {
     try {
@@ -1059,9 +1081,14 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
         </div>
       </div>
 
+      {expanded && existing.length > 12 && (
+        <input value={who} onChange={e => setWho(e.target.value)}
+          placeholder={`Find a coder among ${existing.length}`}
+          style={{ padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 7, fontSize: 12, width: 260, marginBottom: 8 }} />
+      )}
       {expanded && existing.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {existing.map((s, i) => (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 460, overflowY: 'auto' as const }}>
+          {shown.map((s, i) => (
             <div key={s.session_id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', background: i % 2 === 0 ? '#f9fafb' : '#fff', borderRadius: 8, border: '1px solid #f3f4f6' }}>
               <span style={{ fontWeight: 600, fontSize: 13, flex: 1 }}>{s.coder_name}</span>
               <code style={{ fontSize: 13, background: '#ede9fe', color: '#7c3aed', padding: '2px 8px', borderRadius: 6, letterSpacing: 1 }}>{s.token}</code>
@@ -1073,6 +1100,22 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
               <span style={{ fontSize: 11, fontWeight: 700, color: statusColor(s.status), width: 70, textAlign: 'center' as const }}>
                 {s.status === 'submitted' ? '✓ Submitted' : s.status === 'in_progress' ? 'In Progress' : 'Pending'}
               </span>
+              {s.held && (
+                <button
+                  onClick={() => releaseSession(s.session_id, s.coder_name)}
+                  title={`A browser is holding this session (active ${s.held_minutes_ago ?? 0} min ago). Release it if the coder has to switch browsers.`}
+                  style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 6, cursor: 'pointer', color: '#c2410c', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
+                >
+                  <Unlock size={12} /> Release device
+                </button>
+              )}
+              <button
+                onClick={() => reissueSession(s.session_id, s.coder_name)}
+                title="Replace this access code — the old one stops working; the coder's work is kept"
+                style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', color: '#6b7280', padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap' as const }}
+              >
+                <RefreshCw size={12} /> New code
+              </button>
               {s.status === 'submitted' && (
                 <>
                   <button
@@ -1101,6 +1144,8 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
           ))}
         </div>
       )}
+
+      <SessionActivity url={`/practicelab/batches/${batchId}/session-events`} reloadKey={existing} />
 
       {tokens && !expanded && (
         <div style={{ fontSize: 12, color: '#059669' }}>Practice sessions generated — click Show to see them.</div>

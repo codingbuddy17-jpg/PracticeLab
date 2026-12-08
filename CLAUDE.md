@@ -535,6 +535,20 @@ from them. The auditor module had this from the start; PracticeLab's four
 checks were all trainer-side and the coder's own submit was ungated until
 2026-08-24.
 
+**Access management is the same in all three modules, and logged in one
+place.** Release a browser, reissue a code, add someone late: each module has
+the three routes, and every action writes a `session_events` row
+(`services/session_events.record`), which each batch screen shows as its
+access activity list. The one-device claim (`services/session_claim`) covers
+open, save AND submit in all three — PracticeLab and Auditor once claimed only
+on open, so a second browser could still post the submit. Reissue uses the
+module's own token format through `services/session_tokens.unique_token`; code
+generation at batch creation is untouched, at the user's request. A late
+auditor joins the CURRENT cycle (`late_auditors`), and its chart-use count must
+exclude that cycle or rotation hands them the next version; a late assessment
+candidate's paper is drawn from the questions already on that assessment's
+papers, so a rekey or void already applied comes with it.
+
 **A coder or auditor sees their own results only when the batch allows it —
 the user's standing rule (2026-12).** Two switches, the same for both roles:
 results are released per batch (`show_results_to_coder` on the access codes,
@@ -562,6 +576,25 @@ them.
 narrating the next screen or the mode the trainer had just chosen. Keep what a
 user cannot see for themselves; cut walkthroughs of screens that explain
 themselves, and never name the internal engine doing the work.
+
+**Build for the batch size, and close the loop before calling it done — the
+user's standing rule (2026-12).** Batches run to hundreds of people. Before
+finishing ANY build, check every place it touches that grows with people and
+fix it in the same change, without being asked:
+- screen lists of names: bounded height with their own scroll, a search past a
+  dozen, pagination for tables — the page must never grow with the batch;
+- Excel: no cell holding one-name-per-line (a row hundreds of lines tall) —
+  join on one unwrapped line and give a one-row-per-person sheet for reading;
+- writes touching every person: a fixed handful of statements, not one per
+  person. psycopg2 sends an ORM/executemany UPDATE one ROW per round trip, so
+  group identical values into one `update(...).where(id.in_(...))`, and guard
+  it with a test counting statements by ROW (`len(params)` when executemany —
+  counting calls hides it on SQLite). `tests/test_assessment_question_rekey.py`
+  is the pattern;
+- the connected paths: every reader of a changed field, every screen showing
+  it, the server-side guard behind a hidden button, and what a coder can be
+  sent (a new field on a frozen paper must join `take.py _TRAINER_ONLY_FIELDS`).
+Then say what was found and fixed, rather than leaving it to be discovered.
 
 **Check for siblings before calling a UI bug fixed.** These three classes have
 each recurred more than once: unpaginated lists that die at scale, counts

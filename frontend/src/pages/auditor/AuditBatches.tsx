@@ -3,19 +3,21 @@ import toast from 'react-hot-toast'
 import {
   AlertTriangle, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Copy,
   Download, Eye, FileSearch, FileText, Loader, Plus, RefreshCw, Search, Shuffle, Square,
-  Upload, X,
+  Unlock, Upload, X,
 } from 'lucide-react'
 import { AuditReview } from './AuditReview'
 import {
   closeAuditBatch, createAuditBatch, forceCloseAuditBatch, getAuditableCharts, getAuditBatch,
   getAuditPlantings,
   downloadAuditBatchReportPdf, downloadAuditBatchResults, listAuditBatches, regenerateAssignment,
-  reopenAuditBatch, runAuditAllocation,
+  addAuditorsToBatch, releaseAuditSession, reissueAuditSession, reopenAuditBatch, runAuditAllocation,
 } from '../../api/auditorApi'
 import {
   downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
 } from '../../api'
 import { CoderPicker } from '../../components/CoderPicker'
+import { AddLatePerson } from '../../components/AddLatePerson'
+import { SessionActivity } from '../../components/SessionActivity'
 import { DIFFICULTIES } from '../practicelab/shared'
 import s from './styles'
 import { AUDITABLE } from './constants'
@@ -758,6 +760,9 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
   const [chartSearch, setChartSearch] = useState('')
   const [chartCat, setChartCat] = useState('')
   const [chartDiff, setChartDiff] = useState('')
+  // The code list grows with the batch: past a dozen it gets a search, and it
+  // always scrolls inside its own height rather than lengthening the page.
+  const [codeSearch, setCodeSearch] = useState('')
   const [searching, setSearching] = useState(false)
   const [confirmingClose, setConfirmingClose] = useState(false)
   const [closing, setClosing] = useState(false)
@@ -909,6 +914,54 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
     navigator.clipboard.writeText(c.token)
     toast.success('Copied')
   }
+
+  async function releaseDevice(c: any) {
+    if (!window.confirm(`Release the browser holding ${c.auditor_name}'s session?\n\n` +
+      'Their drafts are kept; they can carry on from another browser. ' +
+      'Do this only when they have asked — it is also how a second machine would get in.')) return
+    try {
+      await releaseAuditSession(c.session_id, trainer)
+      toast.success(`Released — ${c.auditor_name} can open the session again`)
+      load()
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || 'Could not release the session')
+    }
+  }
+
+  async function addLate(name: string, empId: string): Promise<boolean> {
+    try {
+      const out = await addAuditorsToBatch(batchId, [{ name, emp_id: empId }], trainer)
+      if (out.skipped_duplicates.length) {
+        toast.error(`${name} is already on this batch`)
+        return false
+      }
+      const code = out.access_codes[0]
+      toast.success(code ? `${name} added to the current cycle — code ${code.token}` : `${name} added to the roster`,
+        { duration: 8000 })
+      load()
+      return true
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || 'Could not add the auditor')
+      return false
+    }
+  }
+
+  async function reissueCode(c: any) {
+    if (!window.confirm(`Issue ${c.auditor_name} a new access code?\n\n` +
+      'The current code stops working immediately. Their drafts and results are kept. Give them the new code.')) return
+    try {
+      const out = await reissueAuditSession(c.session_id, trainer)
+      navigator.clipboard?.writeText(out.token).catch(() => {})
+      toast.success(`New code for ${c.auditor_name}: ${out.token} (copied)`, { duration: 8000 })
+      load()
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || 'Could not reissue the code')
+    }
+  }
+
+  const codeNeedle = codeSearch.trim().toLowerCase()
+  const codeMatch = (c: any) => !codeNeedle ||
+    `${c.auditor_name} ${c.emp_id || ''} ${c.token}`.toLowerCase().includes(codeNeedle)
 
   function copyAllAccessCodes() {
     const text = codes.map(c =>
@@ -1208,15 +1261,31 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
 
       {codes.length > 0 && (
         <Panel title="Access code distribution"
-          right={<button style={s.linkBtn} onClick={copyAllAccessCodes}>
-            <Copy size={13} /> Copy all
-          </button>}>
+          right={<div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <AddLatePerson what="auditor" onAdd={addLate} disabled={batch.status !== 'Open'}
+              disabledReason="Reopen the batch to add an auditor" />
+            <button style={s.linkBtn} onClick={copyAllAccessCodes}>
+              <Copy size={13} /> Copy all
+            </button>
+          </div>}>
           <div style={s.note}>
             Access codes are grouped by allocation cycle. Emp ID is shown here so
             same-name auditors can be distributed and tracked without ambiguity.
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
-            {cycleEntries.map(([cycleId, cycleCodes]) => (
+          {codes.length > 12 && (
+            <div style={{ position: 'relative', marginTop: 10, width: 280 }}>
+              <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: '#9ca3af' }} />
+              <input value={codeSearch} onChange={e => setCodeSearch(e.target.value)}
+                placeholder={`Find an auditor among ${codes.length}`}
+                style={{ ...s.input, paddingLeft: 28, width: '100%', boxSizing: 'border-box' as const }} />
+            </div>
+          )}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10,
+                        maxHeight: 460, overflowY: 'auto' as const }}>
+            {cycleEntries.map(([cycleId, allCycleCodes]) => {
+              const cycleCodes = (allCycleCodes as any[]).filter(codeMatch)
+              if (codeNeedle && cycleCodes.length === 0) return null
+              return (
               <div key={cycleId}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7 }}>
                   <span style={{ fontWeight: 800, fontSize: 12, color: '#374151' }}>
@@ -1263,13 +1332,27 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
                             <FileSearch size={13} /> Review
                           </button>
                         )}
+                        <button style={{ ...s.linkBtn, color: '#6b7280' }}
+                          title="Replace this access code — the old one stops working; the work is kept"
+                          onClick={() => reissueCode(c)}>
+                          <RefreshCw size={13} /> New code
+                        </button>
+                        {c.held && (
+                          <button style={{ ...s.linkBtn, color: '#c2410c' }}
+                            title="A browser is holding this session. Release it if the auditor has to switch browsers."
+                            onClick={() => releaseDevice(c)}>
+                            <Unlock size={13} /> Release device
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
-            ))}
+              )
+            })}
           </div>
+          <SessionActivity url={`/auditor/batches/${batchId}/session-events`} reloadKey={batch} />
         </Panel>
       )}
 

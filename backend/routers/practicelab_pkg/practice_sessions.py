@@ -25,7 +25,7 @@ from services.grading_engine import (
     DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units,
 )
 from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
-from services import session_claim
+from services import session_claim, session_events
 from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
 from .em_grading import _is_em
 from .chart_grading import _grade_chart_for_sp
@@ -84,6 +84,7 @@ class SaveChartDraft(BaseModel):
 
 class SubmitPracticeSession(BaseModel):
     entries: list[ChartCodeEntry]
+    device: str = ""
 
 
 def _em_scoring_cfg(db):
@@ -576,13 +577,16 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
     import json
 
     sess = db.execute(text(
-        "SELECT id, batch_id, coder_name, specialty, show_results_to_coder, status "
-        "FROM practice_sessions WHERE id=:s"
+        "SELECT id, batch_id, coder_name, specialty, show_results_to_coder, status, "
+        "active_device, last_seen_at FROM practice_sessions WHERE id=:s"
     ), {"s": session_id}).fetchone()
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
     if sess[5] == "submitted":
         raise HTTPException(status_code=400, detail="Already submitted")
+    # The browser that holds the session is the one that may submit it —
+    # opening was claimed, but a second browser could still post the submit.
+    session_claim.check(sess[6], sess[7], payload.device)
 
     # A closed batch is the end of the work, and the token is the credential
     # for it — so closing is what expires a coder's access, rather than a clock
@@ -598,7 +602,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
     # training loss, not a security gain.
     assert_batch_open(db, sess[1], "submit this session")
 
-    sess_id, batch_id, coder_name, specialty_str, show_results, _ = sess
+    sess_id, batch_id, coder_name, specialty_str, show_results = sess[:5]
     specialty = Specialty(specialty_str)
 
     # Save final drafts
@@ -1164,14 +1168,52 @@ def release_practice_session(session_id: int, payload: ReleaseSession,
     """
     from sqlalchemy import text
     row = db.execute(text(
-        "SELECT id FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
+        "SELECT id, batch_id, coder_name FROM practice_sessions WHERE id=:s"),
+        {"s": session_id}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Practice session not found")
     db.execute(text(
         "UPDATE practice_sessions SET active_device=NULL, last_seen_at=NULL "
         "WHERE id=:s"), {"s": session_id})
+    session_events.record(
+        db, "practicelab", row[1], "release", actor=payload.released_by,
+        session_id=row[0], person=row[2],
+        details="Released the browser holding the session; drafts unchanged.")
     db.commit()
     return {"released": True, "session_id": session_id}
+
+
+class ReissueSession(BaseModel):
+    reissued_by: str = ""
+
+
+@router.post("/practice-sessions/{session_id}/reissue")
+def reissue_practice_session(session_id: int, payload: ReissueSession,
+                             db: Session = Depends(get_db)):
+    """
+    Give this session a new access code; the old one stops working at once.
+
+    For a code that was shared or lost. Drafts, results and status stay on the
+    session — they hang off its id, not its code — and the browser hold is
+    cleared, because whoever holds the old code is who is being shut out.
+    """
+    from sqlalchemy import text
+    from services.session_tokens import unique_token
+    row = db.execute(text(
+        "SELECT id, batch_id, coder_name, token FROM practice_sessions WHERE id=:s"),
+        {"s": session_id}).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Practice session not found")
+    token = unique_token(db, _gen_token, "practice_sessions", "token")
+    db.execute(text(
+        "UPDATE practice_sessions SET token=:t, active_device=NULL, last_seen_at=NULL "
+        "WHERE id=:s"), {"t": token, "s": session_id})
+    session_events.record(
+        db, "practicelab", row[1], "reissue", actor=payload.reissued_by,
+        session_id=row[0], person=row[2],
+        details=f"New access code issued; the old code {row[3]} no longer works. Work unchanged.")
+    db.commit()
+    return {"session_id": session_id, "old_token": row[3], "token": token}
 
 
 # ── Trainer-facing: view one coder's submission ───────────────────────────────

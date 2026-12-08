@@ -130,7 +130,14 @@ export function TakeAssessmentSession() {
     saveQueueRef.current[idx] = setTimeout(() => {
       const q = questions[idx]
       if (!q) return
-      saveAnswer(token!, idx, q.question_id, letter).catch(() => {
+      saveAnswer(token!, idx, q.question_id, letter).catch((e: any) => {
+        // 409: another browser has taken this paper. Saying "check your
+        // connection" would have the coder keep answering into nothing.
+        if (e?.response?.status === 409) {
+          setErrorMsg(e.response.data?.detail || 'This paper is open on another device.')
+          setScreen('error')
+          return
+        }
         toast.error('Auto-save failed — check your connection', { id: 'save-err' })
       })
     }, 1200)

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle } from 'lucide-react'
+import { Trash2, RefreshCw, Copy, Clock, AlertCircle, Download, Eye, X, CheckCircle, XCircle, Unlock } from 'lucide-react'
 import toast from 'react-hot-toast'
 import {
   listAssessmentHistory,
   listAssessmentSessions, deleteAssessmentSessions,
-  overrideAssessmentAnswer,
+  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, addLateCandidates,
   downloadAssessmentResponsesXlsx,
   exportAssessmentPDF, exportAnswerKey,
   SessionRow,
@@ -15,6 +15,8 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
 
 /** Whoever is signed in on this browser, for the audit trail. */
 const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
+import { AddLatePerson } from '../../components/AddLatePerson'
+import { SessionActivity } from '../../components/SessionActivity'
 import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
 
 const STATUS_STYLE: Record<string, { bg: string; text: string; label: string }> = {
@@ -248,6 +250,48 @@ export function SessionsView() {
     } finally { setSaving(false) }
   }
 
+  async function releaseDevice(row: SessionRow) {
+    if (!window.confirm(`Release the browser holding ${row.coder_name}'s paper?\n\n` +
+      'Their answers and remaining time are kept; they can carry on from another browser. ' +
+      'Do this only when they have asked — it is also how a second machine would get in.')) return
+    try {
+      await releaseAssessmentSession(row.session_id, trainerName())
+      toast.success(`Released — ${row.coder_name} can open the paper again`)
+      if (selectedId) loadSessions(selectedId as number)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not release the session'))
+    }
+  }
+
+  async function addLate(name: string, empId: string): Promise<boolean> {
+    if (!selectedId) return false
+    try {
+      const out = await addLateCandidates(selectedId as number, [{ coder_name: name, employee_id: empId || undefined }], trainerName())
+      if (!out.added.length) { toast.error(`${name} is already on this assessment`); return false }
+      const a = out.added[0]
+      toast.success(`${name} added — Assessment ID ${a.session_token} (${a.questions} questions, ${out.duration_minutes} min)`, { duration: 8000 })
+      loadSessions(selectedId as number)
+      return true
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not add the candidate'))
+      return false
+    }
+  }
+
+  async function reissueCode(row: SessionRow) {
+    if (!window.confirm(`Issue ${row.coder_name} a new Assessment ID?\n\n` +
+      'The current ID stops working immediately. Their answers, remaining time and any result are kept. ' +
+      'The start window is not extended. Give them the new ID.')) return
+    try {
+      const out = await reissueAssessmentSession(row.session_id, trainerName())
+      navigator.clipboard?.writeText(out.token).catch(() => {})
+      toast.success(`New ID for ${row.coder_name}: ${out.token} (copied)`, { duration: 8000 })
+      if (selectedId) loadSessions(selectedId as number)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not reissue the ID'))
+    }
+  }
+
   function copyToken(token: string) {
     navigator.clipboard.writeText(token)
     toast.success('Assessment ID copied')
@@ -288,6 +332,7 @@ export function SessionsView() {
               </button>
               {hasSessions && (
                 <>
+                  <AddLatePerson what="candidate" onAdd={addLate} />
                   <button style={s.btnOutline} onClick={copyPendingTokens}
                     title="Copy only the ids for coders who have not sat it yet">
                     <Copy size={13} /> Copy Pending IDs
@@ -378,7 +423,7 @@ export function SessionsView() {
             <table style={s.table}>
               <thead>
                 <tr style={s.thead}>
-                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Review'].map(h => (
+                  {['Coder', 'Emp ID', 'Assessment ID', 'Status', 'Score', 'Time Taken', 'Submitted', 'Expires', 'Actions'].map(h => (
                     <th key={h} style={s.th}>{h}</th>
                   ))}
                 </tr>
@@ -395,7 +440,7 @@ export function SessionsView() {
                       <td style={{ ...s.td, fontSize: 12, color: '#6b7280' }}>{row.employee_id || '—'}</td>
                       <td style={s.td}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4 }}>
+                          <code style={{ fontSize: 12, background: '#f3f4f6', padding: '2px 6px', borderRadius: 4, whiteSpace: 'nowrap' }}>
                             {row.session_token}
                           </code>
                           <button
@@ -404,6 +449,13 @@ export function SessionsView() {
                             title="Copy Assessment ID"
                           >
                             <Copy size={12} />
+                          </button>
+                          <button
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280', padding: 2 }}
+                            onClick={() => reissueCode(row)}
+                            title="Issue a new Assessment ID — the old one stops working; answers are kept"
+                          >
+                            <RefreshCw size={12} />
                           </button>
                         </div>
                       </td>
@@ -458,6 +510,14 @@ export function SessionsView() {
                           >
                             <Eye size={12} /> Review
                           </button>
+                        ) : row.held ? (
+                          <button
+                            title={`Held by a browser, active ${row.held_minutes_ago ?? 0} min ago`}
+                            style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 10px', background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa', borderRadius: 7, cursor: 'pointer', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' as const }}
+                            onClick={() => releaseDevice(row)}
+                          >
+                            <Unlock size={12} /> Release device
+                          </button>
                         ) : (
                           <span style={{ color: '#d1d5db', fontSize: 11 }}>—</span>
                         )}
@@ -471,6 +531,7 @@ export function SessionsView() {
           {sessionTotal > SESSION_PAGE_SIZE && (
             <Pager page={sessionPage} total={sessionTotal} pageSize={SESSION_PAGE_SIZE} onPage={setSessionPage} />
           )}
+          {selectedId && <SessionActivity url={`/assessment/${selectedId}/session-events`} reloadKey={sessions} />}
 
           <div style={{ fontSize: 12, color: '#9ca3af', display: 'flex', alignItems: 'center', gap: 6 }}>
             <AlertCircle size={12} />

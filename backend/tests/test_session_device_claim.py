@@ -217,3 +217,22 @@ class TestReleasingAHeldSession:
         rows = client.get("/practicelab/practice-sessions/batch/%d" % batch_id).json()["sessions"]
         assert rows[0]["held"] is True
         assert rows[0]["held_minutes_ago"] >= 0
+
+    def test_a_second_browser_cannot_submit_the_session(self, client, db):
+        """
+        Opening was claimed but submitting was not, so a second browser that
+        knew the session id could still post the submit. It is refused now.
+        """
+        _b, _c, sid = self._held(client, db)
+        r = client.post("/practicelab/practice-sessions/%d/submit" % sid,
+                        json={"entries": [], "device": "someone-else"})
+        assert r.status_code == 409, r.text
+
+    def test_release_is_written_to_the_batch_log(self, client, db):
+        from models import SessionEvent
+        batch_id, _c, sid = self._held(client, db)
+        client.post("/practicelab/practice-sessions/%d/release" % sid, json={"released_by": "Tess"})
+        ev = db.query(SessionEvent).filter(SessionEvent.module == "practicelab",
+                                           SessionEvent.batch_id == batch_id).all()
+        assert [(e.action, e.actor, e.person, e.session_id) for e in ev] == [
+            ("release", "Tess", "Asha", sid)]

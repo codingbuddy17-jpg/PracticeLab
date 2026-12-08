@@ -20,7 +20,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from database import get_db
-from services import session_claim
+from services import session_claim, session_events
 from models import (
     AuditAssignment, AuditBatch, AuditBatchAuditor, AuditChartDraft,
     AuditResult, AuditSession, Chart, PassFail, Specialty,
@@ -67,6 +67,7 @@ class SaveDraft(BaseModel):
 
 class SubmitSession(BaseModel):
     charts: list[ChartWork]
+    device: str = ""
 
 
 # ── auditor-facing ───────────────────────────────────────────────────────────
@@ -241,8 +242,36 @@ def release_session(session_id: int, payload: ReleaseSession,
         raise HTTPException(404, "Session not found")
     sess.active_device = None
     sess.last_seen_at = None
+    session_events.record(
+        db, "auditor", sess.batch_id, "release", actor=payload.released_by,
+        session_id=sess.id, person=sess.auditor_name, emp_id=sess.emp_id,
+        details="Released the browser holding the session; drafts unchanged.")
     db.commit()
     return {"released": True, "session_id": session_id}
+
+
+class ReissueSession(BaseModel):
+    reissued_by: str = ""
+
+
+@router.post("/sessions/{session_id}/reissue")
+def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depends(get_db)):
+    """New access code for this session; the old one dies. See the PracticeLab twin."""
+    from services.audit_allocation import new_token
+    from services.session_tokens import unique_token
+    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
+    if not sess:
+        raise HTTPException(404, "Session not found")
+    old = sess.token
+    sess.token = unique_token(db, new_token, "audit_sessions", "token")
+    sess.active_device = None
+    sess.last_seen_at = None
+    session_events.record(
+        db, "auditor", sess.batch_id, "reissue", actor=payload.reissued_by,
+        session_id=sess.id, person=sess.auditor_name, emp_id=sess.emp_id,
+        details=f"New access code issued; the old code {old} no longer works. Work unchanged.")
+    db.commit()
+    return {"session_id": session_id, "old_token": old, "token": sess.token}
 
 
 @router.post("/sessions/{session_id}/submit")
@@ -260,6 +289,8 @@ def submit_session(session_id: int, payload: SubmitSession, db: Session = Depend
     if sess.status == "submitted":
         raise HTTPException(400, "This session has already been submitted")
     assert_batch_open(db, sess.batch_id, "submit an audit")
+    # Only the browser holding the session submits it (see the PracticeLab twin).
+    session_claim.check(sess.active_device, sess.last_seen_at, payload.device)
 
     assignments = {a.chart_id: a for a in db.query(AuditAssignment).filter(
         AuditAssignment.batch_id == sess.batch_id,
