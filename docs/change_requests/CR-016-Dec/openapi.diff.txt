@@ -1,0 +1,12 @@
+Generated (request side):
++ POST /practicelab/config/scoring/rescore-em
+    body IPRescorePayload: apply (boolean, default false), include_closed (boolean, default false), passphrase (string, default ""), updated_by (string, default "")
+
+Hand-written:
+POST /practicelab/config/scoring/rescore-em
+  200  same report shape as rescore-ip (now_pending is always 0)
+  403  apply=true with a missing or wrong passphrase
+E/M breakdown / grading results
+  + modifier_errors, cpt_extra, cpt_deduction, cpt_applies, dx_extra, dx_deduction
+
+No schema change.

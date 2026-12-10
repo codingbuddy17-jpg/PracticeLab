@@ -1,0 +1,20 @@
+Generated (request side):
+~ PATCH /practicelab/batches/{batch_id}/scoring
+  + body dpo_reports (optional)
+  ~ body use_dpo default null -> false
+  ~ body use_weighted default null -> true
+~ POST /practicelab/batches
+  + body dpo_reports (boolean, default true)
+
+Hand-written:
+GET /practicelab/batches, GET /practicelab/batches/{id}
+  + dpo_reports (bool), dpo_supported (bool)
+GET /practicelab/batches/{id}/results
+  + dpo_reports, dpo_supported; batch_summary.dpo; coder_summaries[].cumulative_dpo
+  ~ coder pass_fail = average score vs the specialty's pass mark
+  ~ coder_pass_rule "average score at or above the pass mark"
+  + dpo_em_accuracy on chart rows (E/M, ED Profee)
+Batch insights / analytics: coders_passed, coder_pass_rate, coder_pass_rate_delta; DPO only when dpo_reports
+
+Schema: batches.dpo_reports BOOLEAN NOT NULL DEFAULT TRUE;
+        grading_results.dpo_em_accuracy FLOAT, dpo_em_correct INTEGER, dpo_em_total INTEGER.

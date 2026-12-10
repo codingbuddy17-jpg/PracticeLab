@@ -1,0 +1,274 @@
+From 5a828f71c72751f44ca04a6cc348e8aefd415e16 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:45 +0000
+Subject: [PATCH] CR-020-Dec: Reactivate an expired assessment code
+
+For someone back from leave: Reactivate under Expired reopens the same
+Assessment ID and paper for 8 hours from the click, after a
+confirmation. Only papers nobody started; logged with the trainer's
+name. A code the sweep marked expired now answers 410 on open and start
+instead of failing with a server error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/assessment_pkg/sessions.py    | 40 +++++++++
+ backend/routers/assessment_pkg/take.py        |  6 +-
+ backend/tests/test_assessment_reactivate.py   | 88 +++++++++++++++++++
+ frontend/src/api/assessmentApi.ts             |  6 ++
+ frontend/src/components/SessionActivity.tsx   |  1 +
+ .../src/pages/assessment/SessionsView.tsx     | 25 +++++-
+ 6 files changed, 163 insertions(+), 3 deletions(-)
+ create mode 100644 backend/tests/test_assessment_reactivate.py
+
+diff --git a/backend/routers/assessment_pkg/sessions.py b/backend/routers/assessment_pkg/sessions.py
+index 20393c7..13602e1 100644
+--- a/backend/routers/assessment_pkg/sessions.py
++++ b/backend/routers/assessment_pkg/sessions.py
+@@ -363,6 +363,46 @@ def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depe
+     return {"session_id": session_id, "old_token": old, "token": s.session_token}
+ 
+ 
++class ReactivateSession(BaseModel):
++    reactivated_by: str = ""
++
++
++@router.post("/sessions/{session_id}/reactivate")
++def reactivate_session(session_id: int, payload: ReactivateSession, db: Session = Depends(get_db)):
++    """
++    Give an unused, expired paper a fresh start window: the same Assessment ID
++    and the same paper open again for SESSION_EXPIRY_HOURS from now (user,
++    2026-12 — someone back from leave, without generating a new assessment).
++
++    Only a paper nobody has started: a started or submitted paper is never
++    reopened here, so this cannot become a quiet retake. Logged with the
++    trainer's name; no passphrase, as release, reissue and add-late.
++    """
++    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
++    if not s:
++        raise HTTPException(status_code=404, detail="Assessment session not found")
++    now = datetime.now(timezone.utc)
++    lapsed = s.status == "expired" or (
++        s.status == "pending" and s.expires_at is not None and now > as_utc(s.expires_at))
++    started = s.started_at is not None or db.query(AssessmentResponse.id).filter(
++        AssessmentResponse.session_id == s.id).first() is not None
++    if started or s.status not in ("pending", "expired"):
++        raise HTTPException(status_code=409,
++                            detail="This paper has been started, so it cannot be reactivated.")
++    if not lapsed:
++        raise HTTPException(status_code=409, detail="This Assessment ID has not expired.")
++    s.status = "pending"
++    s.expires_at = now + timedelta(hours=SESSION_EXPIRY_HOURS)
++    s.active_device = None
++    s.last_seen_at = None
++    session_events.record(
++        db, "assessment", s.assessment_id, "reactivate", actor=payload.reactivated_by,
++        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
++        details=f"Expired Assessment ID reopened for {SESSION_EXPIRY_HOURS} hours; same ID and paper.")
++    db.commit()
++    return {"session_id": s.id, "status": s.status, "expires_at": s.expires_at.isoformat()}
++
++
+ class AddPeople(BaseModel):
+     coders: List[CoderItem]
+     added_by: str = ""
+diff --git a/backend/routers/assessment_pkg/take.py b/backend/routers/assessment_pkg/take.py
+index 8fc3437..87e426b 100644
+--- a/backend/routers/assessment_pkg/take.py
++++ b/backend/routers/assessment_pkg/take.py
+@@ -150,7 +150,9 @@ def get_session_info(token: str, db: Session = Depends(get_db)):
+             "result": _coder_score(s, db),
+         }
+ 
+-    if s.status == "pending" and now > as_utc(s.expires_at):
++    # "expired" is what the sweep writes once the window lapses; the clock
++    # check covers a code the sweep has not reached yet. Both read the same.
++    if s.status == "expired" or (s.status == "pending" and now > as_utc(s.expires_at)):
+         raise HTTPException(
+             status_code=410,
+             detail="This assessment session has expired. Please contact your trainer."
+@@ -190,7 +192,7 @@ def start_session(token: str, device: str = Query(default=""), db: Session = Dep
+     if s.status == "submitted":
+         raise HTTPException(status_code=410, detail="Assessment already submitted.")
+ 
+-    if s.status == "pending" and now > as_utc(s.expires_at):
++    if s.status == "expired" or (s.status == "pending" and now > as_utc(s.expires_at)):
+         raise HTTPException(status_code=410, detail="Session expired — cannot start.")
+ 
+     _claim(s, device, now)
+diff --git a/backend/tests/test_assessment_reactivate.py b/backend/tests/test_assessment_reactivate.py
+new file mode 100644
+index 0000000..29fbfb8
+--- /dev/null
++++ b/backend/tests/test_assessment_reactivate.py
+@@ -0,0 +1,88 @@
++"""
++Reactivating an expired assessment code: for someone back from leave, the
++same ID and the same paper open again for SESSION_EXPIRY_HOURS from the
++click. Only a paper nobody has started can be reactivated, and it is logged.
++"""
++from datetime import datetime, timedelta, timezone
++
++from conftest import seed_question_pool
++from models import AssessmentSession, SessionEvent
++
++
++def _one_session(client, db):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Leave", "batch_name": "W1",
++        "coders": [{"coder_name": "Ann", "employee_id": "E1"}],
++        "duration_minutes": 30, "total_questions": 5,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t", "save_config": False, "randomise": True,
++    }).json()
++    token = gen["sessions"][0]["session_token"]
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).one()
++    return gen, token, sess
++
++
++def _lapse(db, sess, status="expired"):
++    sess.expires_at = datetime.now(timezone.utc) - timedelta(days=2)
++    sess.status = status
++    db.commit()
++
++
++def test_an_expired_unstarted_code_opens_again_for_eight_hours(client, db):
++    gen, token, sess = _one_session(client, db)
++    _lapse(db, sess)
++    assert client.post(f"/assessment/take/{token}/start", params={"device": "d"}).status_code == 410
++
++    before = datetime.now(timezone.utc)
++    r = client.post(f"/assessment/sessions/{sess.id}/reactivate", json={"reactivated_by": "Tess"})
++    assert r.status_code == 200, r.text
++    db.expire_all()
++    s = db.query(AssessmentSession).filter(AssessmentSession.id == sess.id).one()
++    assert s.status == "pending" and s.session_token == token
++    exp = s.expires_at if s.expires_at.tzinfo else s.expires_at.replace(tzinfo=timezone.utc)
++    assert before + timedelta(hours=7, minutes=59) <= exp <= datetime.now(timezone.utc) + timedelta(hours=8)
++
++    st = client.post(f"/assessment/take/{token}/start", params={"device": "d"})
++    assert st.status_code == 200, st.text
++    ev = db.query(SessionEvent).filter_by(module="assessment", batch_id=gen["assessment_id"],
++                                          action="reactivate").all()
++    assert [(e.actor, e.person) for e in ev] == [("Tess", "Ann")]
++
++
++def test_a_pending_code_past_its_window_counts_as_expired(client, db):
++    """The sweep may not have run yet; the clock decides, not the status."""
++    _, token, sess = _one_session(client, db)
++    _lapse(db, sess, status="pending")
++    r = client.post(f"/assessment/sessions/{sess.id}/reactivate", json={"reactivated_by": "Tess"})
++    assert r.status_code == 200, r.text
++
++
++def test_a_code_still_in_its_window_is_refused(client, db):
++    _, _, sess = _one_session(client, db)
++    r = client.post(f"/assessment/sessions/{sess.id}/reactivate", json={})
++    assert r.status_code == 409
++    assert db.query(SessionEvent).filter_by(action="reactivate").count() == 0
++
++
++def test_a_started_paper_is_refused(client, db):
++    _, token, sess = _one_session(client, db)
++    client.post(f"/assessment/take/{token}/start", params={"device": "d"})
++    db.expire_all()
++    sess = db.query(AssessmentSession).filter(AssessmentSession.id == sess.id).one()
++    _lapse(db, sess)
++    r = client.post(f"/assessment/sessions/{sess.id}/reactivate", json={})
++    assert r.status_code == 409 and "started" in r.json()["detail"]
++
++
++def test_a_missing_session_is_404(client, db):
++    assert client.post("/assessment/sessions/999999/reactivate", json={}).status_code == 404
++
++
++def test_a_swept_expired_code_says_expired_rather_than_failing(client, db):
++    """The sweep writes status "expired"; opening or starting it must read 410,
++    not fall through to the start path and fail with no time limit set."""
++    _, token, sess = _one_session(client, db)
++    _lapse(db, sess)
++    assert client.get(f"/assessment/take/{token}").status_code == 410
++    assert client.post(f"/assessment/take/{token}/start", params={"device": "d"}).status_code == 410
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index 55e1b46..b638f4b 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -347,6 +347,12 @@ export async function reissueAssessmentSession(sessionId: number, reissuedBy: st
+   return data as { session_id: number; old_token: string; token: string }
+ }
+ 
++/** Reopen an expired, never-started paper for 8 hours: same ID, same paper. */
++export async function reactivateAssessmentSession(sessionId: number, reactivatedBy: string) {
++  const { data } = await api.post(`/assessment/sessions/${sessionId}/reactivate`, { reactivated_by: reactivatedBy })
++  return data as { session_id: number; status: string; expires_at: string }
++}
++
+ export async function getSessionInfo(token: string) {
+   const { data } = await api.get(`/assessment/take/${token}`)
+   return data
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index fe62950..6422325 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -16,6 +16,7 @@ export interface SessionEventRow {
+ const LABEL: Record<string, { text: string; colour: string }> = {
+   release: { text: 'Device released', colour: '#c2410c' },
+   reissue: { text: 'New code', colour: '#4f46e5' },
++  reactivate: { text: 'Reactivated', colour: '#0d9488' },
+   add: { text: 'Added late', colour: '#059669' },
+   join: { text: 'Joined via link', colour: '#0369a1' },
+   'join-again': { text: 'Joined again', colour: '#b45309' },
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index 5ce41d7..4e3ff56 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -4,7 +4,7 @@ import toast from 'react-hot-toast'
+ import {
+   listAssessmentHistory,
+   listAssessmentSessions, deleteAssessmentSessions,
+-  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, addLateCandidates,
++  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, reactivateAssessmentSession, addLateCandidates,
+   downloadAssessmentResponsesXlsx,
+   exportAssessmentPDF, exportAnswerKey,
+   SessionRow,
+@@ -303,6 +303,19 @@ export function SessionsView() {
+     }
+   }
+ 
++  async function reactivate(row: SessionRow) {
++    if (!window.confirm(`Reactivate ${row.coder_name}'s Assessment ID?\n\n` +
++      'The same ID and the same paper open again for 8 hours from now. ' +
++      'Their time limit starts only when they begin.')) return
++    try {
++      await reactivateAssessmentSession(row.session_id, trainerName())
++      toast.success(`${row.coder_name} can start now: ${row.session_token}`, { duration: 6000 })
++      if (selectedId) loadSessions(selectedId as number)
++    } catch (e) {
++      toast.error(errorMessage(e, 'Could not reactivate the ID'))
++    }
++  }
++
+   function copyToken(token: string) {
+     navigator.clipboard.writeText(token)
+     toast.success('Assessment ID copied')
+@@ -516,6 +529,16 @@ export function SessionsView() {
+                         <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 9px', borderRadius: 20, background: ast.bg, color: ast.text, whiteSpace: 'nowrap' as const }}>
+                           {ast.label}
+                         </span>
++                        {row.status === 'expired' && !row.started_at && (
++                          <button
++                            onClick={() => reactivate(row)}
++                            title="Open this ID again for 8 hours: same ID, same paper"
++                            style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
++                                     border: '1px solid #99f6e4', background: '#f0fdfa', color: '#0f766e', cursor: 'pointer' }}
++                          >
++                            Reactivate
++                          </button>
++                        )}
+                       </td>
+                       <td style={{ ...s.td, fontWeight: 700, color: scoreColour(row.score_pct) }}>
+                         {row.score_pct !== null ? `${row.score_pct}%` : '—'}
+-- 
+2.43.0
+

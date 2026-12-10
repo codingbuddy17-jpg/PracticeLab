@@ -292,6 +292,71 @@ CRS.append({
                 "Changing an existing E/M key needs the passphrase and re-grades results already scored on it."),
 })
 
+CRS.append({
+    "id": "CR-014-Dec", "title": "IP-DRG scoring: one 100-point scale, extra codes, DRG pending",
+    "kind": "C", "module": "PracticeLab IP-DRG grading, Scoring Config, DRG Review", "score_impact": "Yes",
+    "schema": "scoring_configs.extra_code_points, extra_code_cap", "commits": "9ee6b5d", "date": "2026-12-10",
+    "order": "After CR-013-Dec; backend first; then Re-score (IP)",
+    "spec": "change_requests/CR-014-Dec/CR-014-Dec.md",
+    "summary": ("Unused sections spread their weight; extra codes cost 1 point each, max 2 per section; "
+                "flagged charts pend until the DRG is decided; Re-score with Preview/Apply."),
+})
+
+CRS.append({
+    "id": "CR-015-Dec", "title": "Submitted codes stop opening after 3 days",
+    "kind": "B", "module": "PracticeLab and Auditor access codes", "score_impact": "No",
+    "schema": "None", "commits": "9639c43", "date": "2026-12-10", "order": "After CR-014-Dec",
+    "spec": "change_requests/CR-015-Dec/CR-015-Dec.md",
+    "summary": "A submitted code opens for 3 days after that person's submission, then answers 410.",
+})
+
+CRS.append({
+    "id": "CR-016-Dec", "title": "E/M and ED Profee scoring rules",
+    "kind": "C", "module": "PracticeLab E/M and ED Profee grading", "score_impact": "Yes",
+    "schema": "None", "commits": "a712e04", "date": "2026-12-10",
+    "order": "After CR-015-Dec; backend first; then Re-score (E/M)",
+    "spec": "change_requests/CR-016-Dec/CR-016-Dec.md",
+    "summary": ("Exact code match; a wrong modifier keeps 70%; extra codes on the inpatient setting; "
+                "one config for submit and re-grade; Re-score for E/M."),
+})
+
+CRS.append({
+    "id": "CR-017-Dec", "title": "Reports: average-score pass rule, DPO switch, one layout",
+    "kind": "C", "module": "PracticeLab results, PDFs, Excel, analytics", "score_impact": "Verdict only",
+    "schema": "batches.dpo_reports; grading_results.dpo_em_accuracy, dpo_em_correct, dpo_em_total",
+    "commits": "f704e9b", "date": "2026-12-10", "order": "After CR-016-Dec; backend first",
+    "spec": "change_requests/CR-017-Dec/CR-017-Dec.md",
+    "summary": ("A coder passes on their average score; per-batch DPO report switch (on by default); "
+                "DPO for E/M and ED Profee; tiles and a Coder Scores tab; 'Procedure' everywhere."),
+})
+
+CRS.append({
+    "id": "CR-018-Dec", "title": "Auditor reports aligned with PracticeLab",
+    "kind": "C", "module": "Auditor analytics, PDFs, Excel", "score_impact": "No",
+    "schema": "None", "commits": "de8af57", "date": "2026-12-10", "order": "After CR-017-Dec; backend first",
+    "spec": "change_requests/CR-018-Dec/CR-018-Dec.md",
+    "summary": ("Pass rate counts each auditor once; PASS/FAIL verdict; coder-style PDFs; Auditor Scores tab; "
+                "E/M code its own DPO element; 'Procedure' labels."),
+})
+
+CRS.append({
+    "id": "CR-019-Dec", "title": "E/M and ED Profee errors in every error table",
+    "kind": "B", "module": "PracticeLab E/M and ED Profee reports", "score_impact": "No",
+    "schema": "None", "commits": "070dd5f", "date": "2026-12-10",
+    "order": "After CR-018-Dec; then Re-score (E/M) fills old results",
+    "spec": "change_requests/CR-019-Dec/CR-019-Dec.md",
+    "summary": "E/M code errors are written to grading_feedback as IP and OP write theirs.",
+})
+
+CRS.append({
+    "id": "CR-020-Dec", "title": "Reactivate an expired assessment code",
+    "kind": "C", "module": "Assessment Sessions screen", "score_impact": "No",
+    "schema": "None", "commits": "5a828f7", "date": "2026-12-10", "order": "After CR-019-Dec; backend first",
+    "spec": "change_requests/CR-020-Dec/CR-020-Dec.md",
+    "summary": ("Same ID and paper reopen for 8 hours from the click, never-started papers only, logged. "
+                "An expired code now answers 410 instead of a server error."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -321,6 +386,13 @@ SAME_BACKEND = {
     "CR-011-Dec": "git am code.patch; deploy. Display only.",
     "CR-012-Dec": "git am code.patch; deploy. Display only.",
     "CR-013-Dec": "git am code.patch; deploy. Tell trainers: E/M key edits now re-grade.",
+    "CR-014-Dec": "git am code.patch; deploy; then Scoring Config > IP-DRG > Re-score: Preview, Apply.",
+    "CR-015-Dec": "git am code.patch; deploy. Backend only.",
+    "CR-016-Dec": "git am code.patch; deploy; then Scoring Config > E/M > Re-score: Preview, Apply.",
+    "CR-017-Dec": "git am code.patch; deploy. Tell trainers: PASS/FAIL follows the average score.",
+    "CR-018-Dec": "git am code.patch; deploy. Display only.",
+    "CR-019-Dec": "git am code.patch; deploy. The E/M Re-score fills old results.",
+    "CR-020-Dec": "git am code.patch; deploy.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -583,6 +655,24 @@ CHANGES = [
     ("CR-010-Nov", "Test", "backend/tests/test_practice_review.py", "3 tests", "Added",
      "Blanked-list E/M result shows its rows; re-grade stores lists; partial score never says full credit.", "—", "—",
      "None (reference)", "No", "CR-010-Nov"),
+    # ── CR-014-Dec to CR-020-Dec ──
+    ('CR-014-Dec', 'Backend', 'backend/services/grading_engine.py', 'grade_ip · finalize_ip · _extra_deduction', 'Modified', 'One 100-point scale with DRG; unused sections redistributed; extras 1 pt each, cap 2; half-up rounding; POA-only PDx does not flag.', 'Two scales; extra = key-code share.', 'One scale; capped point deductions.', 'Implement in .NET', 'Yes', 'CR-014-Dec'),
+    ('CR-014-Dec', 'Backend', 'backend/routers/practicelab_pkg/chart_grading.py · practice_sessions.py · grading.py', 'apply_drg_decision · regrade_practice_chart · regrade_all_ip · DRG review routes', 'Modified', 'Flagged charts pend; decision re-scores from sections, can change, is logged; re-grade keeps it.', 'DRG added onto a stored percentage; re-grade crashed on reviewed charts.', 'Idempotent decision.', 'Implement in .NET', 'Yes', 'CR-014-Dec'),
+    ('CR-014-Dec', 'Backend', 'backend/routers/practicelab_pkg/config.py · database.py · models/practicelab.py', 'PUT /practicelab/config/scoring · POST /practicelab/config/scoring/rescore-ip', 'Added', 'extra_code_points / extra_code_cap (new columns); re-score preview free, apply with passphrase.', '—', 'Settings + Re-score.', 'Implement in .NET', 'Yes', 'CR-014-Dec'),
+    ('CR-014-Dec', 'Frontend', 'ScoringConfigView · DRGReviewView · BatchDetailView · PracticeSession · SessionActivity · practicelabApi', 'Extra Codes, Re-score, DRG wording, pending', 'Modified', "Settings and Re-score panel; 'Is the coder's DRG correct?'; score pending shown.", '—', '—', 'Apply patch', 'No', 'CR-014-Dec'),
+    ('CR-015-Dec', 'Backend', 'backend/services/session_view_window.py · practice_sessions.py · auditor_pkg/sessions.py', 'assert_view_open', 'Added', 'Submitted codes answer 410 three days after submission.', 'Opened forever.', '3-day window.', 'Implement in .NET', 'No', 'CR-015-Dec'),
+    ('CR-016-Dec', 'Backend', 'backend/routers/practicelab_pkg/em_grading.py · practice_sessions.py · chart_grading.py', 'grade_em_chart · score_em_dx · _em_scoring_cfg · regrade_all_em', 'Modified', 'Exact code match; wrong modifier keeps 70%; extras on the inpatient setting; one config loader.', 'Complexity-word match; modifier miss = 0.', 'Code match; 70% modifier credit.', 'Implement in .NET', 'Yes', 'CR-016-Dec'),
+    ('CR-016-Dec', 'Backend', 'backend/routers/practicelab_pkg/config.py', 'POST /practicelab/config/scoring/rescore-em', 'Added', 'Re-score E/M and ED Profee results.', '—', 'Preview / Apply.', 'Implement in .NET', 'Yes', 'CR-016-Dec'),
+    ('CR-016-Dec', 'Frontend', 'ScoringConfigView · practicelabApi', 'E/M Extra Codes note, Re-score panel', 'Modified', '—', '—', '—', 'Apply patch', 'No', 'CR-016-Dec'),
+    ('CR-017-Dec', 'Backend', 'backend/routers/practicelab_pkg/grading.py · analytics.py · batches.py · shared.py', 'coder_verdict · pass_mark · dpo_reported · pool_dpo', 'Modified', "Pass on average score vs the specialty's mark; per-batch DPO report switch; DPO for E/M and ED Profee.", 'Majority of charts; IP/OP mark only.', 'Average vs own mark.', 'Implement in .NET', 'Verdict only', 'CR-017-Dec'),
+    ('CR-017-Dec', 'Backend', 'backend/services/pdf_report_service.py · excel_service.py · database.py · models/practicelab.py', 'Coder and batch PDFs, batch Excel', 'Modified', "Tiles and DPO boxes; Coder Scores tab; missed-code descriptions; 'Procedure'; new columns.", '—', '—', 'Implement in .NET', 'No', 'CR-017-Dec'),
+    ('CR-017-Dec', 'Frontend', 'ResultsView · CreateBatchView · PLAnalyticsView · practicelabApi', 'DPO switches, tiles', 'Modified', 'Grading Score checkbox removed.', '—', '—', 'Apply patch', 'No', 'CR-017-Dec'),
+    ('CR-018-Dec', 'Backend', 'backend/routers/auditor_pkg/analytics.py · batches.py · services/audit_export.py · audit_scoring.py · audit_insights.py · pdf_report_service.py', 'overview pass rate · auditor PDFs · Auditor Scores tab · procedure_label', 'Modified', "Pass rate per auditor; PASS/FAIL; E/M code its own DPO element; 'Procedure'.", 'Per session.', 'Per person.', 'Implement in .NET', 'No', 'CR-018-Dec'),
+    ('CR-018-Dec', 'Frontend', 'frontend/src/pages/auditor/AuditAnalytics.tsx', 'Section labels', 'Modified', "'Procedure Score'.", '—', '—', 'Apply patch', 'No', 'CR-018-Dec'),
+    ('CR-019-Dec', 'Backend', 'backend/routers/practicelab_pkg/em_grading.py · practice_sessions.py', 'em_code_errors · _sync_grading_result', 'Modified', 'E/M code errors written to grading_feedback.', 'None written.', 'Written as IP/OP.', 'Implement in .NET', 'No', 'CR-019-Dec'),
+    ('CR-020-Dec', 'Backend', 'backend/routers/assessment_pkg/sessions.py · take.py', 'POST /assessment/sessions/{session_id}/reactivate · take GET/start', 'Added', "Reopen a never-started expired paper for 8 hours, logged; status 'expired' answers 410.", 'No way back; expired code gave 500.', 'Reactivate.', 'Implement in .NET', 'No', 'CR-020-Dec'),
+    ('CR-020-Dec', 'Frontend', 'SessionsView · SessionActivity · assessmentApi', 'Reactivate button', 'Added', 'Confirmation, then reopen.', '—', '—', 'Apply patch', 'No', 'CR-020-Dec'),
+    ('CR-014-Dec', 'Test', 'backend/tests/test_ip_drg_scoring.py · test_session_view_window.py · test_em_scoring_rules.py · test_reports_dpo.py · test_auditor_reports_alignment.py · test_em_error_tables.py · test_assessment_reactivate.py', '71 tests', 'Added', 'One file per CR, 014 to 020 in that order.', '—', '—', 'None (reference)', 'No', 'CR-014-Dec to CR-020-Dec'),
     # ── CR-013-Dec ──
     ("CR-013-Dec", "Backend", "backend/routers/assessment_pkg/sessions.py", "DELETE /assessment/{assessment_id}/sessions", "Modified",
      "Passphrase; refused once anyone has started (status, start time or saved answer); logged as delete-sessions.",

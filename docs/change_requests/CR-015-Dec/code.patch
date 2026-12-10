@@ -1,0 +1,271 @@
+From 9639c4381d549c07f38ba54fce48b7c2522b72df Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:43 +0000
+Subject: [PATCH] CR-015-Dec: Submitted codes stop opening after 3 days
+
+A submitted PracticeLab or Auditor code opens for three days after that
+person's submission, then answers 410. Trainer screens and exports are
+unaffected; reissue does not restart the window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/auditor_pkg/sessions.py       |  4 +
+ .../practicelab_pkg/practice_sessions.py      | 10 ++-
+ backend/services/session_view_window.py       | 56 ++++++++++++
+ backend/tests/test_session_device_claim.py    |  9 +-
+ backend/tests/test_session_view_window.py     | 85 +++++++++++++++++++
+ 5 files changed, 158 insertions(+), 6 deletions(-)
+ create mode 100644 backend/services/session_view_window.py
+ create mode 100644 backend/tests/test_session_view_window.py
+
+diff --git a/backend/routers/auditor_pkg/sessions.py b/backend/routers/auditor_pkg/sessions.py
+index bc9e060..7809552 100644
+--- a/backend/routers/auditor_pkg/sessions.py
++++ b/backend/routers/auditor_pkg/sessions.py
+@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
+ 
+ from database import get_db
+ from services import session_claim, session_events
++from services.session_view_window import assert_view_open
+ from models import (
+     AuditAssignment, AuditBatch, AuditBatchAuditor, AuditChartDraft,
+     AuditResult, AuditSession, Chart, PassFail, Specialty,
+@@ -89,6 +90,8 @@ def open_session(token: str, device: str = Query(default=""),
+     sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
+     if not sess:
+         raise HTTPException(404, "Access code not recognised")
++    # A submitted code opens for a few days, then not at all (session_view_window).
++    assert_view_open(sess.status, sess.submitted_at)
+ 
+     # A submitted session is a record to read, not work to hold.
+     if sess.status != "submitted":
+@@ -817,6 +820,7 @@ def export_review_auditor(token: str, db: Session = Depends(get_db)):
+     sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
+     if not sess:
+         raise HTTPException(404, "Access code not recognised")
++    assert_view_open(sess.status, sess.submitted_at)
+     if not sess.show_results_to_auditor:
+         raise HTTPException(403, "Results for this session have not been released")
+     return _review_xlsx(db, sess, trainer=False)
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 4977777..9c02b2f 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -26,6 +26,7 @@ from services.grading_engine import (
+ )
+ from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
+ from services import session_claim, session_events
++from services.session_view_window import assert_view_open
+ from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
+ from .em_grading import _is_em
+ from .chart_grading import _grade_chart_for_sp, drg_decision_for, apply_drg_decision
+@@ -413,7 +414,7 @@ def get_practice_session(token: str, device: str = Query(default=""),
+     try:
+         sess = db.execute(text(
+             "SELECT id, batch_id, coder_name, specialty, chart_ids, "
+-            "show_results_to_coder, status, active_device, last_seen_at "
++            "show_results_to_coder, status, active_device, last_seen_at, submitted_at "
+             "FROM practice_sessions WHERE token=:t"
+         ), {"t": token}).fetchone()
+     except Exception as exc:
+@@ -422,7 +423,9 @@ def get_practice_session(token: str, device: str = Query(default=""),
+     if not sess:
+         raise HTTPException(status_code=404, detail="Practice session not found — check your access code")
+ 
+-    sess_id, batch_id, coder_name, specialty, chart_ids_raw, show_results, status, active_device, last_seen = sess
++    sess_id, batch_id, coder_name, specialty, chart_ids_raw, show_results, status, active_device, last_seen, submitted_at = sess
++    # A submitted code opens for a few days, then not at all (session_view_window).
++    assert_view_open(status, submitted_at)
+ 
+     # A submitted session is a record to read, not work to hold, so it is not
+     # claimed — two people looking at a finished result harm nothing, and
+@@ -1314,10 +1317,11 @@ def export_review_coder(token: str, db: Session = Depends(get_db)):
+     """
+     from sqlalchemy import text
+     row = db.execute(text(
+-        "SELECT id, status, show_results_to_coder FROM practice_sessions WHERE token=:t"
++        "SELECT id, status, show_results_to_coder, submitted_at FROM practice_sessions WHERE token=:t"
+     ), {"t": token}).fetchone()
+     if not row:
+         raise HTTPException(status_code=404, detail="Practice session not found")
++    assert_view_open(row[1], row[3])
+     if row[1] != "submitted":
+         raise HTTPException(status_code=400, detail="Session not yet submitted")
+     if not row[2]:
+diff --git a/backend/services/session_view_window.py b/backend/services/session_view_window.py
+new file mode 100644
+index 0000000..1270e06
+--- /dev/null
++++ b/backend/services/session_view_window.py
+@@ -0,0 +1,56 @@
++"""
++How long a submitted access code keeps opening (user, 2026-12).
++
++A PracticeLab or Auditor code that has been submitted becomes a read-only
++record of the person's own work. It stays open for VIEW_DAYS after that
++person's submission and then stops opening altogether: an old code is
++otherwise a permanent copy of the answer key, valid long after the charts are
++reused for another batch. Results stay stored and every trainer view, report
++and export is unaffected; only the person's code stops working.
++
++Deliberately simple, at the user's request: a fixed window, counted from the
++person's own submission, and nothing (reissue included) restarts it.
++Assessments are not covered — a submitted assessment code never shows the
++questions or answers, only the mark.
++"""
++from datetime import datetime, timedelta
++from typing import Optional, Union
++
++from fastapi import HTTPException
++
++from services.timeutil import as_utc, utc_now
++
++VIEW_DAYS = 3
++
++ENDED = "This session has ended. Contact your trainer."
++
++
++def _parse(value: Union[datetime, str, None]) -> Optional[datetime]:
++    # Raw SQL on SQLite hands back the CURRENT_TIMESTAMP text, not a datetime.
++    if value is None or isinstance(value, datetime):
++        return as_utc(value)
++    try:
++        return as_utc(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
++    except ValueError:
++        return None
++
++
++def view_ended(status: Optional[str], submitted_at, now: Optional[datetime] = None) -> bool:
++    """True once a submitted session is past its viewing window.
++
++    A submitted session with no recorded submission time is treated as ended:
++    there is no way to tell how old it is, and failing open is what this rule
++    exists to stop.
++    """
++    if status != "submitted":
++        return False
++    sub = _parse(submitted_at)
++    if sub is None:
++        return True
++    return (now or utc_now()) >= sub + timedelta(days=VIEW_DAYS)
++
++
++def assert_view_open(status: Optional[str], submitted_at) -> None:
++    """Refuse (410 Gone) a person's code once its viewing window has passed."""
++    if view_ended(status, submitted_at):
++        raise HTTPException(status_code=410, detail=ENDED)
+diff --git a/backend/tests/test_session_device_claim.py b/backend/tests/test_session_device_claim.py
+index 025eaa4..fb5ad7f 100644
+--- a/backend/tests/test_session_device_claim.py
++++ b/backend/tests/test_session_device_claim.py
+@@ -75,9 +75,12 @@ class TestOverHttp:
+                   use_weighted=True, use_dpo=False, force_closed=False)
+         db.add_all([c, b]); db.commit()
+         db.execute(text("""INSERT INTO practice_sessions
+-            (batch_id, coder_name, specialty, token, chart_ids, status)
+-            VALUES (:b,'Asha','IP-DRG',:t,:ci,:st)"""),
+-            {"b": b.id, "t": token, "ci": json.dumps([c.id]), "st": status})
++            (batch_id, coder_name, specialty, token, chart_ids, status, submitted_at)
++            VALUES (:b,'Asha','IP-DRG',:t,:ci,:st,:sa)"""),
++            {"b": b.id, "t": token, "ci": json.dumps([c.id]), "st": status,
++             # Submit always stamps the time; a submitted row without one reads
++             # as past its viewing window (services/session_view_window).
++             "sa": datetime.now(timezone.utc) if status == "submitted" else None})
+         db.commit()
+         return token
+ 
+diff --git a/backend/tests/test_session_view_window.py b/backend/tests/test_session_view_window.py
+new file mode 100644
+index 0000000..02311bf
+--- /dev/null
++++ b/backend/tests/test_session_view_window.py
+@@ -0,0 +1,85 @@
++"""
++A submitted PracticeLab or Auditor code opens for VIEW_DAYS after the person's
++own submission, then not at all — the session screen and the person's own
++workbook alike. Unsubmitted codes, trainer views and stored results are
++untouched, and a reissued code does not restart the window.
++"""
++import json
++from datetime import datetime, timedelta, timezone
++
++from sqlalchemy import text
++
++from models import AuditSession
++from services.session_view_window import ENDED, VIEW_DAYS, view_ended
++from test_practice_submission_phase3a import _audit_batch, _audit_chart
++
++NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
++
++
++def test_window_rule():
++    assert not view_ended("in_progress", None, NOW)
++    assert not view_ended("submitted", NOW - timedelta(days=VIEW_DAYS, seconds=-1), NOW)
++    assert view_ended("submitted", NOW - timedelta(days=VIEW_DAYS), NOW)
++    # SQLite raw SQL returns text; naive values are UTC.
++    assert view_ended("submitted", "2026-12-01 09:00:00", NOW)
++    assert not view_ended("submitted", "2026-12-09 09:00:00", NOW)
++    # No submission time recorded: fail closed.
++    assert view_ended("submitted", None, NOW)
++
++
++def _practice(db, status, submitted_at, token):
++    from models import Batch, BatchStatus, Chart, ChartStatus, Difficulty, Specialty
++    c = Chart(chart_number=f"VW{token[-3:]}", specialty=Specialty.IP_DRG, category="C",
++              difficulty=Difficulty.INTERMEDIATE, status=ChartStatus.ACTIVE, uploaded_by="t")
++    b = Batch(name="VW", specialty=Specialty.IP_DRG, status=BatchStatus.OPEN,
++              created_by="t", charts_per_coder=1, is_direct_assignment=False,
++              use_weighted=True, use_dpo=False, force_closed=False)
++    db.add_all([c, b]); db.commit()
++    db.execute(text("""INSERT INTO practice_sessions
++        (batch_id, coder_name, specialty, token, chart_ids, status, show_results_to_coder, submitted_at)
++        VALUES (:b,'Asha','IP-DRG',:t,:ci,:st,TRUE,:sa)"""),
++        {"b": b.id, "t": token, "ci": json.dumps([c.id]), "st": status, "sa": submitted_at})
++    db.commit()
++    return db.execute(text("SELECT id FROM practice_sessions WHERE token=:t"), {"t": token}).scalar()
++
++
++def test_practicelab_code_opens_within_window(client, db):
++    _practice(db, "submitted", datetime.utcnow() - timedelta(days=1), "PRC-VIEW0001")
++    r = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0001")
++    assert r.status_code == 200 and r.json()["status"] == "submitted"
++
++
++def test_practicelab_code_ends_after_window(client, db):
++    sid = _practice(db, "submitted", datetime.utcnow() - timedelta(days=VIEW_DAYS, hours=1), "PRC-VIEW0002")
++    r = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002")
++    assert r.status_code == 410 and r.json()["detail"] == ENDED
++    ex = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002/review/export")
++    assert ex.status_code == 410
++    # Reissue does not restart the window: it keys on the submission, not the code.
++    new = client.post(f"/practicelab/practice-sessions/{sid}/reissue", json={"reissued_by": "T"}).json()["token"]
++    assert client.get(f"/practicelab/practice-sessions/by-token/{new}").status_code == 410
++
++
++def test_practicelab_unsubmitted_code_is_unaffected(client, db):
++    _practice(db, "in_progress", None, "PRC-VIEW0003")
++    assert client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0003").status_code == 200
++
++
++def test_auditor_code_ends_after_window(client, db):
++    chart = _audit_chart(db, 83)
++    opened = _audit_batch(client, [chart.id], clean_share=0)
++    sess = db.query(AuditSession).filter(AuditSession.id == opened["session_id"]).one()
++    token = sess.token
++    # Unsubmitted: opens.
++    assert client.get(f"/auditor/sessions/by-token/{token}").status_code == 200
++    sess.status = "submitted"
++    sess.submitted_at = datetime.now(timezone.utc) - timedelta(days=1)
++    db.commit()
++    assert client.get(f"/auditor/sessions/by-token/{token}").status_code == 200
++    sess.submitted_at = datetime.now(timezone.utc) - timedelta(days=VIEW_DAYS, hours=1)
++    db.commit()
++    r = client.get(f"/auditor/sessions/by-token/{token}")
++    assert r.status_code == 410 and r.json()["detail"] == ENDED
++    assert client.get(f"/auditor/sessions/by-token/{token}/review/export").status_code == 410
++    # The trainer's own view of the same session is untouched.
++    assert client.get(f"/auditor/batches/{opened['batch_id']}").status_code == 200
+-- 
+2.43.0
+

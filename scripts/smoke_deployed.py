@@ -200,7 +200,7 @@ def _app_404(s, label, path, says):
 
 def _december_checks(s):
     """
-    CR-005-Dec to CR-013-Dec, mostly with no data needed: id 0 never exists. The
+    CR-005-Dec to CR-020-Dec, mostly with no data needed: id 0 never exists. The
     session-event and join reads query the two NEW tables, so a 500 here means
     session_events or join_windows was not created.
     """
@@ -260,6 +260,41 @@ def _december_checks(s):
     # the gated route refuses with 403 before looking.
     code, body = call(s.base, "/assessment/0/sessions", method="DELETE")
     s.expect("CR-013-Dec deleting sessions needs the passphrase", code == 403,
+             "got %s %s" % (code, str(body)[:160]))
+
+    # CR-014-Dec: the inpatient extra-code setting exists (two new columns),
+    # and the re-score PREVIEW answers. A preview writes nothing.
+    code, body = call(s.base, "/practicelab/config/scoring")
+    ip = (body or {}).get("IP") if isinstance(body, dict) else None
+    s.expect("CR-014-Dec inpatient extra-code setting",
+             code == 200 and isinstance(ip, dict) and "extra_code_points" in ip and "extra_code_cap" in ip,
+             "got %s %s" % (code, str(ip)[:160]))
+    for cr, scope in (("CR-014-Dec", "ip"), ("CR-016-Dec", "em")):
+        code, body = call(s.base, "/practicelab/config/scoring/rescore-%s" % scope, method="POST",
+                          body={"include_closed": False, "apply": False})
+        s.expect("%s re-score preview (%s) writes nothing" % (cr, scope.upper()),
+                 code == 200 and isinstance(body, dict) and body.get("applied") is False
+                 and "batches" in body,
+                 "got %s %s" % (code, str(body)[:160]))
+    code, body = call(s.base, "/practicelab/config/scoring/rescore-ip", method="POST",
+                      body={"include_closed": False, "apply": True, "passphrase": ""})
+    s.expect("CR-014-Dec applying a re-score needs the passphrase", code == 403,
+             "got %s %s" % (code, str(body)[:160]))
+
+    # CR-017-Dec: every batch carries the trainer DPO switch (batches.dpo_reports).
+    code, body = call(s.base, "/practicelab/batches?limit=1")
+    rows = body if isinstance(body, list) else (body or {}).get("batches") if isinstance(body, dict) else None
+    if code == 200 and rows:
+        s.expect("CR-017-Dec batch carries the DPO report switch", "dpo_reports" in rows[0],
+                 "got %s" % str(rows[0])[:160])
+    else:
+        print("  - CR-017-Dec DPO switch check skipped: no PracticeLab batch to read")
+
+    # CR-020-Dec: Reactivate answers a made-up id with its own message.
+    code, body = call(s.base, "/assessment/sessions/0/reactivate", method="POST",
+                      body={"reactivated_by": "smoke"})
+    detail = body.get("detail", "") if isinstance(body, dict) else str(body)
+    s.expect("CR-020-Dec reactivate route", code == 404 and "Assessment session not found" in detail,
              "got %s %s" % (code, str(body)[:160]))
 
 

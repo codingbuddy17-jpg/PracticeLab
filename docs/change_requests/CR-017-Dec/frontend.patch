@@ -1,0 +1,353 @@
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index df7f836..2a67e38 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -137,7 +137,7 @@ export async function searchChartsForBatch(specialty: string, q?: string, catego
+ export async function createBatch(payload: {
+   name: string; specialty: string; categories: string[]; difficulties: string[];
+   charts_per_coder: number; coders: { name: string; emp_id: string }[]; created_by: string;
+-  use_weighted?: boolean; use_dpo?: boolean; is_direct_assignment?: boolean;
++  use_weighted?: boolean; use_dpo?: boolean; dpo_reports?: boolean; is_direct_assignment?: boolean;
+ }) {
+   const { data } = await api.post('/practicelab/batches', payload)
+   return data as { batch_id: number; name: string; warning?: string; skipped_duplicates?: string[] }
+@@ -208,11 +208,14 @@ export async function submitDRGDecision(resultId: number, drgError: boolean, rev
+  * who meant to enable it and did not has the numbers already; this reveals
+  * them without re-grading anything.
+  */
+-export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean) {
++export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean,
++                                      dpoReports?: boolean) {
+   const { data } = await api.patch(`/practicelab/batches/${batchId}/scoring`, {
+     use_weighted: useWeighted, use_dpo: useDpo,
++    ...(dpoReports === undefined ? {} : { dpo_reports: dpoReports }),
+   })
+-  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_supported: boolean }
++  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_reports: boolean;
++                   dpo_supported: boolean }
+ }
+ 
+ export async function getBatchResults(batchId: number) {
+diff --git a/frontend/src/pages/practicelab/CreateBatchView.tsx b/frontend/src/pages/practicelab/CreateBatchView.tsx
+index 22fb4d5..f641f06 100644
+--- a/frontend/src/pages/practicelab/CreateBatchView.tsx
++++ b/frontend/src/pages/practicelab/CreateBatchView.tsx
+@@ -10,7 +10,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+   const [directMode, setDirectMode] = useState(directModeProp ?? false)
+   const [form, setForm] = useState({
+     name: '', specialty: 'IP-DRG', categories: '', difficulties: [] as string[],
+-    charts_per_coder: directModeProp ? 1 : 5, use_weighted: true, use_dpo: false,
++    charts_per_coder: directModeProp ? 1 : 5, dpo_reports: true, use_dpo: false,
+   })
+   const [coders, setCoders] = useState<{ name: string; emp_id: string }[]>([])
+   const [coderMode, setCoderMode] = useState<'quick' | 'upload'>('quick')
+@@ -100,8 +100,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+         charts_per_coder: form.charts_per_coder,
+         coders,
+         created_by: trainerName(),
+-        use_weighted: form.use_weighted,
+-        use_dpo: dpoAllowed ? form.use_dpo : false,
++        use_weighted: true,
++        dpo_reports: dpoAllowed ? form.dpo_reports : false,
++        use_dpo: dpoAllowed && form.dpo_reports ? form.use_dpo : false,
+         is_direct_assignment: directMode,
+       })
+       if (res.warning) toast(res.warning, { icon: '⚠️', duration: 5000 })
+@@ -113,14 +114,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+     } finally { setCreating(false) }
+   }
+ 
+-  const isIP = ['IP-DRG'].includes(form.specialty)
+   const isED = ['Edits', 'Denials'].includes(form.specialty)
+-  const isEM = ['E/M', 'ED Profee'].includes(form.specialty)
+-  const isEDSP = form.specialty === 'ED Single Path'
+-  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path'].includes(form.specialty)
+-  const activeCfg = scoringCfg
+-    ? (isIP ? scoringCfg.IP : isEDSP ? scoringCfg.EDSP : scoringCfg.OP)
+-    : null
++  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path',
++    'E/M', 'ED Profee'].includes(form.specialty)
+ 
+   return (
+     <div style={styles.section}>
+@@ -250,75 +246,31 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+               <div style={{ fontWeight: 400, marginTop: 2 }}>You score each case on the rubric after submission — there is no auto-grading.</div>
+             </div>
+           </div>
+-        ) : isEM ? (
+-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#ede9fe', border: '1px solid #c4b5fd', borderRadius: 8 }}>
+-            <span style={{ fontSize: 16 }}>🩺</span>
+-            <div style={{ fontSize: 13, color: '#5b21b6' }}>
+-              <strong>E/M MDM scoring applies for this specialty.</strong>
+-              <div style={{ fontWeight: 400, marginTop: 2 }}>E/M level · COPA / Data Review / Risk · diagnoses · procedure CPTs.</div>
+-            </div>
+-          </div>
+-        ) : isEDSP ? (
+-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f3e8ff', border: '1px solid #d8b4fe', borderRadius: 8 }}>
+-              <span style={{ fontSize: 12, fontWeight: 800, color: '#6b21a8' }}>SP</span>
+-              <div style={{ fontSize: 13, color: '#6b21a8' }}>
+-                <strong>ED Single Path scoring applies for this specialty.</strong>
+-                <div style={{ fontWeight: 400, marginTop: 2 }}>Shared Dx, facility and profee levels, additional CPTs. No diagnosis pointers.</div>
+-              </div>
+-            </div>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_weighted}
+-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
+-                <div style={styles.methodDesc}>Shared Dx, facility level, profee level, and additional CPT weights</div>
+-              </div>
+-            </label>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_dpo}
+-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+-              </div>
+-            </label>
+-            {!form.use_weighted && !form.use_dpo && (
+-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
+-            )}
+-          </div>
+-        ) : !dpoAllowed ? (
+-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
+-            <span style={{ fontSize: 12, fontWeight: 800, color: '#475569' }}>OP</span>
+-            <div style={{ fontSize: 13, color: '#334155' }}>
+-              <strong>Grading Score applies for this specialty.</strong>
+-              <div style={{ fontWeight: 400, marginTop: 2 }}>Supplementary accuracy is not used for this specialty.</div>
+-            </div>
+-          </div>
+         ) : (
+           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_weighted}
+-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
+-                <div style={styles.methodDesc}>{isIP ? 'Category importance (PDx / SDx / PCS / DRG weights)' : 'Category importance (PDx / SDx / CPT weights)'} — drives the official pass/fail verdict</div>
+-              </div>
+-            </label>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_dpo}
+-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+-              </div>
+-            </label>
+-            {!form.use_weighted && !form.use_dpo && (
+-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
++            <div style={{ fontSize: 13, color: '#334155', padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
++              <strong>Score</strong> decides pass / fail: a coder passes when their average score reaches the pass mark.
++            </div>
++            {dpoAllowed && (
++              <>
++                <label style={styles.methodOption}>
++                  <input type="checkbox" checked={form.dpo_reports}
++                    onChange={e => setForm(f => ({ ...f, dpo_reports: e.target.checked,
++                      use_dpo: e.target.checked ? f.use_dpo : false }))} />
++                  <div>
++                    <div style={styles.methodLabel}>Code accuracy (DPO)</div>
++                    <div style={styles.methodDesc}>In this batch's results, reports, Excel and analytics.</div>
++                  </div>
++                </label>
++                <label style={{ ...styles.methodOption, marginLeft: 26, opacity: form.dpo_reports ? 1 : 0.5 }}>
++                  <input type="checkbox" checked={form.use_dpo} disabled={!form.dpo_reports}
++                    onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
++                  <div>
++                    <div style={styles.methodLabel}>Also show it to coders</div>
++                    <div style={styles.methodDesc}>Off: only trainers see it.</div>
++                  </div>
++                </label>
++              </>
+             )}
+           </div>
+         )}
+diff --git a/frontend/src/pages/practicelab/PLAnalyticsView.tsx b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+index 906078b..210db07 100644
+--- a/frontend/src/pages/practicelab/PLAnalyticsView.tsx
++++ b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+@@ -884,7 +884,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                   // Coders, not charts. "50% of charts passed" describes the
+                   // work; "3 of 8 coders passed" describes the people you would
+                   // put in a room — which is what an attention banner is for.
+-                  // A coder passes by passing more than half their charts.
++                  // A coder passes when their average score reaches the pass mark.
+                   if (s.coders > 0 && s.coder_pass_rate < PASS_RATE_TARGET) {
+                     out.push(`only ${s.coders_passed} of ${s.coders} coders passed (${s.coder_pass_rate}%)`)
+                   }
+diff --git a/frontend/src/pages/practicelab/ResultsView.tsx b/frontend/src/pages/practicelab/ResultsView.tsx
+index d2fc76d..a62518e 100644
+--- a/frontend/src/pages/practicelab/ResultsView.tsx
++++ b/frontend/src/pages/practicelab/ResultsView.tsx
+@@ -23,13 +23,13 @@ export function ResultsView({ batchId }: any) {
+ 
+   useEffect(() => { reload() }, [reload])
+ 
+-  // Trainers always see Accuracy (DPO) where the specialty computes it; the
+-  // batch switch decides only whether CODERS see theirs (the user, 2026-12).
+-  // Nothing is re-graded either way — the figures are always recorded.
+-  async function setCoderDpo(on: boolean) {
++  // Two switches (user, 2026-12): code accuracy (DPO) in this batch's
++  // reports, on by default; and, only while that is on, whether CODERS see
++  // theirs. Nothing is re-graded either way — the figures are always recorded.
++  async function setDpo(reports: boolean, coders: boolean) {
+     try {
+-      await setBatchScoring(batchId, true, on)
+-      toast.success(on ? 'Coders will now see their Accuracy (DPO)' : 'Accuracy (DPO) hidden from coders')
++      await setBatchScoring(batchId, true, reports && coders, reports)
++      toast.success('Code accuracy (DPO) setting saved')
+       reload()
+     } catch (e: any) {
+       toast.error(e?.response?.data?.detail || 'Could not change the DPO setting')
+@@ -39,7 +39,7 @@ export function ResultsView({ batchId }: any) {
+   if (loading) return <div style={styles.center}><Loader size={24} /></div>
+   if (!data) return <div style={styles.center}>No results yet</div>
+ 
+-  const { batch_summary: bs, coder_summaries, is_ip, dpo_shown, dpo_available, dpo_to_coders } = data
++  const { batch_summary: bs, coder_summaries, dpo_shown, dpo_to_coders, dpo_supported, dpo_reports } = data
+ 
+   // The per-chart DPO column only earns its width when the batch is scored on
+   // DPO and at least one chart actually carries a figure — a specialty that
+@@ -48,14 +48,19 @@ export function ResultsView({ batchId }: any) {
+     (c: any) => (c.charts || []).some((ch: any) => ch.dpo_overall_accuracy != null))
+   const chartCols = showChartDpo ? '100px 1fr 90px 110px 70px' : '100px 1fr 100px 70px'
+ 
+-  // The coder-visibility switch is offered wherever DPO was recorded.
+-  const dpoAvailable = !!dpo_shown && !!dpo_available
++  // The batch DPO figures, and the elements that applied, in reading order.
++  const bdpo = dpo_shown ? bs.dpo : null
++  const dpoElements: [string, string][] = ([['em', 'E/M code'], ['dx', 'Dx'], ['poa', 'POA'],
++    ['proc', 'Procedure'], ['drg', 'DRG']] as [string, string][])
++    .filter(([k]) => bdpo && bdpo[`${k}_total`])
++  const showCoderDpo = !!bdpo
++  const coderCols = showCoderDpo ? '2fr 80px 120px 140px 80px' : '2fr 80px 120px 80px'
+ 
+   function copySummary() {
+     const lines = [
+       `Batch: ${data.batch_name}`,
+       `Coders: ${bs.total_coders}  Passed: ${bs.passed}  Failed: ${bs.failed}`,
+-      `Coder Pass Rate: ${bs.pass_rate}%  Avg Grading Score: ${bs.avg_score}%`,
++      `Average Score: ${bs.avg_score}%` + (bdpo?.overall_accuracy != null ? `  Code Accuracy (DPO): ${bdpo.overall_accuracy}%` : ''),
+     ]
+     if (bs.top_missed_codes?.length) {
+       lines.push(`Top Missed: ${bs.top_missed_codes.map((m: any) => `${m.code} (${m.count}×)`).join(', ')}`)
+@@ -118,20 +123,21 @@ export function ResultsView({ batchId }: any) {
+           switch lived on the create form and could not be reached again, and
+           the Scoring Config screen has a similarly named setting that governs
+           the specialty defaults rather than this batch. */}
+-      {dpoAvailable && (
+-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
++      {dpo_supported && (
++        <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap',
+                       background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 8,
+-                      padding: '10px 14px', marginBottom: 12 }}>
+-          <span style={{ fontSize: 13, color: '#6b21a8' }}>
+-            {dpo_to_coders
+-              ? 'Coders in this batch see their Accuracy (DPO) with their results.'
+-              : 'Coders in this batch do not see their Accuracy (DPO). You always do.'}
+-          </span>
+-          <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px',
+-                           borderColor: '#c084fc', color: '#7c3aed' }}
+-            onClick={() => setCoderDpo(!dpo_to_coders)}>
+-            {dpo_to_coders ? 'Hide from coders' : 'Show to coders'}
+-          </button>
++                      padding: '8px 14px', marginBottom: 12, fontSize: 13, color: '#6b21a8' }}>
++          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
++            <input type="checkbox" checked={!!dpo_reports}
++              onChange={e => setDpo(e.target.checked, !!dpo_to_coders)} />
++            Code accuracy (DPO) in results and reports
++          </label>
++          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: dpo_reports ? 'pointer' : 'default',
++                          opacity: dpo_reports ? 1 : 0.5 }}>
++            <input type="checkbox" checked={!!dpo_to_coders} disabled={!dpo_reports}
++              onChange={e => setDpo(true, e.target.checked)} />
++            Show to coders
++          </label>
+         </div>
+       )}
+ 
+@@ -139,11 +145,23 @@ export function ResultsView({ batchId }: any) {
+ 
+       <div style={styles.statsRow}>
+         <div style={styles.statCard}><div style={styles.statValue}>{bs.total_coders}</div><div style={styles.statLabel}>Coders</div></div>
++        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Average Score</div></div>
+         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#16a34a' }}>{bs.passed}</div><div style={styles.statLabel}>Passed</div></div>
+         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#dc2626' }}>{bs.failed}</div><div style={styles.statLabel}>Failed</div></div>
+-        <div style={styles.statCard}><div style={styles.statValue}>{bs.pass_rate}%</div><div style={styles.statLabel}>Coder Pass Rate</div></div>
+-        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Avg Grading Score</div></div>
++        {bdpo?.overall_accuracy != null && (
++          <div style={{ ...styles.statCard, background: '#eef2ff', borderLeft: '3px solid #6366f1' }}><div style={styles.statValue}>{bdpo.overall_accuracy}%</div><div style={styles.statLabel}>Code Accuracy (DPO)</div></div>
++        )}
+       </div>
++      {dpoElements.length > 0 && (
++        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '-8px 0 18px' }}>
++          {dpoElements.map(([k, label]) => (
++            <div key={k} style={{ background: '#f5f7ff', border: '1px solid #e0e7ff', borderRadius: 8, padding: '6px 14px', textAlign: 'center', minWidth: 84 }}>
++              <div style={{ fontSize: 15, fontWeight: 800, color: '#3730a3' }}>{bdpo[`${k}_accuracy`] == null ? 'NA' : `${bdpo[`${k}_accuracy`]}%`}</div>
++              <div style={{ fontSize: 10, color: '#6b7280', fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.4 }}>{label}</div>
++            </div>
++          ))}
++        </div>
++      )}
+ 
+       {/* Error breakdown panel */}
+       {(bs.error_type_counts && Object.keys(bs.error_type_counts).length > 0) && (() => {
+@@ -185,10 +203,11 @@ export function ResultsView({ batchId }: any) {
+ 
+       {/* Coder summary table */}
+       <div style={styles.table}>
+-        <div style={{ ...styles.tableHeader, gridTemplateColumns: '2fr 80px 120px 80px' }}>
++        <div style={{ ...styles.tableHeader, gridTemplateColumns: coderCols }}>
+           <span>Coder</span>
+           <span style={{ textAlign: 'center' }}>Charts</span>
+-          <span style={{ textAlign: 'center' }}>Avg Grading Score</span>
++          <span style={{ textAlign: 'center' }}>Average Score</span>
++          {showCoderDpo && <span style={{ textAlign: 'center' }}>Code Accuracy (DPO)</span>}
+           <span style={{ textAlign: 'center' }}>Result</span>
+         </div>
+ 
+@@ -199,7 +218,7 @@ export function ResultsView({ batchId }: any) {
+               {/* Coder row */}
+               <div
+                 className={i % 2 === 1 ? 'pl-tr-alt' : 'pl-tr'}
+-                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: '2fr 80px 120px 80px', alignItems: 'center' }}
++                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: coderCols, alignItems: 'center' }}
+                 onClick={() => { setExpanded(isOpen ? null : c.coder_name); setExpandedChart(null) }}
+               >
+                 <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+@@ -207,7 +226,8 @@ export function ResultsView({ batchId }: any) {
+                   {c.coder_name}
+                 </span>
+                 <span style={{ textAlign: 'center', color: '#374151' }}>{c.chart_count}</span>
+-                <span style={{ textAlign: 'center', fontWeight: 700, color: scoreColor(c.avg_total) }}>{c.avg_total}%</span>
++                <span style={{ textAlign: 'center', fontWeight: 700, color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total) }}>{c.avg_total == null ? '—' : `${c.avg_total}%`}</span>
++                {showCoderDpo && <span style={{ textAlign: 'center', fontWeight: 700, color: '#3730a3' }}>{c.cumulative_dpo?.overall_accuracy == null ? 'NA' : `${c.cumulative_dpo.overall_accuracy}%`}</span>}
+                 <span style={{ textAlign: 'center' }}>
+                   {(() => { const b = pfBadge(c.pass_fail); return <span style={{ fontWeight: 700, color: b.color, background: b.bg, padding: '2px 8px', borderRadius: 10, fontSize: 12 }}>{b.label}</span> })()}
+                 </span>
+@@ -238,13 +258,12 @@ export function ResultsView({ batchId }: any) {
+                     }}>
+                       {[
+                         { value: String(c.charts_scored ?? c.chart_count), label: 'Charts Graded', color: '#374151', bg: '#f8faff' },
+-                        { value: `${c.avg_total}%`, label: 'Grading Score', color: scoreColor(c.avg_total), extra: gradingMetricStyle },
+-                        { value: `${c.charts_passed ?? 0}/${c.charts_scored ?? c.chart_count}`, label: 'Charts Passed', color: pfBadge(c.pass_fail).color, bg: '#f8faff' },
++                        { value: c.avg_total == null ? '—' : `${c.avg_total}%`, label: 'Average Score', color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total), extra: gradingMetricStyle },
+                         ...(dpo_shown && c.cumulative_dpo ? [
+-                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Overall accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
+-                          c.cumulative_dpo.dx_total > 0 ? { value: `${c.cumulative_dpo.dx_accuracy}%`, label: 'Diagnosis accuracy', color: scoreColor(c.cumulative_dpo.dx_accuracy), extra: accuracyMetricStyle } : null,
+-                          c.cumulative_dpo.proc_total > 0 ? { value: `${c.cumulative_dpo.proc_accuracy}%`, label: 'Procedure accuracy', color: scoreColor(c.cumulative_dpo.proc_accuracy), extra: accuracyMetricStyle } : null,
+-                          is_ip && c.cumulative_dpo.drg_total > 0 ? { value: `${c.cumulative_dpo.drg_accuracy}%`, label: 'DRG accuracy', color: scoreColor(c.cumulative_dpo.drg_accuracy), extra: accuracyMetricStyle } : null,
++                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Code accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
++                          ...dpoElements.filter(([k]) => c.cumulative_dpo[`${k}_total`] > 0).map(([k, label]) => ({
++                            value: c.cumulative_dpo[`${k}_accuracy`] == null ? 'NA' : `${c.cumulative_dpo[`${k}_accuracy`]}%`,
++                            label, color: scoreColor(c.cumulative_dpo[`${k}_accuracy`] ?? 0), extra: accuracyMetricStyle })),
+                         ] : []),
+                       ].filter(Boolean).map((s: any, si) => (
+                         <div key={si} style={{

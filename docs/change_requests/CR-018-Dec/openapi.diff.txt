@@ -1,0 +1,9 @@
+No route or request change.
+
+Hand-written:
+GET /auditor/analytics/overview (and readers of it)
+  ~ pass_rate counts auditors (each person once), not sessions
+Auditor PDFs: verdict PASS / FAIL; batch Excel adds the "Auditor Scores" sheet.
+Audit summaries: E/M code reported as its own element beside procedures.
+
+No schema change.

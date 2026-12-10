@@ -1,0 +1,21 @@
+Generated (request side):
++ POST /practicelab/config/scoring/rescore-ip
+    body IPRescorePayload: apply (boolean, default false), include_closed (boolean, default false), passphrase (string, default ""), updated_by (string, default "")
+~ PUT /practicelab/config/scoring
+  + body extra_code_cap (optional)
+  + body extra_code_points (optional)
+
+Hand-written (these routes return plain dicts, so the generated diff cannot see responses):
+GET  /practicelab/config/scoring
+  ~ 200  IP adds extra_code_points, extra_code_cap (OP/EDSP: null)
+POST /practicelab/config/scoring/rescore-ip
+  200  {applied, include_closed, results, changed, now_pending, skipped_closed,
+        batches: [{batch_id, batch_name, closed, results, changed, now_pending, avg_before, avg_after}]}
+  403  apply=true with a missing or wrong passphrase
+Practice results, batch results, DRG review rows
+  + drg_pending (bool), drg_score, drg_weight, drg_reviewed_by, drg_points
+  ~ total_score / pass_fail are null while drg_pending
+POST /practicelab/practice-sessions/{id}/drg-review and the Grading tab DRG review
+  ~ a decision can be changed (no longer 409); 400 when the chart was not flagged
+
+Schema: scoring_configs.extra_code_points FLOAT, extra_code_cap FLOAT (NULL = 1 and 2).

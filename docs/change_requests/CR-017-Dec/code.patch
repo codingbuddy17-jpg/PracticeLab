@@ -1,0 +1,2422 @@
+From f704e9b17a784b77b78f90359b90087d3b5a3f3d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:44 +0000
+Subject: [PATCH] CR-017-Dec: Reports pass on the average score, with a DPO
+ switch
+
+A coder passes a batch when their average score reaches the specialty's
+own pass mark, everywhere. Each batch has a code accuracy (DPO) switch
+for trainer reports, on by default; the coder switch works under it.
+E/M and ED Profee compute DPO. Batch and coder PDFs, the results screen
+and the batch Excel lead with numbers: tiles, DPO boxes and a Coder
+Scores tab. Missed codes carry descriptions; Procedure is one name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                           |   7 +-
+ backend/models/practicelab.py                 |   7 +
+ backend/routers/practicelab_pkg/analytics.py  | 114 ++++------
+ backend/routers/practicelab_pkg/batches.py    |  46 ++--
+ backend/routers/practicelab_pkg/em_grading.py |  68 ++++++
+ backend/routers/practicelab_pkg/grading.py    | 202 ++++++++++-------
+ .../practicelab_pkg/practice_sessions.py      |  21 +-
+ backend/routers/practicelab_pkg/shared.py     |  15 ++
+ backend/services/excel_service.py             | 114 ++++++----
+ backend/services/pdf_report_service.py        | 209 ++++++++----------
+ backend/tests/test_batch_summary_basis.py     |  17 +-
+ backend/tests/test_coder_profile.py           |  28 +--
+ backend/tests/test_direct_assignment_scope.py |  28 ++-
+ backend/tests/test_dpo_visibility.py          |  28 ++-
+ backend/tests/test_export_layout.py           |   8 +-
+ backend/tests/test_exports.py                 |   4 +-
+ backend/tests/test_practicelab_batches.py     |  28 +--
+ backend/tests/test_reports_dpo.py             | 151 +++++++++++++
+ backend/tests/test_specialties.py             |   3 +-
+ backend/tests/test_specialty_profile.py       |  35 +--
+ frontend/src/api/practicelabApi.ts            |   9 +-
+ .../src/pages/practicelab/CreateBatchView.tsx | 106 +++------
+ .../src/pages/practicelab/PLAnalyticsView.tsx |   2 +-
+ .../src/pages/practicelab/ResultsView.tsx     |  89 +++++---
+ 24 files changed, 800 insertions(+), 539 deletions(-)
+ create mode 100644 backend/tests/test_reports_dpo.py
+
+diff --git a/backend/database.py b/backend/database.py
+index a115485..98c80de 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -179,6 +179,7 @@ def _run_migrations():
+     # ── batches — additive columns ────────────────────────────────────────────
+     _add_col("batches", "use_weighted", "BOOLEAN NOT NULL DEFAULT TRUE")
+     _add_col("batches", "use_dpo",      "BOOLEAN NOT NULL DEFAULT FALSE")
++    _add_col("batches", "dpo_reports",  "BOOLEAN NOT NULL DEFAULT TRUE")
+     _add_col("batches", "closed_at",    "TIMESTAMPTZ",  "TIMESTAMP")
+     _add_col("batches", "closed_by",    "VARCHAR(100)")
+     _add_col("batches", "force_closed", "BOOLEAN NOT NULL DEFAULT FALSE")
+@@ -233,6 +234,9 @@ def _run_migrations():
+     _add_col("grading_results", "dpo_poa_total",    "INTEGER")
+     _add_col("grading_results", "dpo_proc_correct", "INTEGER")
+     _add_col("grading_results", "dpo_proc_total",   "INTEGER")
++    _add_col("grading_results", "dpo_em_accuracy",  "FLOAT")
++    _add_col("grading_results", "dpo_em_correct",   "INTEGER")
++    _add_col("grading_results", "dpo_em_total",     "INTEGER")
+ 
+     # ── batch_allocation_cycles (must exist before batch_charts FK ref) ───────
+     _run("""CREATE TABLE IF NOT EXISTS batch_allocation_cycles (
+@@ -304,7 +308,8 @@ def _run_migrations():
+             WHERE CAST(specialty AS TEXT)
+                   NOT IN ('IP-DRG', 'IP_DRG', 'ED Facility', 'ED_FACILITY', 'SDS',
+                           'Surgery', 'SURGERY', 'Ancillary', 'ANCILLARY',
+-                          'ED Single Path', 'ED_SINGLE_PATH')""")
++                          'ED Single Path', 'ED_SINGLE_PATH',
++                          'E/M', 'EM', 'ED Profee', 'ED_PROFEE')""")
+ 
+     # ── self_practice tables ──────────────────────────────────────────────────
+     _run("""CREATE TABLE IF NOT EXISTS self_practice_submissions (
+diff --git a/backend/models/practicelab.py b/backend/models/practicelab.py
+index ef2b65d..fe5d10e 100644
+--- a/backend/models/practicelab.py
++++ b/backend/models/practicelab.py
+@@ -101,6 +101,9 @@ class Batch(Base):
+     status = Column(SAEnum(BatchStatus, native_enum=False), default=BatchStatus.OPEN, nullable=False, index=True)
+     use_weighted = Column(Boolean, nullable=False, default=True)
+     use_dpo = Column(Boolean, nullable=False, default=False)
++    # Code accuracy (DPO) in this batch's trainer reports, PDFs, Excel and
++    # analytics. On by default; use_dpo above says whether CODERS see it.
++    dpo_reports = Column(Boolean, nullable=False, default=True)
+     is_direct_assignment = Column(Boolean, nullable=False, default=False)
+     closed_at = Column(DateTime(timezone=True), nullable=True)
+     closed_by = Column(String(100), nullable=True)
+@@ -269,6 +272,10 @@ class GradingResult(Base):
+     dpo_poa_total = Column(Integer, nullable=True)
+     dpo_proc_correct = Column(Integer, nullable=True)
+     dpo_proc_total = Column(Integer, nullable=True)
++    # E/M and ED Profee only: the visit code as one opportunity (2026-12).
++    dpo_em_accuracy = Column(Float, nullable=True)
++    dpo_em_correct = Column(Integer, nullable=True)
++    dpo_em_total = Column(Integer, nullable=True)
+ 
+     batch = relationship("Batch", back_populates="results")
+     submission = relationship("Submission", back_populates="result")
+diff --git a/backend/routers/practicelab_pkg/analytics.py b/backend/routers/practicelab_pkg/analytics.py
+index e320c2e..456e330 100644
+--- a/backend/routers/practicelab_pkg/analytics.py
++++ b/backend/routers/practicelab_pkg/analytics.py
+@@ -14,7 +14,7 @@ from services.code_enrichment import (axis_themes, ccmcc_label, chapter_label,
+                                       enrich_codes, is_licensed_cpt, lookup,
+                                       pcs_axis_labels)
+ from services.pdf_report_service import generate_coder_report_pdf
+-from .shared import _uses_dpo
++from .shared import _uses_dpo, dpo_reported
+ from services.download_headers import content_disposition
+ 
+ router = APIRouter()
+@@ -316,15 +316,16 @@ def analytics_by_specialty(
+     # and the banner needs the second: "50% of charts passed" describes the
+     # work, "3 of 8 coders passed" describes the people you would train.
+     #
+-    # A coder passes by passing MORE THAN HALF their charts — the same majority
+-    # rule the batch results screen uses. Grouped in SQL by coder identity, so
+-    # this stays one query rather than loading every result.
++    # A coder passes when their AVERAGE score reaches the specialty's pass mark
++    # — the rule every screen uses (coder_verdict). Grouped in SQL by coder
++    # identity, so this stays one query rather than loading every result.
++    from .grading import coder_verdict
++    marks = _pass_thresholds(db)
+     ident = func.coalesce(GradingResult.emp_id, GradingResult.coder_name)
+     per_coder = (base.with_entities(
+                      GradingResult.specialty,
+                      ident.label("cid"),
+-                     func.count(GradingResult.id).label("n"),
+-                     func.sum(func.cast(GradingResult.pass_fail == PassFail.PASS, Integer)).label("p"),
++                     func.avg(GradingResult.total_score).label("avg"),
+                  )
+                  .group_by(GradingResult.specialty, ident)
+                  .all())
+@@ -334,7 +335,7 @@ def analytics_by_specialty(
+             continue
+         t = coder_tally.setdefault(r.specialty.value, {"coders": 0, "passed": 0})
+         t["coders"] += 1
+-        if (r.p or 0) > (r.n or 0) / 2:
++        if coder_verdict(r.avg, marks.get(r.specialty.value, 80)) == "PASS":
+             t["passed"] += 1
+     return [
+         {
+@@ -352,7 +353,7 @@ def analytics_by_specialty(
+                       / coder_tally[r.specialty.value]["coders"] * 100, 1)
+                 if coder_tally.get(r.specialty.value, {}).get("coders") else 0
+             ),
+-            "coder_pass_rule": "majority of charts passed",
++            "coder_pass_rule": "average score at or above the pass mark",
+         }
+         for r in rows
+     ]
+@@ -433,10 +434,12 @@ def specialty_profile(
+     coders: dict[str, list] = {}
+     for r in results:
+         coders.setdefault(r.emp_id or r.coder_name, []).append(r)
+-    # A coder "clears" by passing MORE THAN HALF their charts. This is the same
+-    # majority rule batch results use; it is not an average-score comparison.
++    # A coder clears when their average score reaches the pass mark — the
++    # same rule batch results use (coder_verdict).
++    from .grading import coder_verdict
+     cleared = sum(1 for rs in coders.values()
+-                  if sum(1 for r in rs if r.pass_fail == PassFail.PASS) > len(rs) / 2)
++                  if coder_verdict(sum(r.total_score or 0 for r in rs) / len(rs),
++                                   pass_threshold or 80) == "PASS")
+ 
+     # Per chart, so "where are people struggling" is about charts, not coders.
+     per_chart: dict[int, list] = {}
+@@ -506,7 +509,7 @@ def specialty_profile(
+             "coders_cleared": cleared,
+             "pass_rate_basis": "chart",
+             "clear_rate_basis": "coder",
+-            "coder_clear_rule": "majority of charts passed",
++            "coder_clear_rule": "average score at or above the pass mark",
+         },
+         "standing": {
+             "peers": len(peers),
+@@ -805,47 +808,18 @@ def build_coder_summary(results, coder_name: str, db: Session):
+     charts_passed = sum(1 for r in scored if r.pass_fail and r.pass_fail.value == "PASS")
+     weighted_accuracy = round(sum(r.total_score for r in scored) / len(scored), 1) if scored else None
+ 
+-    # ── Cumulative DPO (sum counts, not avg-of-avgs) ────────────────────────
+-    dx_correct = dx_total = poa_correct = poa_total = proc_correct = proc_total = 0
+-    drg_correct = drg_total = 0
+-    has_dpo = False
+-    for r in results:
+-        batch = getattr(r, "batch", None)
+-        # Analytics and the reports a trainer reads always carry DPO where the
+-        # specialty computes it (2026-12); the batch switch governs only what
+-        # the coder is shown.
+-        dpo_allowed = bool(batch and _uses_dpo(getattr(batch, "specialty", None)))
+-        if not dpo_allowed:
+-            continue
+-        if r.dpo_dx_total is not None:
+-            has_dpo = True
+-            dx_correct += r.dpo_dx_correct or 0
+-            dx_total += r.dpo_dx_total
+-        if r.dpo_poa_total is not None:
+-            poa_correct += r.dpo_poa_correct or 0
+-            poa_total += r.dpo_poa_total
+-        if r.dpo_proc_total is not None:
+-            proc_correct += r.dpo_proc_correct or 0
+-            proc_total += r.dpo_proc_total
+-        if getattr(r, "specialty", None) == Specialty.IP_DRG and r.drg_score is not None:
+-            drg_correct += 1 if (r.drg_score or 0) > 0 else 0
+-            drg_total += 1
+-
+-    def _acc(c, t): return round(c / t * 100, 1) if t else None
+-
+-    cumulative_dpo = {
+-        "dx_accuracy": _acc(dx_correct, dx_total),
+-        "poa_accuracy": _acc(poa_correct, poa_total),
+-        "proc_accuracy": _acc(proc_correct, proc_total),
+-        "drg_accuracy": _acc(drg_correct, drg_total),
+-        "overall_accuracy": _acc(dx_correct + poa_correct + proc_correct, dx_total + poa_total + proc_total),
+-        # The counts behind each rate, so a report can print its basis
+-        # ("rates must ship their denominator"). DPO POOLS opportunities.
+-        "dx_correct": dx_correct, "dx_total": dx_total,
+-        "poa_correct": poa_correct, "poa_total": poa_total,
+-        "proc_correct": proc_correct, "proc_total": proc_total,
+-        "drg_correct": drg_correct, "drg_total": drg_total,
+-    } if has_dpo else None
++    # ── Cumulative DPO (pooled counts, not avg-of-avgs) ─────────────────────
++    # Only batches that report DPO (dpo_reports, default on) count, so a batch
++    # a trainer chose not to measure on DPO neither lifts nor drags the figure.
++    from .grading import pool_dpo
++    dpo_rows = [r for r in results if dpo_reported(getattr(r, "batch", None))]
++    cumulative_dpo = pool_dpo(dpo_rows, False)
++    if cumulative_dpo is not None:
++        ip_rows = [r for r in dpo_rows if getattr(r, "specialty", None) == Specialty.IP_DRG]
++        drg = pool_dpo(ip_rows, True) if ip_rows else None
++        cumulative_dpo["drg_accuracy"] = drg["drg_accuracy"] if drg else None
++        cumulative_dpo["drg_correct"] = drg["drg_correct"] if drg else 0
++        cumulative_dpo["drg_total"] = drg["drg_total"] if drg else 0
+ 
+     # ── Error pattern across all of this coder's work ───────────────────────
+     all_feedback = [f for r in results for f in r.feedback]
+@@ -936,10 +910,15 @@ def build_coder_summary(results, coder_name: str, db: Session):
+         for d in batch_map.values()
+     ]
+ 
+-    # Pass threshold from active scoring config (IP if any IP result exists, else OP)
+-    has_ip = any(r.specialty and r.specialty.value == "IP-DRG" for r in results)
+-    cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == ("IP" if has_ip else "OP")).first()
+-    pass_threshold = (cfg_row.pass_threshold or 80) if cfg_row else 80
++    # The pass mark of the specialty this coder mostly worked in — the same
++    # marks the batch screens use. It once picked IP or OP only, so an E/M
++    # coder's report judged them on the OP mark while their batch did not.
++    marks = _pass_thresholds(db)
++    spec_n = Counter(r.specialty.value for r in results if r.specialty)
++    main_spec = spec_n.most_common(1)[0][0] if spec_n else None
++    pass_threshold = marks.get(main_spec, 80)
++    for b in batches:
++        b["pass_mark"] = marks.get(b["specialty"], pass_threshold)
+ 
+     # ── What this coder actually works on ────────────────────────────────────
+     # Reports headed "All practice & batch work" said nothing a reader could
+@@ -951,16 +930,9 @@ def build_coder_summary(results, coder_name: str, db: Session):
+     graded_dates = [r.graded_at for r in results if r.graded_at]
+     last_activity = max(graded_dates).isoformat() if graded_dates else None
+ 
+-    # PCS and CPT are different code sets, and a trainer reads "Procedure
+-    # accuracy" as whichever their specialty uses. Name it when unambiguous.
+-    ip_specs = {"IP-DRG"}
+-    mix = set(spec_counts)
+-    if mix and mix <= ip_specs:
+-        proc_label = "PCS accuracy"
+-    elif mix and not (mix & ip_specs):
+-        proc_label = "CPT accuracy"
+-    else:
+-        proc_label = "Procedure accuracy (PCS + CPT)"
++    # One name in every specialty (user, 2026-12): PCS on inpatient, CPT
++    # elsewhere, "Procedure" on every screen and report.
++    proc_label = "Procedure accuracy"
+ 
+     return {
+         "specialty_mix": specialty_mix,
+@@ -3053,8 +3025,12 @@ def coder_performance_export(
+             "pdx_score": r.pdx_score, "sdx_score": r.sdx_score,
+             "pcs_score": r.pcs_score, "cpt_score": r.cpt_score,
+             "drg_score": r.drg_score,
+-            "dpo_dx": r.dpo_dx_accuracy, "dpo_poa": r.dpo_poa_accuracy,
+-            "dpo_proc": r.dpo_proc_accuracy, "dpo_overall": r.dpo_overall_accuracy,
++            **({"dpo_dx": r.dpo_dx_accuracy, "dpo_poa": r.dpo_poa_accuracy,
++                "dpo_proc": r.dpo_proc_accuracy, "dpo_em": r.dpo_em_accuracy,
++                "dpo_overall": r.dpo_overall_accuracy}
++               if dpo_reported(r.batch) else
++               {"dpo_dx": None, "dpo_poa": None, "dpo_proc": None, "dpo_em": None,
++                "dpo_overall": None}),
+         })
+         for f in r.feedback:
+             feedback_rows.append({
+diff --git a/backend/routers/practicelab_pkg/batches.py b/backend/routers/practicelab_pkg/batches.py
+index 20a8d1c..fb38d44 100644
+--- a/backend/routers/practicelab_pkg/batches.py
++++ b/backend/routers/practicelab_pkg/batches.py
+@@ -49,8 +49,9 @@ class BatchCreate(BaseModel):
+     charts_per_coder: int = 5
+     coders: list[CoderEntry]
+     created_by: str
+-    use_weighted: bool = True
+-    use_dpo: bool = False
++    use_weighted: bool = True     # no longer read; kept so older clients still post
++    use_dpo: bool = False         # show code accuracy (DPO) to CODERS
++    dpo_reports: bool = True      # code accuracy (DPO) in trainer reports
+     is_direct_assignment: bool = False
+ 
+ 
+@@ -85,14 +86,11 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
+     except ValueError:
+         raise HTTPException(status_code=400, detail=f"Invalid specialty: {payload.specialty}")
+ 
+-    use_weighted = payload.use_weighted
+-    use_dpo = payload.use_dpo
+-    if not _uses_dpo(specialty):
+-        use_weighted = True
+-        use_dpo = False
+-
+-    if not use_weighted and not use_dpo:
+-        raise HTTPException(status_code=400, detail="At least one scoring method must be selected")
++    # The score always runs. DPO is shown in reports unless switched off, and
++    # to coders only when both switches are on.
++    use_weighted = True
++    dpo_reports = bool(payload.dpo_reports) and _uses_dpo(specialty)
++    use_dpo = bool(payload.use_dpo) and dpo_reports
+ 
+     if not payload.coders:
+         raise HTTPException(status_code=400, detail="At least one coder is required")
+@@ -134,6 +132,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
+         status=BatchStatus.OPEN,
+         use_weighted=use_weighted,
+         use_dpo=use_dpo,
++        dpo_reports=dpo_reports,
+         is_direct_assignment=payload.is_direct_assignment,
+         notes=[],
+         tags=[],
+@@ -417,8 +416,9 @@ def close_batch(batch_id: int, payload: BatchClose, db: Session = Depends(get_db
+ 
+ 
+ class BatchScoring(BaseModel):
+-    use_weighted: bool
+-    use_dpo: bool
++    use_weighted: bool = True       # no longer read
++    use_dpo: bool = False           # show DPO to coders
++    dpo_reports: Optional[bool] = None   # DPO in trainer reports; None = unchanged
+ 
+ 
+ @router.patch("/batches/{batch_id}/scoring")
+@@ -439,18 +439,17 @@ def set_batch_scoring(batch_id: int, payload: BatchScoring,
+     batch = db.query(Batch).filter(Batch.id == batch_id).first()
+     if not batch:
+         raise HTTPException(status_code=404, detail="Batch not found")
+-    use_weighted, use_dpo = payload.use_weighted, payload.use_dpo
+-    if not _uses_dpo(batch.specialty):
+-        # The same rule creation applies, so the two cannot disagree.
+-        use_weighted, use_dpo = True, False
+-    if not use_weighted and not use_dpo:
+-        raise HTTPException(status_code=400,
+-                            detail="At least one scoring method must be selected")
+-    batch.use_weighted = use_weighted
++    supported = _uses_dpo(batch.specialty)
++    # The same rule creation applies, so the two cannot disagree.
++    dpo_reports = (getattr(batch, "dpo_reports", True) is not False
++                   if payload.dpo_reports is None else bool(payload.dpo_reports)) and supported
++    use_dpo = bool(payload.use_dpo) and dpo_reports
++    batch.use_weighted = True
+     batch.use_dpo = use_dpo
++    batch.dpo_reports = dpo_reports
+     db.commit()
+-    return {"batch_id": batch_id, "use_weighted": use_weighted, "use_dpo": use_dpo,
+-            "dpo_supported": _uses_dpo(batch.specialty)}
++    return {"batch_id": batch_id, "use_weighted": True, "use_dpo": use_dpo,
++            "dpo_reports": dpo_reports, "dpo_supported": supported}
+ 
+ 
+ @router.post("/batches/{batch_id}/force-close")
+@@ -674,6 +673,7 @@ def list_batches(
+             "force_closed": b.force_closed,
+             "use_weighted": bool(getattr(b, "use_weighted", True)),
+             "use_dpo": bool(getattr(b, "use_dpo", False)),
++            "dpo_reports": getattr(b, "dpo_reports", True) is not False,
+             "tags": b.tags or [],
+             "is_direct_assignment": b.is_direct_assignment,
+             # Drives whether a performance report can be offered at all. A
+@@ -870,6 +870,8 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
+         "created_at": batch.created_at.isoformat() if batch.created_at else None,
+         "use_weighted": getattr(batch, "use_weighted", True),
+         "use_dpo": bool(getattr(batch, "use_dpo", False) and _uses_dpo(batch.specialty)),
++        "dpo_reports": getattr(batch, "dpo_reports", True) is not False,
++        "dpo_supported": _uses_dpo(batch.specialty),
+         "closed_at": batch.closed_at.isoformat() if batch.closed_at else None,
+         "closed_by": batch.closed_by,
+         "force_closed": batch.force_closed,
+diff --git a/backend/routers/practicelab_pkg/em_grading.py b/backend/routers/practicelab_pkg/em_grading.py
+index 184ecf3..7f98f0c 100644
+--- a/backend/routers/practicelab_pkg/em_grading.py
++++ b/backend/routers/practicelab_pkg/em_grading.py
+@@ -481,6 +481,70 @@ def extra_code_deduction(extra: int, cfg: Optional[dict],
+     return min(cap, pts * extra)
+ 
+ 
++def em_dpo_counts(ak_code, ak_mod, sub_code, sub_mod, patient_type_ok,
++                  ak_dx, sub_dx, ak_cpt_rows, sub_cpt_rows, overcoding_penalty=True) -> dict:
++    """
++    Code accuracy (DPO) for an E/M or ED Profee chart: every code is one
++    opportunity, the same counting IP and OP use (user, 2026-12). Independent
++    of the points rules — no partial credit, no extra-code setting.
++
++    - E/M code: one opportunity, right only when the code, its modifier and
++      the patient type all match the key.
++    - Dx: one per key code, order-blind; each extra code beyond the key's
++      count is one more opportunity and one defect when over-coding counts.
++    - Procedure: one per key CPT line, right only on code AND modifier; extras
++      as for Dx.
++    MDM reasoning is not code accuracy and stays in the points score only.
++    """
++    def part(correct, total):
++        return {"correct": correct, "total": total,
++                "accuracy": round(correct / total * 100, 1) if total else None}
++
++    em = part(1 if (ak_code and sub_code == ak_code and ak_mod == sub_mod and patient_type_ok) else 0,
++              1) if ak_code else part(0, 0)
++
++    remaining = list(sub_dx)
++    dx_ok = 0
++    for c in ak_dx:
++        if c in remaining:
++            remaining.remove(c)
++            dx_ok += 1
++    dx_extra = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
++    dx = part(dx_ok, len(ak_dx) + dx_extra)
++
++    used = [False] * len(sub_cpt_rows)
++    cpt_ok = 0
++    for a in ak_cpt_rows:
++        for i, s in enumerate(sub_cpt_rows):
++            if not used[i] and s["code"] == a["code"] and s["modifier"] == a["modifier"]:
++                used[i] = True
++                cpt_ok += 1
++                break
++    cpt_extra = max(0, len(sub_cpt_rows) - len(ak_cpt_rows)) if overcoding_penalty else 0
++    proc = part(cpt_ok, len(ak_cpt_rows) + cpt_extra)
++
++    total = em["total"] + dx["total"] + proc["total"]
++    correct = em["correct"] + dx["correct"] + proc["correct"]
++    return {"em": em, "dx": dx, "proc": proc,
++            "overall": round(correct / total * 100, 1) if total else None}
++
++
++def dpo_result_fields(dpo: Optional[dict]) -> dict:
++    """The grading_results columns an E/M chart's DPO is stored in."""
++    if not dpo or dpo.get("overall") is None:
++        return {}
++    return {
++        "dpo_dx_accuracy": dpo["dx"]["accuracy"], "dpo_dx_correct": dpo["dx"]["correct"],
++        "dpo_dx_total": dpo["dx"]["total"],
++        "dpo_proc_accuracy": dpo["proc"]["accuracy"], "dpo_proc_correct": dpo["proc"]["correct"],
++        "dpo_proc_total": dpo["proc"]["total"],
++        "dpo_em_accuracy": dpo["em"]["accuracy"], "dpo_em_correct": dpo["em"]["correct"],
++        "dpo_em_total": dpo["em"]["total"],
++        "dpo_poa_accuracy": None, "dpo_poa_correct": 0, "dpo_poa_total": 0,
++        "dpo_overall_accuracy": dpo["overall"],
++    }
++
++
+ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
+                 overcoding_penalty: bool = True, cfg: Optional[dict] = None) -> dict:
+     """
+@@ -790,6 +854,9 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+         risk_element_score = _element_score(risk_fields, ak, sub, weights.get("risk", 0.0))
+         reasoning_accuracy_total = copa_element_score + dr_element_score + risk_element_score
+ 
++    dpo = em_dpo_counts(ak_code_n, ak_mod_n, sub_code_n, sub_mod_n, patient_type_ok,
++                        ak_dx, sub_dx, ak_cpt_rows, counted, overcoding_penalty)
++
+     # Parts may go below zero on extra codes; the chart cannot.
+     total_score = max(0.0, round(coding_accuracy_total + reasoning_accuracy_total, 1))
+     pass_threshold = cfg.get("pass_threshold", 80.0)
+@@ -811,6 +878,7 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+         "critical_care_units_ok": cc_units_ok,
+         "ak_critical_care_minutes": _minutes(ak.get("critical_care_minutes")),
+         "sub_critical_care_minutes": _minutes(sub.get("sub_critical_care_minutes")),
++        "dpo": dpo,
+         "pointer_errors": pointer_errors,
+         "unit_errors": unit_errors,
+         "modifier_errors": modifier_errors,
+diff --git a/backend/routers/practicelab_pkg/grading.py b/backend/routers/practicelab_pkg/grading.py
+index db5e8d4..c056303 100644
+--- a/backend/routers/practicelab_pkg/grading.py
++++ b/backend/routers/practicelab_pkg/grading.py
+@@ -16,39 +16,83 @@ from models import (
+ from services.excel_service import export_batch_results
+ from services.grading_engine import finalize_ip_score
+ from services.pdf_report_service import generate_batch_report_pdf
+-from .shared import _is_ip, _uses_dpo
++from .shared import _is_ip, _uses_dpo, dpo_reported
+ from services.download_headers import content_disposition
+ 
+ router = APIRouter()
+ 
+ 
+-def coders_passing(results) -> tuple:
++def pass_mark(db, specialty) -> float:
++    """The pass mark a specialty's charts and coders are judged on."""
++    from .analytics import _pass_thresholds
++    value = getattr(specialty, "value", specialty)
++    mark = _pass_thresholds(db).get(value, 80)
++    return int(mark) if float(mark).is_integer() else mark
++
++
++def coders_passing(results, mark) -> tuple:
+     """(coders who passed, coders with anything scored) for a set of results."""
+     by_coder: dict = {}
+     for r in results:
+         if r.total_score is None:
+             continue
+-        d = by_coder.setdefault(r.coder_name, {"scored": 0, "passed": 0})
+-        d["scored"] += 1
+-        if r.pass_fail and r.pass_fail.value == "PASS":
+-            d["passed"] += 1
+-    passed = sum(1 for d in by_coder.values()
+-                 if coder_verdict(d["passed"], d["scored"]) == "PASS")
++        by_coder.setdefault(r.coder_name, []).append(r.total_score)
++    passed = sum(1 for s in by_coder.values()
++                 if coder_verdict(sum(s) / len(s), mark) == "PASS")
+     return passed, len(by_coder)
+ 
+ 
+-def coder_verdict(charts_passed: int, charts_scored: int) -> str:
++def coder_verdict(average_score, mark) -> str:
+     """
+-    Whether a coder passed the batch: a majority of their scored charts.
++    Whether a coder passed the batch: their AVERAGE score is at or above the
++    pass mark (user, 2026-12) — the number they are shown decides it.
+ 
+-    Written once because two screens report it. The results tab and the
+-    insights panel each had their own idea of what "passed" counted, and the
+-    insights one counted CHARTS while sitting under a heading that said Coders
+-    — so a batch with two coders could report three passed.
++    The one rule for every screen, PDF, workbook and analytics view. It
++    replaced "more than half of their charts passed", which could fail a coder
++    averaging above the mark (or pass one below it) and was computed in three
++    places that did not agree.
+     """
+-    if not charts_scored:
++    if average_score is None:
+         return "PENDING"
+-    return "PASS" if charts_passed > charts_scored / 2 else "FAIL"
++    return "PASS" if round(average_score, 1) >= mark else "FAIL"
++
++
++DPO_PARTS = ("dx", "poa", "proc", "em")
++
++
++def pool_dpo(results, is_ip: bool) -> Optional[dict]:
++    """
++    Code accuracy (DPO) pooled over a set of graded rows: correct codes over
++    all codes, never an average of chart percentages. Parts that never
++    applied come back None, so they print NA rather than 0%. DRG accuracy is
++    its own line (inpatient), counted per chart and kept out of the overall.
++    """
++    c = {p: 0 for p in DPO_PARTS}
++    n = {p: 0 for p in DPO_PARTS}
++    drg_ok = drg_n = 0
++    seen = False
++    for r in results:
++        for p in DPO_PARTS:
++            tot = getattr(r, f"dpo_{p}_total", None)
++            if tot is not None:
++                seen = True
++                n[p] += tot
++                c[p] += getattr(r, f"dpo_{p}_correct", None) or 0
++        if is_ip and r.total_score is not None:
++            # An unflagged chart had nothing that could move its DRG, so it
++            # counts as right; a pending one counts nowhere until decided.
++            drg_ok += 0 if (r.drg_reviewed and r.drg_override == "Y") else 1
++            drg_n += 1
++    if not seen:
++        return None
++    acc = lambda a, b: round(a / b * 100, 1) if b else None
++    out = {f"{p}_accuracy": acc(c[p], n[p]) for p in DPO_PARTS}
++    out.update({f"{p}_correct": c[p] for p in DPO_PARTS})
++    out.update({f"{p}_total": n[p] for p in DPO_PARTS})
++    out["drg_accuracy"] = acc(drg_ok, drg_n) if is_ip else None
++    out["drg_correct"], out["drg_total"] = drg_ok, drg_n
++    out["overall_accuracy"] = acc(sum(c.values()), sum(n.values()))
++    return out
+ 
+ 
+ @router.get("/batches/{batch_id}/drg-review")
+@@ -171,10 +215,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+                .join(Chart).all())
+ 
+     is_ip = _is_ip(batch.specialty)
+-    # Trainers always see Accuracy (DPO) where the specialty computes it (the
+-    # user, 2026-12). The batch switch decides only what the CODER sees.
+-    use_dpo = _uses_dpo(batch.specialty)          # computed and shown to trainers
++    # Trainers see code accuracy (DPO) unless the batch switched it off
++    # (dpo_reports, default on); use_dpo decides only what the CODER sees.
++    use_dpo = dpo_reported(batch)
+     dpo_to_coders = bool(getattr(batch, "use_dpo", False) and use_dpo)
++    mark = pass_mark(db, batch.specialty)
+ 
+     coder_map: dict[str, dict] = {}
+     for r in results:
+@@ -184,12 +229,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+                 "coder_name": name, "chart_count": 0,
+                 "pdx_sum": 0, "sdx_sum": 0, "pcs_sum": 0,
+                 "cpt_sum": 0, "drg_sum": 0, "total_sum": 0, "total_cnt": 0,
+-                "pass_count": 0, "charts": [],
+-                # Raw DPO counts for correct cumulative (sum not avg-of-avgs)
+-                "dpo_dx_correct": 0, "dpo_dx_total": 0,
+-                "dpo_poa_correct": 0, "dpo_poa_total": 0,
+-                "dpo_proc_correct": 0, "dpo_proc_total": 0,
+-                "drg_correct": 0, "drg_total": 0,
++                "pass_count": 0, "charts": [], "rows": [],
+             }
+         d = coder_map[name]
+         d["chart_count"] += 1
+@@ -203,18 +243,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+             d["total_cnt"] += 1
+         if r.pass_fail and r.pass_fail.value == "PASS":
+             d["pass_count"] += 1
+-        if use_dpo and r.dpo_dx_total is not None:
+-            d["dpo_dx_correct"] += r.dpo_dx_correct or 0
+-            d["dpo_dx_total"] += r.dpo_dx_total
+-        if use_dpo and r.dpo_poa_total is not None:
+-            d["dpo_poa_correct"] += r.dpo_poa_correct or 0
+-            d["dpo_poa_total"] += r.dpo_poa_total
+-        if use_dpo and r.dpo_proc_total is not None:
+-            d["dpo_proc_correct"] += r.dpo_proc_correct or 0
+-            d["dpo_proc_total"] += r.dpo_proc_total
+-        if use_dpo and is_ip and r.drg_score is not None:
+-            d["drg_correct"] += 1 if (r.drg_score or 0) > 0 else 0
+-            d["drg_total"] += 1
++        d["rows"].append(r)
+ 
+         d["charts"].append({
+             "chart_number": r.chart.chart_number,
+@@ -235,6 +264,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+             "dpo_poa_accuracy": r.dpo_poa_accuracy if use_dpo else None,
+             "dpo_proc_accuracy": r.dpo_proc_accuracy if use_dpo else None,
+             "dpo_overall_accuracy": r.dpo_overall_accuracy if use_dpo else None,
++            "dpo_em_accuracy": r.dpo_em_accuracy if use_dpo else None,
+             "feedback": [
+                 {"section": f.section.value, "issue_type": f.issue_type.value,
+                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
+@@ -242,25 +272,13 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+             ],
+         })
+ 
+-    def _dpo_acc(correct, total):
+-        if not total:
+-            return None
+-        return round(correct / total * 100, 1)
+-
+     coder_summaries = []
+     for d in coder_map.values():
+         cnt = d["chart_count"] or 1
+-        scored_cnt = d["total_cnt"] or 1
+-        total_avg = round(d["total_sum"] / scored_cnt, 1)
+-
+-        # Cumulative DPO: sum raw counts then compute accuracy
+-        dx_acc = _dpo_acc(d["dpo_dx_correct"], d["dpo_dx_total"])
+-        poa_acc = _dpo_acc(d["dpo_poa_correct"], d["dpo_poa_total"])
+-        proc_acc = _dpo_acc(d["dpo_proc_correct"], d["dpo_proc_total"])
+-        drg_acc = _dpo_acc(d["drg_correct"], d["drg_total"])
+-        total_opp = d["dpo_dx_total"] + d["dpo_poa_total"] + d["dpo_proc_total"]
+-        total_correct = d["dpo_dx_correct"] + d["dpo_poa_correct"] + d["dpo_proc_correct"]
+-        overall_acc = _dpo_acc(total_correct, total_opp)
++        total_avg = round(d["total_sum"] / d["total_cnt"], 1) if d["total_cnt"] else None
++        # Pooled over the coder's charts: correct codes over all codes.
++        cum = pool_dpo(d["rows"], is_ip) if use_dpo else None
++        g = (cum or {}).get
+ 
+         coder_summaries.append({
+             "coder_name": d["coder_name"],
+@@ -268,24 +286,13 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+             "charts_scored": d["total_cnt"],
+             "charts_passed": d["pass_count"],
+             "avg_total": total_avg,
+-            "pass_fail": coder_verdict(d["pass_count"], d["total_cnt"]),
+-            # Cumulative DPO (correct methodology)
+-            "cumulative_dpo": {
+-                "dx_accuracy": dx_acc,
+-                "poa_accuracy": poa_acc,
+-                "proc_accuracy": proc_acc,
+-                "drg_accuracy": drg_acc,
+-                "overall_accuracy": overall_acc,
+-                "dx_correct": d["dpo_dx_correct"], "dx_total": d["dpo_dx_total"],
+-                "poa_correct": d["dpo_poa_correct"], "poa_total": d["dpo_poa_total"],
+-                "proc_correct": d["dpo_proc_correct"], "proc_total": d["dpo_proc_total"],
+-                "drg_correct": d["drg_correct"], "drg_total": d["drg_total"],
+-            } if d["dpo_dx_total"] or d["dpo_proc_total"] else None,
+-            # Keep legacy per-chart DPO fields for existing chart-level display
+-            "dpo_dx_accuracy": dx_acc,
+-            "dpo_poa_accuracy": poa_acc,
+-            "dpo_proc_accuracy": proc_acc,
+-            "dpo_overall_accuracy": overall_acc,
++            "pass_fail": coder_verdict(total_avg, mark),
++            "cumulative_dpo": cum,
++            # Legacy flat fields, read by existing chart-level displays
++            "dpo_dx_accuracy": g("dx_accuracy"),
++            "dpo_poa_accuracy": g("poa_accuracy"),
++            "dpo_proc_accuracy": g("proc_accuracy"),
++            "dpo_overall_accuracy": g("overall_accuracy"),
+             "charts": d["charts"],
+         })
+ 
+@@ -318,6 +325,8 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+         "use_dpo": dpo_to_coders,
+         "dpo_to_coders": dpo_to_coders,
+         "dpo_shown": use_dpo,
++        "dpo_supported": _uses_dpo(batch.specialty),
++        "dpo_reports": getattr(batch, "dpo_reports", True) is not False,
+         # Whether DPO figures EXIST for this batch, which is not the same
+         # question as whether they are being shown. They are computed for every
+         # chart whose specialty supports it, whatever the batch flag says — so
+@@ -334,10 +343,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
+             # stated rather than left to be inferred from context.
+             "pass_rate": round(passed_coders / total_coders * 100, 1) if total_coders else 0,
+             "pass_rate_basis": "coder",
+-            # A coder passes the batch by passing MORE THAN HALF their charts —
+-            # a majority rule, not a score threshold. Stated because it is a
+-            # third distinct meaning of "pass" and appears nowhere in the UI.
+-            "coder_pass_rule": "majority of charts passed",
++            # A coder passes the batch when their average score reaches the
++            # pass mark (user, 2026-12; it was a majority of charts before).
++            "coder_pass_rule": "average score at or above the pass mark",
++            "pass_mark": mark,
++            "dpo": pool_dpo(results, is_ip) if use_dpo else None,
+             "avg_score": round(sum(all_totals) / len(all_totals), 1) if all_totals else 0,
+             "top_missed_codes": [{"code": c, "count": n} for c, n in top_missed],
+             "error_type_counts": error_type_counts,
+@@ -357,6 +367,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+                .filter(GradingResult.batch_id == batch_id)
+                .join(Chart).all())
+ 
++    show_dpo = dpo_reported(batch)
+     rows = []
+     for r in results:
+         rows.append({
+@@ -370,6 +381,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+             "drg_score": r.drg_score,
+             "total_score": r.total_score,
+             "pass_fail": getattr(r.pass_fail, "value", r.pass_fail),
++            "dpo": pool_dpo([r], _is_ip(batch.specialty)) if show_dpo else None,
+             "feedback": [
+                 {"section": f.section.value, "issue_type": f.issue_type.value,
+                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
+@@ -381,7 +393,6 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+     # configuration the grader used; and the review sheet is the classified
+     # side-by-side the review screens show, built once per submitted session.
+     from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG
+-    from .shared import _is_ip
+     kind = "IP" if _is_ip(batch.specialty) else "OP"
+     cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
+     cfg = cfg_from_db(cfg_row) if cfg_row else (DEFAULT_IP_CFG if kind == "IP" else DEFAULT_OP_CFG)
+@@ -406,8 +417,17 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+ 
+     for row in rows:
+         row["coder_notes"] = notes.get((row["coder_name"], row["chart_number"]), "")
++    dpo = None
++    if show_dpo:
++        by_coder: dict = {}
++        for r in results:
++            by_coder.setdefault(r.coder_name, []).append(r)
++        is_ip = _is_ip(batch.specialty)
++        dpo = {"batch": pool_dpo(results, is_ip),
++               "coders": {n: pool_dpo(rs, is_ip) for n, rs in by_coder.items()}}
+     excel_bytes = export_batch_results(batch.name, rows, weights=weights, review=review,
+-                                       pass_mark=getattr(cfg, "pass_threshold", None))
++                                       pass_mark=pass_mark(db, batch.specialty),
++                                       specialty=batch.specialty.value, dpo=dpo)
+     return StreamingResponse(
+         io.BytesIO(excel_bytes),
+         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+@@ -438,10 +458,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+ 
+     is_ip = _is_ip(batch.specialty)
+ 
+-    # Load configured pass threshold for this specialty
+-    specialty_type = "IP" if is_ip else "OP"
+-    cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == specialty_type).first()
+-    pass_threshold = (cfg_row.pass_threshold or 80) if cfg_row else 80
++    # The specialty's own pass mark — this once read IP or OP only, so E/M
++    # and ED Single Path batches were judged on the OP mark.
++    pass_threshold = pass_mark(db, batch.specialty)
+ 
+     scores = [r.total_score for r in results]
+     n_passed = sum(1 for r in results if r.pass_fail and r.pass_fail.value == "PASS")
+@@ -451,7 +470,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+     # A batch is a cohort, so its headline rate is the share of CODERS who
+     # passed. The chart rate is still computed above and still reported, but it
+     # belongs to a coder's own report, where charts are what is being discussed.
+-    coders_passed, coders_scored = coders_passing(results)
++    coders_passed, coders_scored = coders_passing(results, pass_threshold)
+     coder_pass_rate = round(coders_passed / coders_scored * 100, 1) if coders_scored else 0
+ 
+     prior = (db.query(Batch)
+@@ -473,7 +492,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+             # The comparison has to be on the basis being shown, or a batch
+             # would be judged better or worse than the last one by a figure the
+             # screen never displays.
+-            _pp, _ps = coders_passing(prior_res)
++            _pp, _ps = coders_passing(prior_res, pass_threshold)
+             if _ps:
+                 prior_coder_rate = round(_pp / _ps * 100, 1)
+             prior_name = prior.name
+@@ -483,6 +502,8 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+     issue_counts = Counter(f.issue_type.value for f in all_fb)
+     section_counts = Counter(f.section.value for f in all_fb)
+     missed_counts = Counter(f.ak_code for f in all_fb if f.issue_type.value == "Missed" and f.ak_code)
++    missed_sections = {f.ak_code: f.section for f in all_fb
++                       if f.issue_type.value == "Missed" and f.ak_code}
+ 
+     by_issue_type = [
+         {"type": t, "count": c, "pct": round(c / total_fb * 100, 1) if total_fb else 0}
+@@ -492,7 +513,10 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+         {"section": s, "count": c, "pct": round(c / total_fb * 100, 1) if total_fb else 0}
+         for s, c in sorted(section_counts.items(), key=lambda x: -x[1])
+     ]
+-    top_missed_codes = [{"code": c, "count": n} for c, n in missed_counts.most_common(7)]
++    # Described the same way as the coder report: the batch PDF printed
++    # "What it is" and "Chapter" columns that nothing ever filled.
++    from .analytics import _described_missed
++    top_missed_codes = _described_missed(db, missed_counts, missed_sections, top=7)
+ 
+     cat_map: dict = {}
+     for r in results:
+@@ -556,7 +580,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+     for r in results:
+         cn = r.coder_name
+         if cn not in coder_results:
+-            coder_results[cn] = {"scores": [], "passed": 0, "total": 0, "feedback": [], "section_errors": {}}
++            coder_results[cn] = {"scores": [], "passed": 0, "total": 0, "feedback": [],
++                                 "section_errors": {}, "rows": []}
++        coder_results[cn]["rows"].append(r)
+         coder_results[cn]["scores"].append(r.total_score)
+         coder_results[cn]["total"] += 1
+         if r.pass_fail and r.pass_fail.value == "PASS":
+@@ -572,6 +598,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+             if r.total_score is not None:
+                 prior_coder_scores.setdefault(r.coder_name, []).append(r.total_score)
+ 
++    show_dpo = dpo_reported(batch)
+     n_coders = len(coder_results)
+     n_distinct_charts = len(set(r.chart_id for r in results))
+ 
+@@ -608,6 +635,8 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+             "section_errors": d["section_errors"],
+             "top_missed_codes": [c for c, _ in missed_c.most_common(3)],
+             "total_feedback_items": total_coder_fb,
++            "pass_fail": coder_verdict(coder_avg, pass_threshold),
++            "dpo": pool_dpo(d["rows"], is_ip) if show_dpo else None,
+         })
+ 
+     ranked_coders = sorted(coder_insights, key=lambda x: -x["avg_score"])
+@@ -647,6 +676,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
+         "specialty": batch.specialty.value,
+         "is_ip": is_ip,
+         "pass_threshold": pass_threshold,
++        # Code accuracy (DPO) pooled over the batch, or None when the batch
++        # has it switched off or the specialty does not compute it.
++        "dpo": pool_dpo(results, is_ip) if show_dpo else None,
+         "batch_summary": {
+             "total_graded": len(results),
+             "n_coders": n_coders,
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 29ca787..a72cf50 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -187,7 +187,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
+     key edit — so the two cannot drift. Returns (result_kwargs, feedback_items)
+     for _upsert_practice_result.
+     """
+-    from .em_grading import grade_em_chart
++    from .em_grading import grade_em_chart, dpo_result_fields
+     em_ak = _em_answer_key(db, chart_id)
+     if not em_ak:
+         return None
+@@ -204,6 +204,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
+         # but loses the key's codes from the review.
+         "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
+         "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
++        **dpo_result_fields(scoring.get("dpo")),
+     }
+     return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
+ 
+@@ -723,7 +724,8 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+             })
+ 
+     is_ed_batch = _is_ed(specialty)
+-    from .em_grading import _is_em, grade_em_chart, derive_copa_level, derive_dr_level, derive_risk_level
++    from .em_grading import (_is_em, grade_em_chart, derive_copa_level, derive_dr_level,
++                             derive_risk_level, dpo_result_fields)
+     is_em_batch = _is_em(specialty)
+ 
+     if is_ed_batch:
+@@ -761,6 +763,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+                                         "drg_flag": False,
+                                         "em_dx_ak": em_dx_ak,
+                                         "em_cpt_ak": em_cpt_ak,
++                                        **dpo_result_fields(scoring.get("dpo")),
+                                     },
+                                     feedback_items=em_feedback, ak_rec=None)
+     else:
+@@ -891,7 +894,8 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
+     for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score", "drg_score",
+               "dpo_dx_accuracy", "dpo_poa_accuracy", "dpo_proc_accuracy",
+               "dpo_overall_accuracy", "dpo_dx_correct", "dpo_dx_total",
+-              "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total"):
++              "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total",
++              "dpo_em_accuracy", "dpo_em_correct", "dpo_em_total"):
+         if f in r:
+             setattr(row, f, r[f])
+     db.flush()
+@@ -1122,9 +1126,11 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
+         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
+     batch = db.query(Batch).filter(Batch.id == sess_row[0]).first() if sess_row and sess_row[0] else None
+     # Trainers always see it (2026-12); the coder only when the batch says so.
+-    from .shared import _uses_dpo
+-    if batch is not None and (getattr(batch, "use_dpo", False) or
+-                              (for_trainer and _uses_dpo(batch.specialty))):
++    # The coder needs the batch's coder switch (use_dpo); the trainer needs
++    # the batch's report switch (dpo_reports, default on).
++    from .shared import dpo_reported
++    if batch is not None and dpo_reported(batch) and (
++            for_trainer or getattr(batch, "use_dpo", False)):
+         graded = {g.chart_id: g for g in db.query(GradingResult).filter(
+             GradingResult.batch_id == batch.id, GradingResult.coder_name == sess_row[1])}
+         for res in results:
+@@ -1138,7 +1144,8 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
+                     for label, acc, c, t in (
+                         ("Diagnosis", g.dpo_dx_accuracy, g.dpo_dx_correct, g.dpo_dx_total),
+                         ("POA", g.dpo_poa_accuracy, g.dpo_poa_correct, g.dpo_poa_total),
+-                        ("Procedure", g.dpo_proc_accuracy, g.dpo_proc_correct, g.dpo_proc_total))
++                        ("Procedure", g.dpo_proc_accuracy, g.dpo_proc_correct, g.dpo_proc_total),
++                        ("E/M code", g.dpo_em_accuracy, g.dpo_em_correct, g.dpo_em_total))
+                     if t],
+             }
+ 
+diff --git a/backend/routers/practicelab_pkg/shared.py b/backend/routers/practicelab_pkg/shared.py
+index cfdcd8c..9a3163e 100644
+--- a/backend/routers/practicelab_pkg/shared.py
++++ b/backend/routers/practicelab_pkg/shared.py
+@@ -44,6 +44,9 @@ DPO_SPECIALTIES = {
+     Specialty.SURGERY,
+     Specialty.ANCILLARY,
+     Specialty.ED_SINGLE_PATH,
++    # E/M code, Dx and Procedure, counted the DPO way (2026-12).
++    Specialty.EM,
++    Specialty.ED_PROFEE,
+ }
+ 
+ MASTER_PASSPHRASE = settings.MASTER_ADMIN_PASSPHRASE
+@@ -82,6 +85,18 @@ def _uses_dpo(specialty: Specialty) -> bool:
+     return specialty in DPO_SPECIALTIES
+ 
+ 
++def dpo_reported(batch) -> bool:
++    """
++    Whether a batch's code accuracy (DPO) appears in trainer screens, PDFs,
++    Excel and analytics: the specialty computes it AND the batch has it on
++    (dpo_reports, default on). It is always computed and stored, so switching
++    it back on loses nothing. Whether the CODER sees it is batch.use_dpo.
++    """
++    if batch is None or not _uses_dpo(getattr(batch, "specialty", None)):
++        return False
++    return getattr(batch, "dpo_reports", True) is not False
++
++
+ def _find_chart(db: Session, chart_number: str):
+     """
+     Look a chart up by number, ignoring case and surrounding whitespace.
+diff --git a/backend/services/excel_service.py b/backend/services/excel_service.py
+index 29e6bb5..c7d7ce0 100644
+--- a/backend/services/excel_service.py
++++ b/backend/services/excel_service.py
+@@ -704,29 +704,34 @@ def parse_em_answer_key_upload(file_bytes: bytes) -> list[dict]:
+ # ── Results Excel export ──────────────────────────────────────────────────────
+ 
+ def export_batch_results(batch_name: str, results: list[dict], weights: Optional[dict] = None,
+-                         review: Optional[list] = None, pass_mark: Optional[int] = None) -> bytes:
++                         review: Optional[list] = None, pass_mark: Optional[int] = None,
++                         specialty: Optional[str] = None, dpo: Optional[dict] = None) -> bytes:
+     """
+     A PracticeLab batch's results, in the house layout (services.excel_style).
+ 
+-    Four sheets: Summary, Results by Coder, Results by Chart, Review.
++    Sheets: Summary, Coder Scores, Results by Chart, Review.
+ 
+-    Rewritten 2026-12 after a side-by-side of every export. The old file
+-    averaged component POINTS with no denominator ("Avg PDx 20" — of what?),
+-    wrote 0 for a DRG component that had not been reviewed yet, held the pass
+-    rate as text, and listed the grader's raw lines ("Wrong_POA") without the
+-    coder's extra codes. Components are now labelled with the weight they are
+-    out of, a component that never applied is NA, and the review is the same
+-    classified side-by-side the review screens and the per-session export use.
++    Numbers only, the same figures as the batch PDF (user, 2026-12). Coder
++    Scores is one row per coder — charts coded, average score, result, then
++    code accuracy (DPO) overall and per element — laid out to be copied
++    elsewhere in one block. `dpo` carries the pooled figures
++    ({"batch": {...}, "coders": {name: {...}}}) from grading.pool_dpo, or is
++    None when the batch has DPO switched off: then no DPO column appears.
+     """
++    from routers.practicelab_pkg.grading import coder_verdict
+     from services.excel_style import (FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT,
+                                       na, standard_sheet)
+     from services.practice_review import STATUS_LABELS
+     weights = weights or {}
++    mark = pass_mark if pass_mark is not None else 80
+     wb = Workbook()
+     wb.remove(wb.active)
+ 
+-    is_ip = any(r.get("specialty") == "IP-DRG" for r in results)
+-    comps = (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
++    is_ip = specialty == "IP-DRG" or any(r.get("specialty") == "IP-DRG" for r in results)
++    is_em = specialty in ("E/M", "ED Profee")
++    # Component points live on grading_results for IP and OP-family charts;
++    # an E/M chart's points (coding / reasoning) are not stored there.
++    comps = [] if is_em else (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
+     label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG"}
+ 
+     def comp_head(k):
+@@ -737,6 +742,23 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
+         vals = [v for v in vals if v is not None]
+         return round(sum(vals) / len(vals), 1) if vals else None
+ 
++    # DPO elements present in this batch, in reading order.
++    batch_dpo = (dpo or {}).get("batch")
++    proc_name = "Procedure"   # PCS or CPT, one name everywhere (user, 2026-12)
++    elements = []
++    if batch_dpo:
++        for key, name in (("em", "E/M code"), ("dx", "Dx"), ("poa", "POA"),
++                          ("proc", proc_name), ("drg", "DRG")):
++            if batch_dpo.get(f"{key}_total"):
++                elements.append((key, name))
++
++    def dpo_cells(d):
++        d = d or {}
++        return ([na(d.get("overall_accuracy"))]
++                + [na(d.get(f"{k}_accuracy")) for k, _ in elements])
++
++    dpo_heads = (["Code accuracy (DPO) %"] + [f"{n} %" for _, n in elements]) if batch_dpo else []
++
+     # ── per coder
+     coders: dict = {}
+     for r in results:
+@@ -744,49 +766,46 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
+     coder_rows = []
+     for name, rs in coders.items():
+         scored = [r for r in rs if r.get("total_score") is not None]
+-        passed = sum(1 for r in scored if r.get("pass_fail") == "PASS")
+-        verdict = ("PENDING" if not scored else "PASS" if passed > len(scored) / 2 else "FAIL")
+-        coder_rows.append([name, len(rs), len(scored), passed]
+-                          + [na(mean([r.get(f"{k}_score") for r in scored])) for k in comps]
+-                          + [na(mean([r["total_score"] for r in scored])), verdict])
++        avg = mean([r["total_score"] for r in scored])
++        coder_rows.append([name, len(scored), na(avg), coder_verdict(avg, mark)]
++                          + (dpo_cells((dpo or {}).get("coders", {}).get(name)) if batch_dpo else []))
+ 
+-    # ── summary
++    # ── summary: the batch PDF's tiles
+     all_scored = [r for r in results if r.get("total_score") is not None]
+-    coders_passed = sum(1 for row in coder_rows if row[-1] == "PASS")
+-    coders_judged = sum(1 for row in coder_rows if row[-1] != "PENDING")
++    passed = sum(1 for row in coder_rows if row[3] == "PASS")
++    failed = sum(1 for row in coder_rows if row[3] == "FAIL")
+     summary = [
+-        ["Coders", len(coders), "coders with at least one chart in this batch"],
+-        ["Coders passed", coders_passed, f"{coders_passed}/{coders_judged} coders with a graded chart"],
+-        ["Coder pass rate %", na(round(coders_passed / coders_judged * 100, 1) if coders_judged else None),
+-         "a coder passes on more than half their charts"],
+-        ["Charts graded", len(all_scored), "graded charts across all coders"],
+-        ["Chart pass rate %", na(round(sum(1 for r in all_scored if r.get("pass_fail") == "PASS")
+-                                       / len(all_scored) * 100, 1) if all_scored else None),
+-         f"pass mark {pass_mark}% per chart" if pass_mark else "configured pass mark per chart"],
+-        ["Average score %", na(mean([r["total_score"] for r in all_scored])), "averages chart scores"],
++        ["Coders", len(coders)],
++        ["Charts coded", len(all_scored)],
++        ["Average score %", na(mean([r["total_score"] for r in all_scored]))],
++        ["Passed", passed],
++        ["Failed", failed],
++        ["Pass mark %", mark],
+     ]
++    if batch_dpo:
++        summary.append(["Code accuracy (DPO) %", na(batch_dpo.get("overall_accuracy"))])
++        summary += [[f"{n} %", na(batch_dpo.get(f"{k}_accuracy"))] for k, n in elements]
+     standard_sheet(wb, "Summary", f"Batch results: {batch_name}",
+-                   "Rates show their basis in the third column. NA means there was nothing to measure.",
+-                   ["Measure", "Value", "Basis"], summary)
++                   "A coder passes when their average score reaches the pass mark. NA = nothing to measure.",
++                   ["Measure", "Value"], summary)
+ 
+     ws = standard_sheet(
+-        wb, "Results by Coder", f"Results by coder: {batch_name}",
+-        "Component columns average POINTS earned, out of the configured weight in the heading; "
+-        "NA means the component did not apply (e.g. DRG before DRG review).",
+-        ["Coder", "Charts", "Graded", "Passed"] + [comp_head(k) for k in comps]
+-        + ["Average score %", "Result"], coder_rows)
+-    _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT)
++        wb, "Coder Scores", f"Coder scores: {batch_name}", "",
++        ["Coder", "Charts coded", "Average score %", "Result"] + dpo_heads, coder_rows)
++    _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=4)
+ 
+     chart_rows = [[r["coder_name"], r.get("chart_number", "")]
+                   + [na(r.get(f"{k}_score")) for k in comps]
+-                  + [na(r.get("total_score")), r.get("pass_fail") or "PENDING",
+-                     r.get("coder_notes") or ""] for r in results]
++                  + [na(r.get("total_score")), r.get("pass_fail") or "PENDING"]
++                  + (dpo_cells(r.get("dpo")) if batch_dpo else [])
++                  + [r.get("coder_notes") or ""] for r in results]
+     ws = standard_sheet(
+         wb, "Results by Chart", f"Results by chart: {batch_name}",
+-        "One row per coder per chart. Component points are out of the weight in the heading.",
+-        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result",
+-                                                               "Coder notes / query text"], chart_rows)
+-    _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=ws.max_column - 1)
++        "Component points are out of the weight in the heading." if comps else "",
++        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result"]
++        + dpo_heads + ["Coder notes / query text"], chart_rows)
++    _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT,
++                    col=2 + len(comps) + 2)
+ 
+     # ── review: the same classified lines as the review screens
+     review_rows = []
+@@ -800,9 +819,7 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
+                     row.get("coded", ""), STATUS_LABELS.get(row["status"], row["status"]),
+                     row.get("note", "")])
+     standard_sheet(
+-        wb, "Review", f"Line-by-line review: {batch_name}",
+-        "Every line the key and the coder produced, right and wrong — the same review the trainer "
+-        "and coder screens show. Filter Result to see only errors.",
++        wb, "Review", f"Line-by-line review: {batch_name}", "Filter Result to see only errors.",
+         ["Coder", "Chart", "Score %", "Section", "Item", "Answer key", "Coded", "Result", "Note"],
+         review_rows)
+ 
+@@ -870,7 +887,8 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
+         ("Batch Date", 13), ("Chart", 13), ("Specialty", 16), ("Category", 20),
+         ("Difficulty", 13), ("Graded On", 13), ("Score %", 10), ("Result", 10),
+         ("PDx", 8), ("SDx", 8), ("PCS", 8), ("CPT", 8), ("DRG", 8),
+-        ("DPO Dx %", 11), ("DPO POA %", 11), ("DPO Proc %", 11), ("DPO Overall %", 14),
++        ("DPO Dx %", 11), ("DPO POA %", 11), ("DPO Proc %", 11), ("DPO E/M code %", 14),
++        ("DPO Overall %", 14),
+     ]
+     for i, (label, width) in enumerate(cols, start=1):
+         _header(ws, i, 1, label)
+@@ -883,7 +901,7 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
+             "coder_name", "emp_id", "batch_name", "assignment_type", "batch_date",
+             "chart_number", "specialty", "category", "difficulty", "graded_on",
+             "total_score", "pass_fail", "pdx_score", "sdx_score", "pcs_score",
+-            "cpt_score", "drg_score", "dpo_dx", "dpo_poa", "dpo_proc", "dpo_overall",
++            "cpt_score", "drg_score", "dpo_dx", "dpo_poa", "dpo_proc", "dpo_em", "dpo_overall",
+         ], start=1):
+             v = row.get(key)
+             # A component or DPO figure that did not apply is NA, never blank
+@@ -1010,7 +1028,7 @@ def export_batch_analytics(rows: list) -> bytes:
+     cols = [
+         ("Batch", 30), ("Type", 10), ("Specialty", 16), ("Created", 12),
+         ("Coders", 9), ("Charts", 9), ("Graded Results", 15),
+-        ("Pass Mark %", 12), ("Avg Grading Score %", 19), ("Chart Pass Rate %", 17),
++        ("Pass Mark %", 12), ("Average Score %", 16), ("Chart Pass Rate %", 17),
+         ("Below Target", 13), ("Last Graded", 13),
+     ]
+     for i, (label, width) in enumerate(cols, start=1):
+diff --git a/backend/services/pdf_report_service.py b/backend/services/pdf_report_service.py
+index efdcf79..e54a1cc 100644
+--- a/backend/services/pdf_report_service.py
++++ b/backend/services/pdf_report_service.py
+@@ -212,6 +212,7 @@ def _stat_row(
+     value_color=R1_BLUE_DARK,
+     card_bg=CREAM_PANEL,
+     card_border=BORDER,
++    compact: bool = False,
+ ):
+     """
+     Boxed stat cards, evenly sized, spanning CONTENT_W.
+@@ -234,13 +235,15 @@ def _stat_row(
+         for j, chunk in enumerate(chunks):
+             if j:
+                 stacked.append(Spacer(1, 6))
+-            stacked.append(_stat_row(chunk, per_row, value_color=value_color, card_bg=card_bg, card_border=card_border))
++            stacked.append(_stat_row(chunk, per_row, value_color=value_color, card_bg=card_bg,
++                                     card_border=card_border, compact=compact))
+         return KeepTogether(stacked)
+-    value_style = ParagraphStyle("statValue", parent=styles["Normal"], fontSize=18, leading=21, fontName="Helvetica-Bold", alignment=1, textColor=value_color)
+-    label_style = ParagraphStyle("statLabel", parent=styles["Normal"], fontSize=7.4, leading=8.2, alignment=1, textColor=GRAY, fontName="Helvetica-Bold")
++    vsize = 12 if compact else 18
++    value_style = ParagraphStyle("statValue", parent=styles["Normal"], fontSize=vsize, leading=vsize + 3, fontName="Helvetica-Bold", alignment=1, textColor=value_color)
++    label_style = ParagraphStyle("statLabel", parent=styles["Normal"], fontSize=6.6 if compact else 7.4, leading=7.6 if compact else 8.2, alignment=1, textColor=GRAY, fontName="Helvetica-Bold")
+     n = len(stats)
+     gap = 0.12 * inch
+-    card_height = 0.74 * inch
++    card_height = (0.5 if compact else 0.74) * inch
+     card_width = (CONTENT_W - gap * (n - 1)) / n
+ 
+     row_cells, col_widths = [], []
+@@ -394,44 +397,63 @@ def _doc(buf):
+                               leftMargin=MARGIN, rightMargin=MARGIN)
+ 
+ 
+-def _coder_verdict(summary: dict, pass_threshold: int = 80):
+-    score = summary.get("weighted_accuracy")
+-    source = "grading score"
+-    if score is None and summary.get("cumulative_dpo"):
+-        score = summary["cumulative_dpo"].get("overall_accuracy")
+-        source = "overall accuracy (DPO)"
+-    cats = summary.get("by_category") or []
+-    weakest = min(cats, key=lambda c: c["avg_score"]) if cats else None
+-    weak_note = f" Weakest area: {weakest['category']} at {weakest['avg_score']}%." if weakest and weakest["avg_score"] < pass_threshold else ""
++def _mark(v) -> str:
++    """A pass mark as people write it: 80, not 80.0."""
++    return f"{v:g}" if isinstance(v, (int, float)) else str(v)
+ 
+-    ready_threshold = pass_threshold + max(5, (100 - pass_threshold) // 2)
+-    low_threshold = round(pass_threshold * 0.75)
+ 
++def _coder_verdict(summary: dict, pass_threshold: int = 80):
++    """PASS / FAIL on the average score against the pass mark — the one rule
++    (routers/practicelab_pkg/grading.coder_verdict)."""
++    from routers.practicelab_pkg.grading import coder_verdict
++    score = summary.get("weighted_accuracy")
+     if score is None:
+-        return ("NO SCORED CHARTS YET", "This coder has not completed any graded charts in the selected period.", GRAY, GRAY_LIGHT, BORDER)
+-    if score >= ready_threshold:
+-        return ("READY", f"Performing at {score}% {source} — at or above the {ready_threshold}% production-ready standard.{weak_note}", GREEN, GREEN_BG, GREEN_BORDER)
+-    if score >= pass_threshold:
+-        return ("ON TRACK", f"{score}% {source} — meets the {pass_threshold}% pass threshold.{weak_note}", AMBER, AMBER_BG, AMBER_BORDER)
+-    if score >= low_threshold:
+-        return ("NEEDS COACHING", f"{score}% {source} is below the {pass_threshold}% target — recommend a focused review session.{weak_note}", AMBER, AMBER_BG, AMBER_BORDER)
+-    return ("AT RISK", f"{score}% {source} reflects significant gaps — recommend structured retraining before further assignments.{weak_note}", RED, RED_BG, RED_BORDER)
++        return ("NO SCORED CHARTS YET", "No graded charts in this period.", GRAY, GRAY_LIGHT, BORDER)
++    detail = f"Average score {score}%  ·  pass mark {_mark(pass_threshold)}%"
++    if coder_verdict(score, pass_threshold) == "PASS":
++        return ("PASS", detail, GREEN, GREEN_BG, GREEN_BORDER)
++    return ("FAIL", detail, RED, RED_BG, RED_BORDER)
+ 
+ 
+ def _batch_verdict(bs: dict, pass_threshold: int = 80):
+-    pr = bs["pass_rate"]
+-    delta = bs.get("pass_rate_delta")
+-    trend = ""
+-    if delta is not None:
+-        trend = f" ({'+' if delta > 0 else ''}{delta}% vs prior batch)"
+-    acceptable_floor = round(pass_threshold * 0.75)
+-    if pr >= pass_threshold:
+-        return ("STRONG", f"{pr}% pass rate{trend} meets or exceeds the {pass_threshold}% target.", GREEN, GREEN_BG, GREEN_BORDER)
+-    if pr >= acceptable_floor:
+-        return ("ACCEPTABLE", f"{pr}% pass rate{trend} is within range, with room to improve.", AMBER, AMBER_BG, AMBER_BORDER)
+-    if pr >= 50:
+-        return ("BELOW TARGET", f"{pr}% pass rate{trend} is under the {acceptable_floor}% floor — recommend a retraining session before the next cycle.", RED, RED_BG, RED_BORDER)
+-    return ("CRITICAL", f"{pr}% pass rate{trend} indicates the majority of charts failed — immediate intervention recommended.", RED, RED_BG, RED_BORDER)
++    """How many CODERS passed: average score at or above the pass mark."""
++    passed, n = bs.get("coders_passed", 0), bs.get("n_coders", 0)
++    detail = f"Pass mark {_mark(pass_threshold)}% average score"
++    headline = f"{passed} OF {n} CODERS PASSED"
++    if n and passed == n:
++        return (headline, detail, GREEN, GREEN_BG, GREEN_BORDER)
++    if n and passed * 2 >= n:
++        return (headline, detail, AMBER, AMBER_BG, AMBER_BORDER)
++    return (headline, detail, RED, RED_BG, RED_BORDER)
++
++
++# The code-accuracy (DPO) elements, in reading order. A part that never
++# applied (POA outside inpatient, the E/M code outside E/M) is left out.
++DPO_ELEMENTS = (("em", "E/M code"), ("dx", "Dx"), ("poa", "POA"), ("proc", "Procedure"),
++                ("drg", "DRG"))
++
++
++def _dpo_overall(dpo) -> Optional[str]:
++    if not dpo or dpo.get("overall_accuracy") is None:
++        return None
++    return f"{dpo['overall_accuracy']}%"
++
++
++def _dpo_element_boxes(dpo):
++    """Small boxes, one per DPO element that applied — numbers only. The
++    procedure element reads "Procedure" in every specialty (user, 2026-12),
++    whether its codes are PCS or CPT."""
++    if not dpo:
++        return None
++    cells = []
++    for key, label in DPO_ELEMENTS:
++        if not dpo.get(f"{key}_total"):
++            continue
++        acc = dpo.get(f"{key}_accuracy")
++        cells.append(("NA" if acc is None else f"{acc}%", label))
++    if not cells:
++        return None
++    return _stat_row(cells, per_row=5, compact=True)
+ 
+ 
+ # ── the closing summary (services/performance_summary.py) ─────────────────────
+@@ -455,8 +477,8 @@ def _coder_summary_lines(summary: dict, pt: int) -> list:
+     dx_key = "SDx" if by_sec.get("SDx", 0) >= by_sec.get("PDx", 0) else "PDx"
+     proc_key = "CPT" if "CPT" in str(summary.get("proc_label") or "") else "PCS"
+     areas = []
+-    for label, key, base in (("Diagnosis coding", dx_key, "dx"), ("POA", "POA", "poa"),
+-                             (summary.get("proc_label") or "Procedure coding", proc_key, "proc"),
++    for label, key, base in (("E/M code", "E/M", "em"), ("Diagnosis coding", dx_key, "dx"), ("POA", "POA", "poa"),
++                             ("Procedure coding", proc_key, "proc"),
+                              ("DRG", "DRG", "drg")):
+         total = dpo.get(f"{base}_total")
+         if total:
+@@ -507,68 +529,26 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
+     elements.append(_verdict_box(headline, detail, color, bg, border))
+     elements.append(Spacer(1, 12))
+ 
+-    stats = [
+-        (str(summary.get("total_charts", 0)), "Charts Completed"),
+-        (str(summary.get("charts_passed", 0)), "Charts Passed"),
+-    ]
+-    if summary.get("weighted_accuracy") is not None:
+-        stats.append((f"{summary['weighted_accuracy']}%", "Grading Score"))
++    # Top tiles: charts, average score, code accuracy — numbers only (user,
++    # 2026-12). The DPO elements follow as small boxes beneath.
+     dpo = summary.get("cumulative_dpo")
+-    if dpo and dpo.get("overall_accuracy") is not None:
+-        stats.append((f"{dpo['overall_accuracy']}%", "Overall accuracy (DPO)"))
+-    if team_avg_score is not None:
+-        stats.append((f"{team_avg_score}%", "Team Avg (Benchmark)"))
++    avg = summary.get("weighted_accuracy")
++    stats = [(str(summary.get("total_charts", 0)), "Charts Completed"),
++             ("NA" if avg is None else f"{avg}%", "Average Score")]
++    if _dpo_overall(dpo):
++        stats.append((_dpo_overall(dpo), "Overall Code Accuracy (DPO)"))
+     elements.append(_stat_row(stats))
+-
+-    if team_avg_score is not None and summary.get("weighted_accuracy") is not None:
+-        diff = round(summary["weighted_accuracy"] - team_avg_score, 1)
+-        diff_hex = "#1A7A4C" if diff > 0 else "#B23A33" if diff < 0 else "#6B6457"
+-        elements.append(Spacer(1, 8))
+-        elements.append(Paragraph(
+-            # Says which population the average was built from. "formal
+-            # batches" was hardcoded even when the caller had asked for
+-            # something else, so the line could name a comparison the number
+-            # had not been computed against.
+-            f"vs team average ({team_avg_score}%, {team_scope_label}): "
+-            f"<font color='{diff_hex}'><b>{'+' if diff > 0 else ''}{diff} points</b></font>",
+-            ParagraphStyle("benchline", parent=NORMAL, textColor=colors.HexColor("#33312b"))
+-        ))
++    boxes = _dpo_element_boxes(dpo)
++    if boxes is not None:
++        elements.append(Spacer(1, 6))
++        elements.append(boxes)
+ 
+     batches = summary.get("batches") or []
+     trend_points = [(b["created_at"][:10] if b.get("created_at") else b["batch_name"], b["avg_score"]) for b in batches if b.get("avg_score") is not None]
+     if len(trend_points) >= 2:
+-        _section_heading(elements, "Grading Score Trend")
++        _section_heading(elements, "Score Trend")
+         elements.append(_trend_line_chart(trend_points))
+ 
+-    if dpo and any(dpo.get(k) is not None for k in ("dx_accuracy", "proc_accuracy", "drg_accuracy")):
+-        _section_heading(elements, "Accuracy (DPO) Breakdown")
+-        dpo_rows = []
+-        # PCS and CPT are different code sets; a generic "Procedure accuracy"
+-        # reads as whichever the trainer's specialty uses, which is a guess.
+-        proc_label = summary.get("proc_label") or "Procedure accuracy"
+-        # Every element with its pooled basis, as the auditor reports print
+-        # theirs. POA was computed and never shown; an element with nothing
+-        # to measure reads NA rather than vanishing. POA and DRG are inpatient
+-        # elements, so they appear only where there was something to measure.
+-        for label, key, base, always in [
+-                ("Diagnosis accuracy", "dx_accuracy", "dx", True),
+-                ("POA accuracy", "poa_accuracy", "poa", False),
+-                (proc_label, "proc_accuracy", "proc", True),
+-                ("DRG accuracy", "drg_accuracy", "drg", False),
+-                ("Overall accuracy", "overall_accuracy", None, True)]:
+-            total = dpo.get(f"{base}_total") if base else None
+-            if not always and not total:
+-                continue
+-            if base:
+-                basis = f"{dpo.get(f'{base}_correct', 0)}/{total} pooled" if total else "NA"
+-            else:
+-                tot = sum(dpo.get(f"{b}_total") or 0 for b in ("dx", "poa", "proc"))
+-                cor = sum(dpo.get(f"{b}_correct") or 0 for b in ("dx", "poa", "proc"))
+-                basis = f"{cor}/{tot} pooled" if tot else "NA"
+-            dpo_rows.append([Paragraph(label, NORMAL), _score_cell(dpo.get(key), pass_threshold=pt),
+-                             Paragraph(basis, NORMAL)])
+-        elements.append(_data_table(["Element", "Accuracy", "Basis"], dpo_rows, [3, 1, 1.2]))
+-
+     ep = summary.get("error_pattern") or {}
+     if ep.get("by_issue_type"):
+         _section_heading(elements, "Error Pattern")
+@@ -593,10 +573,8 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
+     cats = summary.get("by_category") or []
+     if cats:
+         _section_heading(elements, "Category Performance")
+-        elements.append(_category_bar_chart(sorted(cats, key=lambda c: c["avg_score"]), label_key="category"))
+-        elements.append(Spacer(1, 6))
+         cat_rows = [[Paragraph(c["category"], NORMAL), Paragraph(str(c["charts"]), NORMAL), _score_cell(c["avg_score"], pass_threshold=pt)] for c in cats]
+-        elements.append(_data_table(["Category", "Charts", "Avg Grading Score"], cat_rows, [3, 1, 1]))
++        elements.append(_data_table(["Category", "Charts", "Average Score"], cat_rows, [3, 1, 1]))
+ 
+         weak = [c for c in cats if c["avg_score"] < pt]
+         strong = [c for c in cats if c["avg_score"] >= pt]
+@@ -611,18 +589,19 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
+         elements.append(_two_col(left, right))
+ 
+     if batches:
++        from routers.practicelab_pkg.grading import coder_verdict
+         _section_heading(elements, "Batch History")
+         b_rows = []
+         for b in batches:
+             date_str = b["created_at"][:10] if b.get("created_at") else "—"
+-            passed_str = f"{b['charts_passed']}/{b.get('chart_count', '?')}" if b.get("charts_passed") is not None else "—"
+             b_rows.append([
+                 Paragraph(b["batch_name"], NORMAL), Paragraph(b.get("specialty") or "—", NORMAL),
+                 Paragraph(date_str, NORMAL), Paragraph(str(b.get("chart_count", "—")), NORMAL),
+-                _score_cell(b.get("avg_score"), pass_threshold=pt), Paragraph(passed_str, NORMAL),
++                _score_cell(b.get("avg_score"), pass_threshold=b.get("pass_mark", pt)),
++                Paragraph(coder_verdict(b.get("avg_score"), b.get("pass_mark", pt)).title(), NORMAL),
+             ])
+         elements.append(_data_table(
+-            ["Batch", "Specialty", "Date", "Charts", "Avg Grading Score", "Passed"],
++            ["Batch", "Specialty", "Date", "Charts", "Average Score", "Result"],
+             b_rows, [2.2, 1.3, 1.1, 0.8, 1.1, 0.9],
+         ))
+ 
+@@ -643,7 +622,7 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
+     # has to know the specialty's threshold to tell a good report from a bad
+     # one, and the thresholds differ by specialty.
+     subtitles = [f"Batch: {insights['batch_name']}  |  Specialty: {insights['specialty']}",
+-                 f"Pass mark: {pt}% per chart"]
++                 f"Pass mark: {_mark(pt)}%"]
+     if insights.get("is_direct_assignment"):
+         subtitles[0] += "  |  Direct assignment"
+     _header(elements, "Batch Performance Report", subtitles)
+@@ -651,15 +630,23 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
+     elements.append(_verdict_box(headline, detail, color, bg, border))
+     elements.append(Spacer(1, 12))
+ 
++    # Top tiles (user, 2026-12): Passed and Failed count CODERS, on the
++    # average-score rule; code accuracy last. DPO elements as small boxes.
++    dpo = insights.get("dpo")
+     stats = [
+         (str(bs["n_coders"]), "Coders"),
+-        (str(bs["total_graded"]), "Total Charts Coded"),
+-        (f"{bs['pass_rate']}%", "Chart Pass Rate"),
+-        (f"{bs['avg_score']}%", "Avg Grading Score"),
+-        (str(bs["passed"]), "Passed"),
+-        (str(bs["failed"]), "Failed"),
++        (str(bs["total_graded"]), "Charts Coded"),
++        (f"{bs['avg_score']}%", "Average Score"),
++        (str(bs.get("coders_passed", 0)), "Passed"),
++        (str(bs.get("coders_failed", 0)), "Failed"),
+     ]
++    if _dpo_overall(dpo):
++        stats.append((_dpo_overall(dpo), "Overall Code Accuracy (DPO)"))
+     elements.append(_stat_row(stats))
++    boxes = _dpo_element_boxes(dpo)
++    if boxes is not None:
++        elements.append(Spacer(1, 6))
++        elements.append(boxes)
+ 
+     if bs.get("highest_score") is not None:
+         elements.append(Spacer(1, 10))
+@@ -679,20 +666,18 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
+         ]))
+         elements.append(t)
+ 
+-    if bs.get("prior_batch_name"):
++    if bs.get("prior_batch_name") and bs.get("prior_batch_coder_pass_rate") is not None:
+         elements.append(Spacer(1, 6))
+-        delta = bs.get("pass_rate_delta") or 0
++        delta = bs.get("coder_pass_rate_delta") or 0
+         delta_hex = "#1A7A4C" if delta > 0 else "#B23A33" if delta < 0 else "#6B6457"
+-        trend_label = "↑ improving" if delta > 0 else "↓ declining" if delta < 0 else "→ flat"
+         elements.append(Paragraph(
+-            f"vs prior batch ({bs['prior_batch_name']}, {bs['prior_batch_pass_rate']}% chart pass rate): "
+-            f"<font color='{delta_hex}'><b>{'+' if delta > 0 else ''}{delta}% — {trend_label}</b></font>",
+-            ParagraphStyle("trendline", parent=NORMAL, textColor=colors.HexColor("#33312b"))
+-        ))
++            f"Coders passed vs {bs['prior_batch_name']}: {bs['prior_batch_coder_pass_rate']}% → "
++            f"{bs['coder_pass_rate']}% <font color='{delta_hex}'><b>({'+' if delta > 0 else ''}{delta})</b></font>",
++            ParagraphStyle("trendline", parent=NORMAL, textColor=colors.HexColor("#33312b"))))
+ 
+     sd = insights.get("score_distribution") or []
+     if sd:
+-        _section_heading(elements, "Score Distribution (cumulative chart-weighted score)")
++        _section_heading(elements, "Score Distribution")
+         donut = _donut_chart(sd)
+         legend_rows = []
+         for b in sd:
+diff --git a/backend/tests/test_batch_summary_basis.py b/backend/tests/test_batch_summary_basis.py
+index 00ee809..e8355ac 100644
+--- a/backend/tests/test_batch_summary_basis.py
++++ b/backend/tests/test_batch_summary_basis.py
+@@ -33,19 +33,20 @@ def _batch(db, rows):
+ 
+ 
+ class TestTheVerdictRule:
+-    """Written once because two screens report it."""
++    """One rule (user, 2026-12): the average score against the pass mark."""
+ 
+-    def test_a_majority_of_charts_passes_the_coder(self):
+-        assert coder_verdict(2, 3) == "PASS"
+-        assert coder_verdict(3, 4) == "PASS"
++    def test_an_average_at_or_above_the_mark_passes(self):
++        assert coder_verdict(80, 80) == "PASS"
++        assert coder_verdict(91.4, 80) == "PASS"
+ 
+-    def test_exactly_half_does_not(self):
+-        assert coder_verdict(1, 2) == "FAIL"
+-        assert coder_verdict(2, 4) == "FAIL"
++    def test_an_average_below_the_mark_fails(self):
++        assert coder_verdict(79.9, 80) == "FAIL"
++        # Passing most charts no longer carries a coder whose average is low.
++        assert coder_verdict(sum([82, 81, 10]) / 3, 80) == "FAIL"
+ 
+     def test_nothing_scored_is_pending_not_failed(self):
+         """A coder who has not sat the work has not failed it."""
+-        assert coder_verdict(0, 0) == "PENDING"
++        assert coder_verdict(None, 80) == "PENDING"
+ 
+ 
+ class TestTheInsightsPanel:
+diff --git a/backend/tests/test_coder_profile.py b/backend/tests/test_coder_profile.py
+index 2eb08c4..86b321c 100644
+--- a/backend/tests/test_coder_profile.py
++++ b/backend/tests/test_coder_profile.py
+@@ -68,24 +68,16 @@ class TestSpecialtyMix:
+ 
+ 
+ class TestProcedureLabel:
+-    """PCS and CPT are different code sets; "Procedure accuracy" reads as
+-    whichever the trainer's own specialty uses, which is a guess."""
+-
+-    def test_ip_only_says_pcs(self, client, db):
+-        b = _batch(db, "IP Only")
+-        _result(db, b, _chart(db, "IP970"), 90)
+-        assert _get(client)["proc_label"] == "PCS accuracy"
+-
+-    def test_outpatient_only_says_cpt(self, client, db):
+-        b = _batch(db, "OP Only", Specialty.SDS)
+-        _result(db, b, _chart(db, "SDS970", Specialty.SDS), 90)
+-        assert _get(client)["proc_label"] == "CPT accuracy"
+-
+-    def test_a_mix_says_both(self, client, db):
+-        b = _batch(db, "Mixed")
+-        _result(db, b, _chart(db, "IP971"), 90)
+-        _result(db, b, _chart(db, "SDS971", Specialty.SDS), 90)
+-        assert _get(client)["proc_label"] == "Procedure accuracy (PCS + CPT)"
++    """One name in every specialty (user, 2026-12): the procedure element reads
++    "Procedure" whether its codes are PCS, CPT or both."""
++
++    @pytest.mark.parametrize("specs", [
++        ("IP970",), ("SDS970",), ("IP971", "SDS971")], ids=["ip", "outpatient", "mix"])
++    def test_every_mix_says_procedure(self, client, db, specs):
++        b = _batch(db, "Proc " + "-".join(specs))
++        for n in specs:
++            _result(db, b, _chart(db, n, Specialty.SDS if n.startswith("SDS") else Specialty.IP_DRG), 90)
++        assert _get(client)["proc_label"] == "Procedure accuracy"
+ 
+ 
+ class TestHistoryDistinguishesDirect:
+diff --git a/backend/tests/test_direct_assignment_scope.py b/backend/tests/test_direct_assignment_scope.py
+index a23cafc..d8c03a5 100644
+--- a/backend/tests/test_direct_assignment_scope.py
++++ b/backend/tests/test_direct_assignment_scope.py
+@@ -146,12 +146,17 @@ class TestDPOScope:
+                      Specialty.SURGERY, Specialty.ANCILLARY, Specialty.ED_SINGLE_PATH):
+             assert _uses_dpo(spec), spec
+ 
+-    def test_mdm_and_rubric_specialties_do_not(self):
++    def test_rubric_specialties_do_not(self):
+         from routers.practicelab_pkg.shared import _uses_dpo
+-        for spec in (Specialty.EM, Specialty.ED_PROFEE,
+-                     Specialty.EDITS, Specialty.DENIALS):
++        for spec in (Specialty.EDITS, Specialty.DENIALS):
+             assert not _uses_dpo(spec), spec
+ 
++    def test_em_and_ed_profee_do(self):
++        """E/M code, Dx and Procedure, counted the DPO way (user, 2026-12)."""
++        from routers.practicelab_pkg.shared import _uses_dpo
++        for spec in (Specialty.EM, Specialty.ED_PROFEE):
++            assert _uses_dpo(spec), spec
++
+     def test_both_grading_branches_gate_on_the_flag(self):
+         """The IP branch used to compute DPO unconditionally."""
+         import pathlib
+@@ -162,14 +167,15 @@ class TestDPOScope:
+ 
+     def test_batch_creation_refuses_dpo_for_a_non_dpo_specialty(self, client, db):
+         r = client.post("/practicelab/batches", json={
+-            "name": "EM DPO", "specialty": "E/M", "categories": [], "difficulties": [],
++            "name": "Edits DPO", "specialty": "Edits", "categories": [], "difficulties": [],
+             "charts_per_coder": 1, "coders": [{"name": "A", "emp_id": "E1"}],
+             "created_by": "t", "use_weighted": True, "use_dpo": True,
+         })
+         # Either rejected outright, or accepted with DPO forced off — never on.
+         if r.status_code == 200:
+             bid = r.json().get("batch_id") or r.json().get("id")
+-            assert db.query(Batch).filter(Batch.id == bid).first().use_dpo is False
++            b = db.query(Batch).filter(Batch.id == bid).first()
++            assert b.use_dpo is False and b.dpo_reports is False
+ 
+ 
+ class TestOverviewScope:
+@@ -320,7 +326,7 @@ class TestPassRateTerminology:
+         _result(db, b, _chart(db, "SDS300"), "A", 100)
+         bs = client.get(f"/practicelab/batches/{b.id}/results").json()["batch_summary"]
+         assert bs["pass_rate_basis"] == "coder"
+-        assert "majority" in bs["coder_pass_rule"]
++        assert "average" in bs["coder_pass_rule"]
+ 
+     def test_insights_summary_declares_a_chart_basis(self, client, db):
+         """
+@@ -334,19 +340,19 @@ class TestPassRateTerminology:
+ 
+     def test_the_two_rates_genuinely_differ(self, client, db):
+         """
+-        One coder, three charts, two passed. Chart pass rate is 66.7%; the coder
+-        passed on the majority rule, so coder pass rate is 100%. Same batch,
+-        same data, two very different numbers under one old label.
++        One coder, three charts, two passed. Chart pass rate is 66.7%; the
++        coder's average (91.7) clears the pass mark, so coder pass rate is
++        100%. Same batch, same data, two very different numbers.
+         """
+         b = _batch(db, "Diverge", direct=False)
+         _result(db, b, _chart(db, "SDS310"), "Solo", 100)
+         _result(db, b, _chart(db, "SDS311"), "Solo", 100)
+-        _result(db, b, _chart(db, "SDS312"), "Solo", 0)
++        _result(db, b, _chart(db, "SDS312"), "Solo", 75)
+ 
+         coder_rate = client.get(f"/practicelab/batches/{b.id}/results").json()["batch_summary"]["pass_rate"]
+         chart_row = next(r for r in client.get("/practicelab/analytics/by-specialty").json()
+                          if r["specialty"] == "SDS")
+-        assert coder_rate == 100.0, "the one coder passed 2 of 3 — a majority"
++        assert coder_rate == 100.0, "the one coder averaged above the pass mark"
+         assert chart_row["pass_rate"] == 66.7, "2 of 3 charts passed"
+ 
+     def test_ui_never_colours_a_rate_with_the_score_helper(self):
+diff --git a/backend/tests/test_dpo_visibility.py b/backend/tests/test_dpo_visibility.py
+index 4501686..164e6f1 100644
+--- a/backend/tests/test_dpo_visibility.py
++++ b/backend/tests/test_dpo_visibility.py
+@@ -85,19 +85,35 @@ def test_turning_it_on_reveals_the_stored_figures(client, db):
+     assert charts[0]["dpo_overall_accuracy"] == 85.7
+ 
+ 
+-def test_both_methods_cannot_be_switched_off(client, db):
+-    bid = _batch_with_dpo_figures(db)
++def test_switching_dpo_off_hides_it_from_the_trainer_and_the_coder(client, db):
++    """
++    dpo_reports (user, 2026-12): off means no DPO in this batch's results,
++    reports, Excel or analytics, and the coder switch goes off with it. The
++    figures stay stored, so switching it back on loses nothing.
++    """
++    bid = _batch_with_dpo_figures(db, use_dpo=True)
+     r = client.patch("/practicelab/batches/%d/scoring" % bid,
+-                     json={"use_weighted": False, "use_dpo": False})
+-    assert r.status_code == 400
++                     json={"use_dpo": True, "dpo_reports": False})
++    assert r.status_code == 200, r.text
++    assert r.json()["dpo_reports"] is False and r.json()["use_dpo"] is False
++    d = client.get("/practicelab/batches/%d/results" % bid).json()
++    assert d["dpo_shown"] is False and d["batch_summary"]["dpo"] is None
++    charts = [ch for c in d["coder_summaries"] for ch in c["charts"]]
++    assert all(ch["dpo_overall_accuracy"] is None for ch in charts)
++
++    client.patch("/practicelab/batches/%d/scoring" % bid, json={"use_dpo": False, "dpo_reports": True})
++    d = client.get("/practicelab/batches/%d/results" % bid).json()
++    charts = [ch for c in d["coder_summaries"] for ch in c["charts"]]
++    assert charts[0]["dpo_overall_accuracy"] == 85.7
+ 
+ 
+ def test_a_specialty_without_dpo_cannot_have_it_forced_on(client, db):
+     """Creation applies this rule, so the two must not be able to disagree."""
+-    bid = _batch_with_dpo_figures(db, specialty=Specialty.EM)
++    bid = _batch_with_dpo_figures(db, specialty=Specialty.EDITS)
+     r = client.patch("/practicelab/batches/%d/scoring" % bid,
+-                     json={"use_weighted": False, "use_dpo": True})
++                     json={"use_weighted": False, "use_dpo": True, "dpo_reports": True})
+     assert r.status_code == 200, r.text
+     assert r.json()["use_dpo"] is False
++    assert r.json()["dpo_reports"] is False
+     assert r.json()["use_weighted"] is True
+     assert r.json()["dpo_supported"] is False
+diff --git a/backend/tests/test_export_layout.py b/backend/tests/test_export_layout.py
+index e3a2381..29c47f3 100644
+--- a/backend/tests/test_export_layout.py
++++ b/backend/tests/test_export_layout.py
+@@ -25,10 +25,12 @@ def test_practicelab_batch_results_layout():
+         weights={"pdx": 20, "sdx": 20, "pcs": 20, "drg": 40})))
+     for ws in wb.worksheets:
+         _check(ws)
+-    coder = wb["Results by Coder"]
+-    heads = [c.value for c in coder[3]]
++    chart = wb["Results by Chart"]
++    heads = [c.value for c in chart[3]]
+     assert "DRG points (of 40)" in heads, "a component names what it is out of"
+-    assert coder.cell(row=4, column=heads.index("DRG points (of 40)") + 1).value == "NA"
++    assert chart.cell(row=4, column=heads.index("DRG points (of 40)") + 1).value == "NA"
++    coder = wb["Coder Scores"]
++    assert [c.value for c in coder[3]][:4] == ["Coder", "Charts coded", "Average score %", "Result"]
+ 
+ 
+ def test_auditor_and_practicelab_files_share_the_layout():
+diff --git a/backend/tests/test_exports.py b/backend/tests/test_exports.py
+index f56f3c8..23d0697 100644
+--- a/backend/tests/test_exports.py
++++ b/backend/tests/test_exports.py
+@@ -351,7 +351,7 @@ class TestBatchAnalyticsExport:
+     def test_columns_are_the_performance_view_not_the_roster(self, client, batch_with_results):
+         ws = _is_workbook(client.get("/practicelab/analytics/by-batch.xlsx")).worksheets[0]
+         headers = [c.value for c in ws[1]]
+-        for expected in ("Batch", "Specialty", "Avg Grading Score %", "Chart Pass Rate %",
++        for expected in ("Batch", "Specialty", "Average Score %", "Chart Pass Rate %",
+                          "Pass Mark %", "Graded Results", "Below Target"):
+             assert expected in headers
+         assert "Cycles" not in headers, "that is the roster export's column"
+@@ -361,7 +361,7 @@ class TestBatchAnalyticsExport:
+         assert ws.max_row == 2
+         row = {c.value: ws.cell(2, i + 1).value for i, c in enumerate(ws[1])}
+         assert row["Batch"] == "Export Batch"
+-        assert row["Avg Grading Score %"] == 90
++        assert row["Average Score %"] == 90
+         assert row["Chart Pass Rate %"] == 100.0
+ 
+     def test_pass_mark_travels_with_the_score(self, client, batch_with_results):
+diff --git a/backend/tests/test_practicelab_batches.py b/backend/tests/test_practicelab_batches.py
+index eca7410..6b7338c 100644
+--- a/backend/tests/test_practicelab_batches.py
++++ b/backend/tests/test_practicelab_batches.py
+@@ -70,48 +70,50 @@ class TestBatchCreation:
+         assert r.status_code == 200
+         assert "Late Joiner" in r.json()["added"]
+ 
+-    def test_both_scoring_disabled_returns_400(self, client, db):
++    def test_the_score_always_runs(self, client, db):
++        """The Grading Score checkbox was read by nothing; it is gone (2026-12)."""
+         seed_charts(db, count=10)
+         payload = {
+-            "name": "Bad Batch", "specialty": "IP-DRG",
++            "name": "Old client", "specialty": "IP-DRG",
+             "categories": [], "difficulties": [], "charts_per_coder": 3,
+             "coders": [{"name": "Alice", "emp_id": "E1"}],
+             "created_by": "trainer", "use_weighted": False, "use_dpo": False,
+             "is_direct_assignment": False,
+         }
+         r = client.post("/practicelab/batches", json=payload)
+-        assert r.status_code == 400
++        assert r.status_code == 200
++        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
++        assert created["use_weighted"] is True
++        assert created["dpo_reports"] is True and created["use_dpo"] is False
+ 
+-    def test_dpo_is_allowed_for_eligible_op_batch(self, client, db):
++    def test_dpo_is_on_in_reports_by_default_and_coders_opt_in(self, client, db):
+         seed_charts(db, specialty="Surgery", count=2)
+         payload = {
+             "name": "OP Batch", "specialty": "Surgery",
+             "categories": [], "difficulties": [], "charts_per_coder": 1,
+             "coders": [{"name": "Alice", "emp_id": "E1"}],
+-            "created_by": "trainer", "use_weighted": False, "use_dpo": True,
++            "created_by": "trainer", "use_dpo": True,
+             "is_direct_assignment": False,
+         }
+         r = client.post("/practicelab/batches", json=payload)
+         assert r.status_code == 200
+-        batch_id = r.json().get("id") or r.json().get("batch_id")
+-        created = client.get(f"/practicelab/batches/{batch_id}").json()
+-        assert created["use_weighted"] is False
++        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
++        assert created["dpo_reports"] is True
+         assert created["use_dpo"] is True
+ 
+-    def test_dpo_is_forced_off_for_non_dpo_specialty(self, client, db):
++    def test_coders_cannot_see_dpo_the_reports_do_not_carry(self, client, db):
+         seed_charts(db, specialty="ED Profee", count=2)
+         payload = {
+             "name": "EDP Batch", "specialty": "ED Profee",
+             "categories": [], "difficulties": [], "charts_per_coder": 1,
+             "coders": [{"name": "Alice", "emp_id": "E1"}],
+-            "created_by": "trainer", "use_weighted": False, "use_dpo": True,
++            "created_by": "trainer", "use_dpo": True, "dpo_reports": False,
+             "is_direct_assignment": False,
+         }
+         r = client.post("/practicelab/batches", json=payload)
+         assert r.status_code == 200
+-        batch_id = r.json().get("id") or r.json().get("batch_id")
+-        created = client.get(f"/practicelab/batches/{batch_id}").json()
+-        assert created["use_weighted"] is True
++        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
++        assert created["dpo_reports"] is False
+         assert created["use_dpo"] is False
+ 
+     def test_batch_list_returns_created_batch(self, client, db):
+diff --git a/backend/tests/test_reports_dpo.py b/backend/tests/test_reports_dpo.py
+new file mode 100644
+index 0000000..f9216f0
+--- /dev/null
++++ b/backend/tests/test_reports_dpo.py
+@@ -0,0 +1,151 @@
++"""
++Reports simplification (user, 2026-12), held through the real endpoints:
++
++* E/M and ED Profee carry code accuracy (DPO): the E/M code, Dx and
++  Procedure, every code one opportunity;
++* a coder passes the batch on their AVERAGE score against the pass mark;
++* the batch switch dpo_reports (on by default) takes DPO out of the results,
++  the batch PDF data, the Excel and analytics when it is off;
++* the Excel has a Coder Scores tab: coder, charts coded, average score,
++  result, then code accuracy overall and per element.
++"""
++import io
++
++import pytest
++from openpyxl import load_workbook
++
++from conftest import make_chart
++from models import Batch, GradingResult, Specialty
++from test_practice_submission_phase3a import _coder_session, _em_entry, _em_key_payload
++
++SPECS = [Specialty.EM, Specialty.ED_PROFEE]
++
++
++def _em_submit(client, db, spec, number, entry_changes=None):
++    chart = make_chart(db, specialty=spec.value, chart_number=number)
++    db.commit()
++    assert client.post("/practicelab/em/answer-key",
++                       json=_em_key_payload(chart.id, spec)).status_code == 200
++    session = _coder_session(client, spec, chart.id)
++    entry = _em_entry(chart.id, spec)
++    entry["em_data"].update(entry_changes or {})
++    r = client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
++                    json={"entries": [entry]})
++    assert r.status_code == 200, r.text
++    return chart, session
++
++
++def _row(db, session, chart):
++    db.expire_all()
++    return (db.query(GradingResult)
++            .filter(GradingResult.batch_id == session["batch_id"],
++                    GradingResult.chart_id == chart.id).one())
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_em_charts_store_code_accuracy(client, db, spec):
++    chart, s = _em_submit(client, db, spec, f"RDPO{spec.name[:3]}")
++    g = _row(db, s, chart)
++    assert (g.dpo_em_correct, g.dpo_em_total) == (1, 1)
++    assert g.dpo_dx_total and g.dpo_dx_correct == g.dpo_dx_total
++    assert g.dpo_overall_accuracy == 100.0
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_a_wrong_em_code_is_one_defect(client, db, spec):
++    chart, s = _em_submit(client, db, spec, f"RDPW{spec.name[:3]}",
++                          entry_changes={"em_code": "99204"})
++    g = _row(db, s, chart)
++    assert (g.dpo_em_correct, g.dpo_em_total) == (0, 1)
++    assert g.dpo_overall_accuracy < 100
++
++
++def test_batch_results_carry_the_em_element(client, db):
++    chart, s = _em_submit(client, db, Specialty.EM, "RDPBATCH")
++    d = client.get(f"/practicelab/batches/{s['batch_id']}/results").json()
++    assert d["dpo_shown"] is True
++    assert d["batch_summary"]["dpo"]["em_total"] == 1
++    assert d["coder_summaries"][0]["cumulative_dpo"]["overall_accuracy"] == 100.0
++
++
++def test_switched_off_the_reports_carry_no_dpo(client, db):
++    chart, s = _em_submit(client, db, Specialty.EM, "RDPOFF")
++    bid = s["batch_id"]
++    assert client.patch(f"/practicelab/batches/{bid}/scoring",
++                        json={"use_dpo": False, "dpo_reports": False}).status_code == 200
++    d = client.get(f"/practicelab/batches/{bid}/results").json()
++    assert d["batch_summary"]["dpo"] is None
++    assert all(c["cumulative_dpo"] is None for c in d["coder_summaries"])
++    assert client.get(f"/practicelab/batches/{bid}/insights").json()["dpo"] is None
++    wb = load_workbook(io.BytesIO(client.get(f"/practicelab/batches/{bid}/results/export").content))
++    heads = [c.value for c in wb["Coder Scores"][3]]
++    assert not any("DPO" in str(h) for h in heads), heads
++    # Analytics leave the batch out of DPO, and the score is untouched.
++    prof = client.get("/practicelab/analytics/coder-summary",
++                      params={"coder_name": "Coder One", "scope": "all"}).json()
++    assert prof["cumulative_dpo"] is None
++    assert prof["weighted_accuracy"] == 100.0
++
++
++def test_the_excel_coder_scores_tab(client, db):
++    chart, s = _em_submit(client, db, Specialty.ED_PROFEE, "RDPXL")
++    r = client.get(f"/practicelab/batches/{s['batch_id']}/results/export")
++    wb = load_workbook(io.BytesIO(r.content))
++    ws = wb["Coder Scores"]
++    heads = [c.value for c in ws[3]]
++    assert heads[:5] == ["Coder", "Charts coded", "Average score %", "Result",
++                         "Code accuracy (DPO) %"]
++    assert "E/M code %" in heads and "Dx %" in heads
++    row = [c.value for c in ws[4]]
++    assert row[0] == "Coder One" and row[1] == 1 and row[3] == "PASS"
++    summary = {r[0].value: r[1].value for r in wb["Summary"].iter_rows(min_row=4)}
++    assert summary["Passed"] == 1 and summary["Code accuracy (DPO) %"] == 100.0
++
++
++def test_the_batch_pdf_and_insights_follow_the_average_rule(client, db):
++    chart, s = _em_submit(client, db, Specialty.EM, "RDPPDF")
++    ins = client.get(f"/practicelab/batches/{s['batch_id']}/insights").json()
++    assert ins["batch_summary"]["coders_passed"] == 1
++    assert ins["dpo"]["overall_accuracy"] == 100.0
++    pdf = client.get(f"/practicelab/batches/{s['batch_id']}/insights/report.pdf")
++    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
++    coder = client.get("/practicelab/analytics/coder-report.pdf",
++                       params={"coder_name": "Coder One", "scope": "all"})
++    assert coder.status_code == 200 and coder.content[:4] == b"%PDF"
++
++
++def test_create_batch_defaults_dpo_on_for_reports_off_for_coders(client, db):
++    r = client.post("/practicelab/batches", json={
++        "name": "Defaults", "specialty": "E/M", "charts_per_coder": 1,
++        "coders": [{"name": "A", "emp_id": "E1"}], "created_by": "t"})
++    b = db.query(Batch).filter(Batch.id == r.json()["batch_id"]).one()
++    assert b.dpo_reports is True and b.use_dpo is False
++
++
++def test_the_batch_pdf_describes_its_missed_codes(client, db):
++    """The batch report's Top Missed Codes table printed "What it is" and
++    "Chapter" columns that nothing filled: the batch insights never looked
++    the codes up, while the coder report always had."""
++    from models import (BatchStatus, Chart, ChartStatus, Difficulty,
++                        GradingSection, GradingFeedback, IssueType, PassFail)
++    from models.codes import CodeDescription
++    db.add(CodeDescription(code_system="ICD10CM", code="N179",
++                           description="Acute kidney failure, unspecified",
++                           short_description="Acute kidney failure, unsp",
++                           chapter="Diseases of the genitourinary system"))
++    c = Chart(chart_number="RDPDESC", specialty=Specialty.IP_DRG, category="C",
++              difficulty=Difficulty.INTERMEDIATE, status=ChartStatus.ACTIVE, uploaded_by="t")
++    b = Batch(name="Desc", specialty=Specialty.IP_DRG, status=BatchStatus.OPEN,
++              created_by="t", charts_per_coder=1, is_direct_assignment=False,
++              use_weighted=True, use_dpo=False, force_closed=False)
++    db.add_all([c, b]); db.commit()
++    g = GradingResult(batch_id=b.id, coder_name="Asha", chart_id=c.id,
++                      specialty=Specialty.IP_DRG, total_score=80, pass_fail=PassFail.PASS)
++    db.add(g); db.commit()
++    db.add(GradingFeedback(result_id=g.id, section=GradingSection.SDX,
++                           issue_type=IssueType.MISSED, ak_code="N17.9"))
++    db.commit()
++    ins = client.get(f"/practicelab/batches/{b.id}/insights").json()
++    missed = {m["code"]: m for m in ins["team_errors"]["top_missed_codes"]}
++    assert missed["N17.9"]["description"] == "Acute kidney failure, unsp"
++    assert missed["N17.9"]["chapter"] == "Diseases of the genitourinary system"
+diff --git a/backend/tests/test_specialties.py b/backend/tests/test_specialties.py
+index 8a32e76..f856349 100644
+--- a/backend/tests/test_specialties.py
++++ b/backend/tests/test_specialties.py
+@@ -69,12 +69,13 @@ class TestSpecialtyWiring:
+     @pytest.mark.parametrize("spec", [
+         Specialty.IP_DRG, Specialty.ED_FACILITY, Specialty.SDS,
+         Specialty.SURGERY, Specialty.ANCILLARY, Specialty.ED_SINGLE_PATH,
++        Specialty.EM, Specialty.ED_PROFEE,
+     ])
+     def test_dpo_eligible_specialties(self, spec):
+         assert _uses_dpo(spec)
+ 
+     @pytest.mark.parametrize("spec", [
+-        Specialty.ED_PROFEE, Specialty.EM, Specialty.EDITS, Specialty.DENIALS,
++        Specialty.EDITS, Specialty.DENIALS,
+     ])
+     def test_non_dpo_specialties(self, spec):
+         assert not _uses_dpo(spec)
+diff --git a/backend/tests/test_specialty_profile.py b/backend/tests/test_specialty_profile.py
+index 2ef5b99..df38ced 100644
+--- a/backend/tests/test_specialty_profile.py
++++ b/backend/tests/test_specialty_profile.py
+@@ -4,7 +4,7 @@ The single-specialty deep dive behind Tab 2.
+ It is the only place that puts library capacity, participation and outcome in
+ one payload, so the things worth pinning are the ones that come from combining
+ them: readiness counts charts with a key (and knows which table the key lives
+-in), a coder "clears" by a majority rule rather than an average, and a chart is
++in), a coder "clears" on their average score against the pass mark, and a chart is
+ only called easy or hard once enough people have attempted it.
+ """
+ from datetime import datetime
+@@ -103,22 +103,23 @@ class TestLibrary:
+ 
+ 
+ class TestOutcome:
+-    def test_coder_clear_rate_is_a_majority_rule_not_an_average(self, client, db):
++    def test_coder_clear_rate_is_the_average_rule(self, client, db):
+         """
+-        One coder, three charts, two passed. Their AVERAGE (60) is well under
+-        the 80 pass mark, yet they cleared — because clearing means passing
+-        more charts than not. The two figures disagree by design, so the
+-        payload names the rule it used.
++        One coder, three charts, two passed. Their AVERAGE (60) is under the
++        80 pass mark, so they did not clear: a coder passes on the average
++        score they can see (user, 2026-12), not on passing most charts. The
++        chart rate and the coder rate still differ, so the payload names the
++        rule it used.
+         """
+         b = _batch(db, "B1")
+         for n, score in (("IP710", 90), ("IP711", 90), ("IP712", 0)):
+             _result(db, b, _chart(db, n, key=True), "Asha R", "E1", score)
+         body = client.get(URL, params={"specialty": "IP-DRG"}).json()
+         perf = body["performance"]
+-        assert perf["coder_clear_rate"] == 100.0
++        assert perf["coder_clear_rate"] == 0.0
+         assert perf["chart_pass_rate"] == pytest.approx(66.7, abs=0.1)
+         assert perf["avg_score"] == 60.0
+-        assert perf["coder_clear_rule"] == "majority of charts passed"
++        assert perf["coder_clear_rule"] == "average score at or above the pass mark"
+ 
+     def test_emp_id_is_the_coder_identity(self, client, db):
+         """Two spellings of one person must not become two coders."""
+@@ -238,7 +239,7 @@ class TestCoderPassRateBySpecialty:
+     describes the work; "3 of 8 coders passed" describes the people you would
+     put in a room, which is what an attention banner is for.
+ 
+-    A coder passes by passing MORE THAN HALF their charts — the same majority
++    A coder passes when their AVERAGE score reaches the pass mark — the same
+     rule the batch results screen uses.
+     """
+ 
+@@ -249,9 +250,9 @@ class TestCoderPassRateBySpecialty:
+ 
+     def test_the_two_rates_can_disagree(self, client, db):
+         """
+-        One coder passing 2 of 3 charts: 66.7% of charts, but 100% of coders.
+-        Reporting the chart figure as though it were people is the error this
+-        exists to prevent.
++        One coder passing 2 of 3 charts but averaging 63.3: 66.7% of charts,
++        0% of coders. Reporting the chart figure as though it were people is
++        the error this exists to prevent.
+         """
+         b = _batch(db, "B")
+         _result(db, b, _chart(db, "IPB1", key=True), "Asha R", "E1", 90)
+@@ -259,10 +260,10 @@ class TestCoderPassRateBySpecialty:
+         _result(db, b, _chart(db, "IPB3", key=True), "Asha R", "E1", 10)
+         row = self._row(client)
+         assert row["pass_rate"] == pytest.approx(66.7, abs=0.1)
+-        assert row["coder_pass_rate"] == 100.0
+-        assert row["coders_passed"] == 1 and row["coders"] == 1
++        assert row["coder_pass_rate"] == 0.0
++        assert row["coders_passed"] == 0 and row["coders"] == 1
+ 
+-    def test_a_coder_failing_the_majority_does_not_pass(self, client, db):
++    def test_a_coder_averaging_under_the_mark_does_not_pass(self, client, db):
+         b = _batch(db, "B")
+         _result(db, b, _chart(db, "IPB4", key=True), "A", "E1", 90)
+         _result(db, b, _chart(db, "IPB5", key=True), "A", "E1", 10)
+@@ -271,7 +272,7 @@ class TestCoderPassRateBySpecialty:
+         assert row["coders_passed"] == 0
+         assert row["coder_pass_rate"] == 0.0
+ 
+-    def test_exactly_half_is_not_a_majority(self, client, db):
++    def test_half_the_charts_passed_but_average_under_the_mark(self, client, db):
+         b = _batch(db, "B")
+         _result(db, b, _chart(db, "IPB7", key=True), "A", "E1", 90)
+         _result(db, b, _chart(db, "IPB8", key=True), "A", "E1", 10)
+@@ -288,7 +289,7 @@ class TestCoderPassRateBySpecialty:
+     def test_the_rule_is_named_in_the_payload(self, client, db):
+         b = _batch(db, "B")
+         _result(db, b, _chart(db, "IPB11", key=True), "A", "E1", 90)
+-        assert self._row(client)["coder_pass_rule"] == "majority of charts passed"
++        assert self._row(client)["coder_pass_rule"] == "average score at or above the pass mark"
+ 
+     def test_several_coders_are_tallied_independently(self, client, db):
+         b = _batch(db, "B")
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index df7f836..2a67e38 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -137,7 +137,7 @@ export async function searchChartsForBatch(specialty: string, q?: string, catego
+ export async function createBatch(payload: {
+   name: string; specialty: string; categories: string[]; difficulties: string[];
+   charts_per_coder: number; coders: { name: string; emp_id: string }[]; created_by: string;
+-  use_weighted?: boolean; use_dpo?: boolean; is_direct_assignment?: boolean;
++  use_weighted?: boolean; use_dpo?: boolean; dpo_reports?: boolean; is_direct_assignment?: boolean;
+ }) {
+   const { data } = await api.post('/practicelab/batches', payload)
+   return data as { batch_id: number; name: string; warning?: string; skipped_duplicates?: string[] }
+@@ -208,11 +208,14 @@ export async function submitDRGDecision(resultId: number, drgError: boolean, rev
+  * who meant to enable it and did not has the numbers already; this reveals
+  * them without re-grading anything.
+  */
+-export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean) {
++export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean,
++                                      dpoReports?: boolean) {
+   const { data } = await api.patch(`/practicelab/batches/${batchId}/scoring`, {
+     use_weighted: useWeighted, use_dpo: useDpo,
++    ...(dpoReports === undefined ? {} : { dpo_reports: dpoReports }),
+   })
+-  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_supported: boolean }
++  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_reports: boolean;
++                   dpo_supported: boolean }
+ }
+ 
+ export async function getBatchResults(batchId: number) {
+diff --git a/frontend/src/pages/practicelab/CreateBatchView.tsx b/frontend/src/pages/practicelab/CreateBatchView.tsx
+index 22fb4d5..f641f06 100644
+--- a/frontend/src/pages/practicelab/CreateBatchView.tsx
++++ b/frontend/src/pages/practicelab/CreateBatchView.tsx
+@@ -10,7 +10,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+   const [directMode, setDirectMode] = useState(directModeProp ?? false)
+   const [form, setForm] = useState({
+     name: '', specialty: 'IP-DRG', categories: '', difficulties: [] as string[],
+-    charts_per_coder: directModeProp ? 1 : 5, use_weighted: true, use_dpo: false,
++    charts_per_coder: directModeProp ? 1 : 5, dpo_reports: true, use_dpo: false,
+   })
+   const [coders, setCoders] = useState<{ name: string; emp_id: string }[]>([])
+   const [coderMode, setCoderMode] = useState<'quick' | 'upload'>('quick')
+@@ -100,8 +100,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+         charts_per_coder: form.charts_per_coder,
+         coders,
+         created_by: trainerName(),
+-        use_weighted: form.use_weighted,
+-        use_dpo: dpoAllowed ? form.use_dpo : false,
++        use_weighted: true,
++        dpo_reports: dpoAllowed ? form.dpo_reports : false,
++        use_dpo: dpoAllowed && form.dpo_reports ? form.use_dpo : false,
+         is_direct_assignment: directMode,
+       })
+       if (res.warning) toast(res.warning, { icon: '⚠️', duration: 5000 })
+@@ -113,14 +114,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+     } finally { setCreating(false) }
+   }
+ 
+-  const isIP = ['IP-DRG'].includes(form.specialty)
+   const isED = ['Edits', 'Denials'].includes(form.specialty)
+-  const isEM = ['E/M', 'ED Profee'].includes(form.specialty)
+-  const isEDSP = form.specialty === 'ED Single Path'
+-  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path'].includes(form.specialty)
+-  const activeCfg = scoringCfg
+-    ? (isIP ? scoringCfg.IP : isEDSP ? scoringCfg.EDSP : scoringCfg.OP)
+-    : null
++  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path',
++    'E/M', 'ED Profee'].includes(form.specialty)
+ 
+   return (
+     <div style={styles.section}>
+@@ -250,75 +246,31 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
+               <div style={{ fontWeight: 400, marginTop: 2 }}>You score each case on the rubric after submission — there is no auto-grading.</div>
+             </div>
+           </div>
+-        ) : isEM ? (
+-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#ede9fe', border: '1px solid #c4b5fd', borderRadius: 8 }}>
+-            <span style={{ fontSize: 16 }}>🩺</span>
+-            <div style={{ fontSize: 13, color: '#5b21b6' }}>
+-              <strong>E/M MDM scoring applies for this specialty.</strong>
+-              <div style={{ fontWeight: 400, marginTop: 2 }}>E/M level · COPA / Data Review / Risk · diagnoses · procedure CPTs.</div>
+-            </div>
+-          </div>
+-        ) : isEDSP ? (
+-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f3e8ff', border: '1px solid #d8b4fe', borderRadius: 8 }}>
+-              <span style={{ fontSize: 12, fontWeight: 800, color: '#6b21a8' }}>SP</span>
+-              <div style={{ fontSize: 13, color: '#6b21a8' }}>
+-                <strong>ED Single Path scoring applies for this specialty.</strong>
+-                <div style={{ fontWeight: 400, marginTop: 2 }}>Shared Dx, facility and profee levels, additional CPTs. No diagnosis pointers.</div>
+-              </div>
+-            </div>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_weighted}
+-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
+-                <div style={styles.methodDesc}>Shared Dx, facility level, profee level, and additional CPT weights</div>
+-              </div>
+-            </label>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_dpo}
+-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+-              </div>
+-            </label>
+-            {!form.use_weighted && !form.use_dpo && (
+-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
+-            )}
+-          </div>
+-        ) : !dpoAllowed ? (
+-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
+-            <span style={{ fontSize: 12, fontWeight: 800, color: '#475569' }}>OP</span>
+-            <div style={{ fontSize: 13, color: '#334155' }}>
+-              <strong>Grading Score applies for this specialty.</strong>
+-              <div style={{ fontWeight: 400, marginTop: 2 }}>Supplementary accuracy is not used for this specialty.</div>
+-            </div>
+-          </div>
+         ) : (
+           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_weighted}
+-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
+-                <div style={styles.methodDesc}>{isIP ? 'Category importance (PDx / SDx / PCS / DRG weights)' : 'Category importance (PDx / SDx / CPT weights)'} — drives the official pass/fail verdict</div>
+-              </div>
+-            </label>
+-            <label style={styles.methodOption}>
+-              <input type="checkbox" checked={form.use_dpo}
+-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
+-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+-              <div>
+-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
+-                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
+-              </div>
+-            </label>
+-            {!form.use_weighted && !form.use_dpo && (
+-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
++            <div style={{ fontSize: 13, color: '#334155', padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
++              <strong>Score</strong> decides pass / fail: a coder passes when their average score reaches the pass mark.
++            </div>
++            {dpoAllowed && (
++              <>
++                <label style={styles.methodOption}>
++                  <input type="checkbox" checked={form.dpo_reports}
++                    onChange={e => setForm(f => ({ ...f, dpo_reports: e.target.checked,
++                      use_dpo: e.target.checked ? f.use_dpo : false }))} />
++                  <div>
++                    <div style={styles.methodLabel}>Code accuracy (DPO)</div>
++                    <div style={styles.methodDesc}>In this batch's results, reports, Excel and analytics.</div>
++                  </div>
++                </label>
++                <label style={{ ...styles.methodOption, marginLeft: 26, opacity: form.dpo_reports ? 1 : 0.5 }}>
++                  <input type="checkbox" checked={form.use_dpo} disabled={!form.dpo_reports}
++                    onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
++                  <div>
++                    <div style={styles.methodLabel}>Also show it to coders</div>
++                    <div style={styles.methodDesc}>Off: only trainers see it.</div>
++                  </div>
++                </label>
++              </>
+             )}
+           </div>
+         )}
+diff --git a/frontend/src/pages/practicelab/PLAnalyticsView.tsx b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+index 906078b..210db07 100644
+--- a/frontend/src/pages/practicelab/PLAnalyticsView.tsx
++++ b/frontend/src/pages/practicelab/PLAnalyticsView.tsx
+@@ -884,7 +884,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
+                   // Coders, not charts. "50% of charts passed" describes the
+                   // work; "3 of 8 coders passed" describes the people you would
+                   // put in a room — which is what an attention banner is for.
+-                  // A coder passes by passing more than half their charts.
++                  // A coder passes when their average score reaches the pass mark.
+                   if (s.coders > 0 && s.coder_pass_rate < PASS_RATE_TARGET) {
+                     out.push(`only ${s.coders_passed} of ${s.coders} coders passed (${s.coder_pass_rate}%)`)
+                   }
+diff --git a/frontend/src/pages/practicelab/ResultsView.tsx b/frontend/src/pages/practicelab/ResultsView.tsx
+index d2fc76d..a62518e 100644
+--- a/frontend/src/pages/practicelab/ResultsView.tsx
++++ b/frontend/src/pages/practicelab/ResultsView.tsx
+@@ -23,13 +23,13 @@ export function ResultsView({ batchId }: any) {
+ 
+   useEffect(() => { reload() }, [reload])
+ 
+-  // Trainers always see Accuracy (DPO) where the specialty computes it; the
+-  // batch switch decides only whether CODERS see theirs (the user, 2026-12).
+-  // Nothing is re-graded either way — the figures are always recorded.
+-  async function setCoderDpo(on: boolean) {
++  // Two switches (user, 2026-12): code accuracy (DPO) in this batch's
++  // reports, on by default; and, only while that is on, whether CODERS see
++  // theirs. Nothing is re-graded either way — the figures are always recorded.
++  async function setDpo(reports: boolean, coders: boolean) {
+     try {
+-      await setBatchScoring(batchId, true, on)
+-      toast.success(on ? 'Coders will now see their Accuracy (DPO)' : 'Accuracy (DPO) hidden from coders')
++      await setBatchScoring(batchId, true, reports && coders, reports)
++      toast.success('Code accuracy (DPO) setting saved')
+       reload()
+     } catch (e: any) {
+       toast.error(e?.response?.data?.detail || 'Could not change the DPO setting')
+@@ -39,7 +39,7 @@ export function ResultsView({ batchId }: any) {
+   if (loading) return <div style={styles.center}><Loader size={24} /></div>
+   if (!data) return <div style={styles.center}>No results yet</div>
+ 
+-  const { batch_summary: bs, coder_summaries, is_ip, dpo_shown, dpo_available, dpo_to_coders } = data
++  const { batch_summary: bs, coder_summaries, dpo_shown, dpo_to_coders, dpo_supported, dpo_reports } = data
+ 
+   // The per-chart DPO column only earns its width when the batch is scored on
+   // DPO and at least one chart actually carries a figure — a specialty that
+@@ -48,14 +48,19 @@ export function ResultsView({ batchId }: any) {
+     (c: any) => (c.charts || []).some((ch: any) => ch.dpo_overall_accuracy != null))
+   const chartCols = showChartDpo ? '100px 1fr 90px 110px 70px' : '100px 1fr 100px 70px'
+ 
+-  // The coder-visibility switch is offered wherever DPO was recorded.
+-  const dpoAvailable = !!dpo_shown && !!dpo_available
++  // The batch DPO figures, and the elements that applied, in reading order.
++  const bdpo = dpo_shown ? bs.dpo : null
++  const dpoElements: [string, string][] = ([['em', 'E/M code'], ['dx', 'Dx'], ['poa', 'POA'],
++    ['proc', 'Procedure'], ['drg', 'DRG']] as [string, string][])
++    .filter(([k]) => bdpo && bdpo[`${k}_total`])
++  const showCoderDpo = !!bdpo
++  const coderCols = showCoderDpo ? '2fr 80px 120px 140px 80px' : '2fr 80px 120px 80px'
+ 
+   function copySummary() {
+     const lines = [
+       `Batch: ${data.batch_name}`,
+       `Coders: ${bs.total_coders}  Passed: ${bs.passed}  Failed: ${bs.failed}`,
+-      `Coder Pass Rate: ${bs.pass_rate}%  Avg Grading Score: ${bs.avg_score}%`,
++      `Average Score: ${bs.avg_score}%` + (bdpo?.overall_accuracy != null ? `  Code Accuracy (DPO): ${bdpo.overall_accuracy}%` : ''),
+     ]
+     if (bs.top_missed_codes?.length) {
+       lines.push(`Top Missed: ${bs.top_missed_codes.map((m: any) => `${m.code} (${m.count}×)`).join(', ')}`)
+@@ -118,20 +123,21 @@ export function ResultsView({ batchId }: any) {
+           switch lived on the create form and could not be reached again, and
+           the Scoring Config screen has a similarly named setting that governs
+           the specialty defaults rather than this batch. */}
+-      {dpoAvailable && (
+-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
++      {dpo_supported && (
++        <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap',
+                       background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 8,
+-                      padding: '10px 14px', marginBottom: 12 }}>
+-          <span style={{ fontSize: 13, color: '#6b21a8' }}>
+-            {dpo_to_coders
+-              ? 'Coders in this batch see their Accuracy (DPO) with their results.'
+-              : 'Coders in this batch do not see their Accuracy (DPO). You always do.'}
+-          </span>
+-          <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px',
+-                           borderColor: '#c084fc', color: '#7c3aed' }}
+-            onClick={() => setCoderDpo(!dpo_to_coders)}>
+-            {dpo_to_coders ? 'Hide from coders' : 'Show to coders'}
+-          </button>
++                      padding: '8px 14px', marginBottom: 12, fontSize: 13, color: '#6b21a8' }}>
++          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
++            <input type="checkbox" checked={!!dpo_reports}
++              onChange={e => setDpo(e.target.checked, !!dpo_to_coders)} />
++            Code accuracy (DPO) in results and reports
++          </label>
++          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: dpo_reports ? 'pointer' : 'default',
++                          opacity: dpo_reports ? 1 : 0.5 }}>
++            <input type="checkbox" checked={!!dpo_to_coders} disabled={!dpo_reports}
++              onChange={e => setDpo(true, e.target.checked)} />
++            Show to coders
++          </label>
+         </div>
+       )}
+ 
+@@ -139,11 +145,23 @@ export function ResultsView({ batchId }: any) {
+ 
+       <div style={styles.statsRow}>
+         <div style={styles.statCard}><div style={styles.statValue}>{bs.total_coders}</div><div style={styles.statLabel}>Coders</div></div>
++        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Average Score</div></div>
+         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#16a34a' }}>{bs.passed}</div><div style={styles.statLabel}>Passed</div></div>
+         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#dc2626' }}>{bs.failed}</div><div style={styles.statLabel}>Failed</div></div>
+-        <div style={styles.statCard}><div style={styles.statValue}>{bs.pass_rate}%</div><div style={styles.statLabel}>Coder Pass Rate</div></div>
+-        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Avg Grading Score</div></div>
++        {bdpo?.overall_accuracy != null && (
++          <div style={{ ...styles.statCard, background: '#eef2ff', borderLeft: '3px solid #6366f1' }}><div style={styles.statValue}>{bdpo.overall_accuracy}%</div><div style={styles.statLabel}>Code Accuracy (DPO)</div></div>
++        )}
+       </div>
++      {dpoElements.length > 0 && (
++        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '-8px 0 18px' }}>
++          {dpoElements.map(([k, label]) => (
++            <div key={k} style={{ background: '#f5f7ff', border: '1px solid #e0e7ff', borderRadius: 8, padding: '6px 14px', textAlign: 'center', minWidth: 84 }}>
++              <div style={{ fontSize: 15, fontWeight: 800, color: '#3730a3' }}>{bdpo[`${k}_accuracy`] == null ? 'NA' : `${bdpo[`${k}_accuracy`]}%`}</div>
++              <div style={{ fontSize: 10, color: '#6b7280', fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.4 }}>{label}</div>
++            </div>
++          ))}
++        </div>
++      )}
+ 
+       {/* Error breakdown panel */}
+       {(bs.error_type_counts && Object.keys(bs.error_type_counts).length > 0) && (() => {
+@@ -185,10 +203,11 @@ export function ResultsView({ batchId }: any) {
+ 
+       {/* Coder summary table */}
+       <div style={styles.table}>
+-        <div style={{ ...styles.tableHeader, gridTemplateColumns: '2fr 80px 120px 80px' }}>
++        <div style={{ ...styles.tableHeader, gridTemplateColumns: coderCols }}>
+           <span>Coder</span>
+           <span style={{ textAlign: 'center' }}>Charts</span>
+-          <span style={{ textAlign: 'center' }}>Avg Grading Score</span>
++          <span style={{ textAlign: 'center' }}>Average Score</span>
++          {showCoderDpo && <span style={{ textAlign: 'center' }}>Code Accuracy (DPO)</span>}
+           <span style={{ textAlign: 'center' }}>Result</span>
+         </div>
+ 
+@@ -199,7 +218,7 @@ export function ResultsView({ batchId }: any) {
+               {/* Coder row */}
+               <div
+                 className={i % 2 === 1 ? 'pl-tr-alt' : 'pl-tr'}
+-                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: '2fr 80px 120px 80px', alignItems: 'center' }}
++                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: coderCols, alignItems: 'center' }}
+                 onClick={() => { setExpanded(isOpen ? null : c.coder_name); setExpandedChart(null) }}
+               >
+                 <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+@@ -207,7 +226,8 @@ export function ResultsView({ batchId }: any) {
+                   {c.coder_name}
+                 </span>
+                 <span style={{ textAlign: 'center', color: '#374151' }}>{c.chart_count}</span>
+-                <span style={{ textAlign: 'center', fontWeight: 700, color: scoreColor(c.avg_total) }}>{c.avg_total}%</span>
++                <span style={{ textAlign: 'center', fontWeight: 700, color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total) }}>{c.avg_total == null ? '—' : `${c.avg_total}%`}</span>
++                {showCoderDpo && <span style={{ textAlign: 'center', fontWeight: 700, color: '#3730a3' }}>{c.cumulative_dpo?.overall_accuracy == null ? 'NA' : `${c.cumulative_dpo.overall_accuracy}%`}</span>}
+                 <span style={{ textAlign: 'center' }}>
+                   {(() => { const b = pfBadge(c.pass_fail); return <span style={{ fontWeight: 700, color: b.color, background: b.bg, padding: '2px 8px', borderRadius: 10, fontSize: 12 }}>{b.label}</span> })()}
+                 </span>
+@@ -238,13 +258,12 @@ export function ResultsView({ batchId }: any) {
+                     }}>
+                       {[
+                         { value: String(c.charts_scored ?? c.chart_count), label: 'Charts Graded', color: '#374151', bg: '#f8faff' },
+-                        { value: `${c.avg_total}%`, label: 'Grading Score', color: scoreColor(c.avg_total), extra: gradingMetricStyle },
+-                        { value: `${c.charts_passed ?? 0}/${c.charts_scored ?? c.chart_count}`, label: 'Charts Passed', color: pfBadge(c.pass_fail).color, bg: '#f8faff' },
++                        { value: c.avg_total == null ? '—' : `${c.avg_total}%`, label: 'Average Score', color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total), extra: gradingMetricStyle },
+                         ...(dpo_shown && c.cumulative_dpo ? [
+-                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Overall accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
+-                          c.cumulative_dpo.dx_total > 0 ? { value: `${c.cumulative_dpo.dx_accuracy}%`, label: 'Diagnosis accuracy', color: scoreColor(c.cumulative_dpo.dx_accuracy), extra: accuracyMetricStyle } : null,
+-                          c.cumulative_dpo.proc_total > 0 ? { value: `${c.cumulative_dpo.proc_accuracy}%`, label: 'Procedure accuracy', color: scoreColor(c.cumulative_dpo.proc_accuracy), extra: accuracyMetricStyle } : null,
+-                          is_ip && c.cumulative_dpo.drg_total > 0 ? { value: `${c.cumulative_dpo.drg_accuracy}%`, label: 'DRG accuracy', color: scoreColor(c.cumulative_dpo.drg_accuracy), extra: accuracyMetricStyle } : null,
++                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Code accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
++                          ...dpoElements.filter(([k]) => c.cumulative_dpo[`${k}_total`] > 0).map(([k, label]) => ({
++                            value: c.cumulative_dpo[`${k}_accuracy`] == null ? 'NA' : `${c.cumulative_dpo[`${k}_accuracy`]}%`,
++                            label, color: scoreColor(c.cumulative_dpo[`${k}_accuracy`] ?? 0), extra: accuracyMetricStyle })),
+                         ] : []),
+                       ].filter(Boolean).map((s: any, si) => (
+                         <div key={si} style={{
+-- 
+2.43.0
+

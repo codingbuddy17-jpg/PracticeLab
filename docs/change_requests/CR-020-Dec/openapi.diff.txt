@@ -1,0 +1,14 @@
+Generated (request side):
++ POST /assessment/sessions/{session_id}/reactivate
+    query/path  session_id  (integer)
+    body ReactivateSession: reactivated_by (string, default "")
+
+Hand-written:
+POST /assessment/sessions/{session_id}/reactivate
+  200  {session_id, status: "pending", expires_at}
+  404  "Assessment session not found"
+  409  started or submitted ("This paper has been started...") or not expired
+GET /assessment/take/{token}, POST /assessment/take/{token}/start
+  ~ 410 also when status is "expired" (was a 500)
+
+No schema change.

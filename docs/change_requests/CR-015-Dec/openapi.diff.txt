@@ -1,0 +1,9 @@
+No route or request change.
+
+Hand-written:
+GET /practicelab/practice-sessions/by-token/{token}, its results and review export,
+GET /auditor/sessions/by-token/{token} and its review export
+  + 410  "This session has ended. Contact your trainer."  once a submitted session is
+         3 days past submitted_at (a submitted row with no time counts as ended)
+
+No schema change.

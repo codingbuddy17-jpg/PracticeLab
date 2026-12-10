@@ -1,0 +1,100 @@
+diff --git a/frontend/src/pages/auditor/AuditAnalytics.tsx b/frontend/src/pages/auditor/AuditAnalytics.tsx
+index c9f7e2a..26cf820 100644
+--- a/frontend/src/pages/auditor/AuditAnalytics.tsx
++++ b/frontend/src/pages/auditor/AuditAnalytics.tsx
+@@ -380,10 +380,17 @@ function GlobalFilters({ draft, setDraft, apply, clear, active }: {
+ }
+ 
+ const SECTION_LABEL: Record<string, string> = {
+-  PDx: 'PDx Score', SDx: 'SDx Score', PCS: 'PCS Score', CPT: 'CPT Score',
++  PDx: 'PDx Score', SDx: 'SDx Score', PCS: 'Procedure Score', 'E/M': 'E/M Code Score', CPT: 'Procedure Score',
++}
++
++/** PCS and CPT both read "Procedure" (user, 2026-12); only a view holding
++ *  both names the code set, or two cards would carry one label. */
++function sectionLabel(k: string, sections: any): string {
++  const both = (sections?.PCS?.total || 0) > 0 && (sections?.CPT?.total || 0) > 0
++  return both && (k === 'PCS' || k === 'CPT') ? `Procedure Score (${k})` : (SECTION_LABEL[k] || k)
+ }
+ const SECTION_TONE: Record<string, string> = {
+-  PDx: '#4338ca', SDx: '#5b21b6', PCS: '#0f766e', CPT: '#0e7490',
++  PDx: '#4338ca', SDx: '#5b21b6', PCS: '#0f766e', 'E/M': '#0369a1', CPT: '#0e7490',
+ }
+ 
+ /**
+@@ -418,11 +425,11 @@ function AttributeMetrics({ attributes }: { attributes: any }) {
+  * keep in step.
+  */
+ function SectionMetrics({ sections }: { sections: any }) {
+-  const order = ['PDx', 'SDx', 'PCS', 'CPT']
++  const order = ['PDx', 'SDx', 'PCS', 'E/M', 'CPT']
+   return (
+     <>
+       {order.filter(k => (sections?.[k]?.total || 0) > 0).map(k => (
+-        <Metric key={k} label={SECTION_LABEL[k]} value={pct(sections[k].score)}
++        <Metric key={k} label={sectionLabel(k, sections)} value={pct(sections[k].score)}
+           tone={SECTION_TONE[k]}
+           sub={`${sections[k].correct} of ${sections[k].total} lines`} />
+       ))}
+@@ -442,9 +449,9 @@ function OverviewTab({ overview, trend, cleanOpportunity, threshold }: {
+         <ScoreMetric row={overview} kind="review" threshold={threshold} />
+         <Metric label="Clean Chart Score" value={pct(overview.clean_accuracy)} tone="#2563eb" />
+         <Metric label="Opp Chart Score" value={pct(overview.opportunity_accuracy)} tone="#7c3aed" />
+-        <Metric label="Total Pass Rate" value={pct(overview.pass_rate)}
++        <Metric label="Auditors Passed" value={pct(overview.pass_rate)}
+           tone={tone(overview.pass_rate, 70)}
+-          sub={`${overview.pass_count || 0}/${overview.verdict_count || 0}`} />
++          sub={`${overview.pass_count || 0} of ${overview.verdict_count || 0} auditors`} />
+       </div>
+ 
+       <div style={chartGridStyle}>
+@@ -614,10 +621,10 @@ function actionMetric(row: any, key: string) {
+ }
+ 
+ function sectionMetricRows(row: any) {
+-  return ['PDx', 'SDx', 'PCS', 'CPT']
++  return ['PDx', 'SDx', 'PCS', 'E/M', 'CPT']
+     .filter(k => row?.sections?.[k]?.total)
+     .map(k => ({
+-      kind: 'section', key: k, label: SECTION_LABEL[k],
++      kind: 'section', key: k, label: sectionLabel(k, row.sections),
+       score: row.sections[k].score,
+       basis: `${row.sections[k].correct}/${row.sections[k].total} correct`,
+     }))
+@@ -645,7 +652,7 @@ function metricBody(row: any, focus: any) {
+   if (focus.kind === 'section') {
+     const body = row?.sections?.[focus.key] || {}
+     return {
+-      title: `${SECTION_LABEL[focus.key] || focus.key} Detail`,
++      title: `${sectionLabel(focus.key, row?.sections)} Detail`,
+       score: body.score,
+       basis: body.total ? `${body.correct || 0} of ${body.total} code-line judgements correct` : 'No reviewed lines',
+       facts: [
+@@ -706,7 +713,8 @@ function actionNote(key: string) {
+ 
+ function sectionNote(key: string) {
+   if (key === 'PCS') return 'PCS is the inpatient procedure review score.'
+-  if (key === 'CPT') return 'CPT is the outpatient procedure review score.'
++  if (key === 'E/M') return 'E/M is the visit level on E/M and ED Profee charts: the code and its modifier.'
++  if (key === 'CPT') return 'CPT is the procedure review score (on E/M charts, the procedures beside the visit level).'
+   if (key === 'PDx') return 'PDx isolates principal diagnosis judgement, including wrong principal or swapped diagnosis issues.'
+   return 'SDx isolates secondary diagnosis judgement, including omitted, substituted and CC/MCC-bearing diagnosis lines.'
+ }
+@@ -1125,7 +1133,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
+     'Error Detection Rate': SCORE_FIELD.detection.title,
+     'Clean Chart Score': 'Performance on charts with no introduced errors.',
+     'Opportunity Chart Score': 'Performance on charts with introduced errors.',
+-    'PCS/CPT Score': 'Procedure-family score: PCS for IP-DRG, CPT for outpatient specialties.',
++    'Procedure Score': 'Procedure codes: PCS for IP-DRG, CPT for outpatient specialties.',
+     Overcalls: 'Auditor findings on lines that did not need correction.',
+   }
+   return (
+@@ -1133,7 +1141,7 @@ function ScoreTable({ rows, nameKey, threshold = 90 }: {
+       <div style={{ overflowX: 'auto' }}>
+         <table style={tableStyle}>
+           <thead>
+-            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'PCS/CPT Score', 'Overcalls'].map(h => (
++            <tr>{['Specialty', 'Charts', 'Auditors', 'Batches', 'Audit Score', 'Accuracy (DPO)', 'Error Detection Rate', 'Clean Chart Score', 'Opportunity Chart Score', 'Procedure Score', 'Overcalls'].map(h => (
+               <th key={h} style={th} title={headerDefs[h]}>{h}</th>
+             ))}</tr>
+           </thead>

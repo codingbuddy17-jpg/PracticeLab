@@ -48,8 +48,15 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [011-Dec](CR-011-Dec/CR-011-Dec.md) | Dec 2026 | Batch TNI bands every topic, tagging limited data | C | No | None | `273ece2` | After CR-009-Dec; backend first |
 | [012-Dec](CR-012-Dec/CR-012-Dec.md) | Dec 2026 | Specialty filter in Assessment analytics | C | No | None | `1804ec0` | After CR-011-Dec; backend first |
 | [013-Dec](CR-013-Dec/CR-013-Dec.md) | Dec 2026 | Delete Sessions guarded, and E/M key edits re-grade | C | Yes | None | `3ea493d` | After CR-012-Dec; backend first |
+| [014-Dec](CR-014-Dec/CR-014-Dec.md) | Dec 2026 | IP-DRG scoring: one 100-point scale, extra codes, DRG pending | C | Yes | scoring_configs.extra_code_points, extra_code_cap | `9ee6b5d` | After CR-013-Dec; backend first; then Re-score (IP) |
+| [015-Dec](CR-015-Dec/CR-015-Dec.md) | Dec 2026 | Submitted codes stop opening after 3 days | B | No | None | `9639c43` | After CR-014-Dec |
+| [016-Dec](CR-016-Dec/CR-016-Dec.md) | Dec 2026 | E/M and ED Profee scoring rules | C | Yes | None | `a712e04` | After CR-015-Dec; backend first; then Re-score (E/M) |
+| [017-Dec](CR-017-Dec/CR-017-Dec.md) | Dec 2026 | Reports: average-score pass rule, DPO switch, one layout | C | Verdict only | batches.dpo_reports; grading_results.dpo_em_accuracy, dpo_em_correct, dpo_em_total | `f704e9b` | After CR-016-Dec; backend first |
+| [018-Dec](CR-018-Dec/CR-018-Dec.md) | Dec 2026 | Auditor reports aligned with PracticeLab | C | No | None | `de8af57` | After CR-017-Dec; backend first |
+| [019-Dec](CR-019-Dec/CR-019-Dec.md) | Dec 2026 | E/M and ED Profee errors in every error table | B | No | None | `070dd5f` | After CR-018-Dec; then Re-score (E/M) fills old results |
+| [020-Dec](CR-020-Dec/CR-020-Dec.md) | Dec 2026 | Reactivate an expired assessment code | C | No | None | `5a828f7` | After CR-019-Dec; backend first |
 
-Built 08 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
+Built 10 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 
 **Backlog: proposed, not built**
 

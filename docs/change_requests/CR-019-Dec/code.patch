@@ -1,0 +1,292 @@
+From 070dd5fd46171e25f5a971086e30b29f418fdaec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:45 +0000
+Subject: [PATCH] CR-019-Dec: E/M and ED Profee errors in every error table
+
+E/M grading now writes its code errors to grading_feedback in the shape
+IP and OP use, so the batch PDF error tables, most-missed codes and
+insights cover E/M. The coder's feedback text is unchanged. Results
+graded earlier get their rows when the E/M Re-score is applied.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/models/practicelab.py                 |  6 +-
+ backend/routers/practicelab_pkg/analytics.py  |  9 +-
+ backend/routers/practicelab_pkg/em_grading.py | 94 +++++++++++++++++++
+ .../practicelab_pkg/practice_sessions.py      | 13 ++-
+ backend/tests/test_em_error_tables.py         | 70 ++++++++++++++
+ 5 files changed, 180 insertions(+), 12 deletions(-)
+ create mode 100644 backend/tests/test_em_error_tables.py
+
+diff --git a/backend/models/practicelab.py b/backend/models/practicelab.py
+index fe5d10e..bbce54a 100644
+--- a/backend/models/practicelab.py
++++ b/backend/models/practicelab.py
+@@ -290,9 +290,9 @@ class GradingFeedback(Base):
+     coder wrote, and which kind of error it was.
+ 
+     This is what a coder reads to learn from, and what the Error Analysis
+-    reporting aggregates over. E/M grading emits free-text issues that do not
+-    map to the IssueType enum; those stay in the practice-result payload and
+-    are not written here.
++    reporting aggregates over. E/M and ED Profee write their code errors here
++    too (E/M code and CPT as CPT, diagnoses as PDx/SDx); their free-text
++    coaching lines stay in the practice-result payload.
+     """
+ 
+     __tablename__ = "grading_feedback"
+diff --git a/backend/routers/practicelab_pkg/analytics.py b/backend/routers/practicelab_pkg/analytics.py
+index 456e330..dffe152 100644
+--- a/backend/routers/practicelab_pkg/analytics.py
++++ b/backend/routers/practicelab_pkg/analytics.py
+@@ -1496,11 +1496,10 @@ def analytics_error_analysis(
+              for m, c in sorted(months.items())]
+ 
+     # ── Coverage ─────────────────────────────────────────────────────────────
+-    # This tab reads grading_feedback. E/M and ED Profee emit free-text issue
+-    # strings that do not map to the IssueType/GradingSection enums, so those
+-    # rows are skipped when practice results are mirrored — they live on in
+-    # practice_results.feedback and the E/M breakdown endpoint instead. Rubric
+-    # specialties (Edits, Denials) produce no code-level feedback at all.
++    # This tab reads grading_feedback. E/M and ED Profee write their code
++    # errors there since CR-019-Dec; results graded before it have none until
++    # the E/M Re-score runs. Rubric specialties (Edits, Denials) produce no
++    # code-level feedback at all.
+     #
+     # The tab therefore under-reports for those specialties, and a silent
+     # under-report is worse than a gap: "no errors in E/M" reads as a clean
+diff --git a/backend/routers/practicelab_pkg/em_grading.py b/backend/routers/practicelab_pkg/em_grading.py
+index 7f98f0c..dc60ce8 100644
+--- a/backend/routers/practicelab_pkg/em_grading.py
++++ b/backend/routers/practicelab_pkg/em_grading.py
+@@ -529,6 +529,96 @@ def em_dpo_counts(ak_code, ak_mod, sub_code, sub_mod, patient_type_ok,
+             "overall": round(correct / total * 100, 1) if total else None}
+ 
+ 
++def em_code_errors(ak_code, ak_mod, sub_code, sub_mod,
++                   ak_dx, sub_dx, ak_cpt_rows, sub_cpt_rows, overcoding_penalty=True) -> list:
++    """
++    The code-level mistakes on an E/M or ED Profee chart, in the shape IP and
++    OP grading write to grading_feedback (section, issue, key code, coder
++    code). Every error table — the batch PDF, the coder PDF, Error Patterns,
++    most-missed codes — reads that table, and E/M wrote nothing to it, so an
++    E/M batch printed no error tables at all (user, 2026-12: reports must not
++    deviate between specialties).
++
++    Counted the way DPO counts (code accuracy, not points): the E/M code is a
++    CPT-section line; the key's first diagnosis is the PDx line and the rest
++    SDx; unmatched codes of the same family pair as Wrong_Code, the grader's
++    own rule. MDM reasoning is not a code and is not listed here.
++    """
++    from services.grading_engine import _near_miss_detail, pair_near_misses
++
++    out = []
++
++    def dotted(code):
++        # Compared without dots; shown with them, as IP and OP rows read.
++        return code[:3] + "." + code[3:] if code and len(code) > 3 and "." not in code else code
++
++    def add(section, issue, ak="", coder="", detail=""):
++        if section in ("PDx", "SDx"):
++            ak, coder = dotted(ak), dotted(coder)
++        out.append({"section": section, "issue": issue, "ak_code": ak or "",
++                    "coder_code": coder or "", "detail": detail or ""})
++
++    if ak_code:
++        if sub_code != ak_code:
++            if sub_code:
++                add("CPT", "Wrong_Code", ak_code, sub_code, "E/M code")
++            else:
++                add("CPT", "Missed", ak_code, "", "E/M code")
++        elif (ak_mod or "") != (sub_mod or ""):
++            add("CPT", "Wrong_Modifier", ak_code, sub_code,
++                "Modifier: %s vs %s" % (ak_mod or "(none)", sub_mod or "(none)"))
++
++    # Diagnoses, order-blind as DPO counts them.
++    left = list(sub_dx)
++    unmatched = []
++    for i, c in enumerate(ak_dx):
++        if c in left:
++            left.remove(c)
++        else:
++            unmatched.append(i)
++    pairs = dict(pair_near_misses([ak_dx[i] for i in unmatched], left, "dx"))
++    paired_coder = set()
++    for n, i in enumerate(unmatched):
++        section = "PDx" if i == 0 else "SDx"
++        if n in pairs:
++            c = left[pairs[n]]
++            paired_coder.add(pairs[n])
++            add(section, "Wrong_Code", ak_dx[i], c, _near_miss_detail(ak_dx[i], c, "dx"))
++        else:
++            add(section, "Missed", ak_dx[i])
++    dx_extra = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
++    if dx_extra:
++        add("SDx", "Over_coded", detail="%d extra code(s) submitted" % dx_extra)
++
++    # Procedures: code AND modifier, as DPO counts them.
++    used = [False] * len(sub_cpt_rows)
++    ak_left = []
++    for a in ak_cpt_rows:
++        hit = next((i for i, s in enumerate(sub_cpt_rows)
++                    if not used[i] and s["code"] == a["code"]), None)
++        if hit is None:
++            ak_left.append(a)
++            continue
++        used[hit] = True
++        s = sub_cpt_rows[hit]
++        if (s.get("modifier") or "") != (a.get("modifier") or ""):
++            add("CPT", "Wrong_Modifier", a["code"], s["code"],
++                "Modifier: %s vs %s" % (a.get("modifier") or "(none)", s.get("modifier") or "(none)"))
++    sub_left = [s for i, s in enumerate(sub_cpt_rows) if not used[i]]
++    cpairs = dict(pair_near_misses([a["code"] for a in ak_left],
++                                   [s["code"] for s in sub_left], "cpt"))
++    for n, a in enumerate(ak_left):
++        if n in cpairs:
++            c = sub_left[cpairs[n]]["code"]
++            add("CPT", "Wrong_Code", a["code"], c, _near_miss_detail(a["code"], c, "cpt"))
++        else:
++            add("CPT", "Missed", a["code"])
++    cpt_extra = max(0, len(sub_cpt_rows) - len(ak_cpt_rows)) if overcoding_penalty else 0
++    if cpt_extra:
++        add("CPT", "Over_coded", detail="%d extra code(s) submitted" % cpt_extra)
++    return out
++
++
+ def dpo_result_fields(dpo: Optional[dict]) -> dict:
+     """The grading_results columns an E/M chart's DPO is stored in."""
+     if not dpo or dpo.get("overall") is None:
+@@ -862,8 +952,12 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+     pass_threshold = cfg.get("pass_threshold", 80.0)
+     pass_fail = "PASS" if total_score >= pass_threshold else "FAIL"
+ 
++    code_errors = em_code_errors(ak_code_n, ak_mod_n, sub_code_n, sub_mod_n,
++                                 ak_dx, sub_dx, ak_cpt_rows, counted, overcoding_penalty)
++
+     return {
+         "derived_copa_level": derived_copa,
++        "code_errors": code_errors,
+         "derived_dr_level": derived_dr,
+         "derived_risk_level": derived_risk,
+         "ak_level_method": ak_method,
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index a72cf50..294cf5b 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -205,6 +205,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
+         "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
+         "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
+         **dpo_result_fields(scoring.get("dpo")),
++        "code_errors": scoring.get("code_errors") or [],
+     }
+     return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
+ 
+@@ -764,6 +765,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+                                         "em_dx_ak": em_dx_ak,
+                                         "em_cpt_ak": em_cpt_ak,
+                                         **dpo_result_fields(scoring.get("dpo")),
++                                        "code_errors": scoring.get("code_errors") or [],
+                                     },
+                                     feedback_items=em_feedback, ak_rec=None)
+     else:
+@@ -900,13 +902,16 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
+             setattr(row, f, r[f])
+     db.flush()
+ 
+-    # Replace feedback rows. E/M emits free-text issue strings that don't map to
+-    # the IssueType/GradingSection enums — those are skipped here and stay in
+-    # practice_results.feedback + the E/M breakdown endpoint.
++    # Replace feedback rows. E/M's free-text coaching lines don't map to the
++    # IssueType/GradingSection enums and are skipped; its code errors arrive
++    # as result_kwargs["code_errors"] in the same shape IP and OP use.
+     db.query(GradingFeedback).filter(GradingFeedback.result_id == row.id).delete()
+     valid_sections = {s.value for s in GradingSection}
+     valid_issues = {i.value for i in IssueType}
+-    for item in (feedback_items or []):
++    # E/M and ED Profee: their own feedback is free text for the coder's
++    # screen; the structured code errors come with the result, so every
++    # error table reads E/M from the same place as IP and OP.
++    for item in list(feedback_items or []) + list(r.get("code_errors") or []):
+         section = str(item.get("section") or "")
+         issue = str(item.get("issue") or item.get("issue_type") or "")
+         if section not in valid_sections or issue not in valid_issues:
+diff --git a/backend/tests/test_em_error_tables.py b/backend/tests/test_em_error_tables.py
+new file mode 100644
+index 0000000..d09d613
+--- /dev/null
++++ b/backend/tests/test_em_error_tables.py
+@@ -0,0 +1,70 @@
++"""
++E/M and ED Profee reach the same error tables as IP and OP (user, 2026-12:
++"all our reports... should be similar, we shouldn't have deviation").
++
++Every error table — batch PDF, coder PDF, Error Patterns, most-missed codes —
++reads grading_feedback. E/M wrote nothing there, so its batch PDF printed no
++error tables at all. These go through the real submit and the real insights
++endpoint, and anchor on the codes, so they fail if the rows stop being written.
++"""
++import pytest
++
++from models import GradingFeedback, GradingResult, Specialty
++from routers.practicelab_pkg.shared import MASTER_PASSPHRASE
++from test_em_scoring_rules import SPECS, _submit
++
++
++def _rows(db, chart):
++    db.expire_all()
++    res = db.query(GradingResult).filter(GradingResult.chart_id == chart.id).one()
++    return res, {(f.section.value, f.issue_type.value, f.ak_code or "", f.coder_code or "")
++                 for f in res.feedback}
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_a_perfect_chart_writes_no_error_rows(client, db, spec):
++    chart, _, _ = _submit(client, db, spec, f"EMET0{spec.name[:3]}")
++    assert _rows(db, chart)[1] == set()
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_code_errors_are_written_as_ip_and_op_write_them(client, db, spec):
++    wrong = "99213" if spec == Specialty.EM else "99283"
++    chart, _, _ = _submit(client, db, spec, f"EMET1{spec.name[:3]}", entry_changes={
++        "em_code": wrong,
++        "em_dx": [{"code": "E11.65"}, {"code": "J45.909"}],     # wrong PDx, extra Dx, I10 missed
++        "em_cpt": [{"code": "20610", "modifier": "LT", "pointers": ["1"], "units": 1}],
++    })
++    key_code = "99214" if spec == Specialty.EM else "99284"
++    _, rows = _rows(db, chart)
++    assert ("CPT", "Wrong_Code", key_code, wrong) in rows
++    assert ("PDx", "Wrong_Code", "E11.9", "E11.65") in rows
++    assert ("SDx", "Missed", "I10", "") in rows
++    assert ("CPT", "Wrong_Modifier", "20610", "20610") in rows
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_the_batch_insights_carry_em_errors(client, db, spec):
++    chart, _, _ = _submit(client, db, spec, f"EMET2{spec.name[:3]}",
++                          entry_changes={"em_dx": [{"code": "E11.9"}]})
++    res, _ = _rows(db, chart)
++    ins = client.get(f"/practicelab/batches/{res.batch_id}/insights").json()
++    team = ins["team_errors"]
++    assert any(m["code"] == "I10" for m in team["top_missed_codes"])
++    assert any(s["section"] == "SDx" for s in team["by_section"])
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_a_rescore_rewrites_the_error_rows(client, db, spec):
++    chart, s, _ = _submit(client, db, spec, f"EMET3{spec.name[:3]}",
++                          entry_changes={"em_dx": [{"code": "E11.9"}]})
++    res, _ = _rows(db, chart)
++    db.query(GradingFeedback).filter(GradingFeedback.result_id == res.id).delete()
++    db.commit()
++    # Results submitted before this change carry no rows; the E/M Re-score
++    # (recommended once after deploy) writes them, score changed or not.
++    done = client.post("/practicelab/config/scoring/rescore-em", json={
++        "include_closed": True, "apply": True,
++        "passphrase": MASTER_PASSPHRASE, "updated_by": "T"}).json()
++    assert done["applied"] is True
++    assert ("SDx", "Missed", "I10", "") in _rows(db, chart)[1]
+-- 
+2.43.0
+

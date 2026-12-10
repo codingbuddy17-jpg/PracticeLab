@@ -1,0 +1,2000 @@
+From 9ee6b5d7f87306974fe3645b1ea9d62f789d51ad Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:43 +0000
+Subject: [PATCH] CR-014-Dec: IP-DRG scoring on one scale, extra codes, DRG
+ pending
+
+Every inpatient chart is scored out of 100 with DRG included. A section
+the key does not use gives its weight to the sections that apply. An
+extra code costs 1 point, at most 2 per section (both settable). A
+chart the DRG triggers flag has no score until a trainer decides the
+DRG, and the decision is re-scored from the sections each time, so it
+can be changed without compounding and survives a re-grade. A POA-only
+PDx difference no longer flags the DRG.
+
+Scoring Config gets the extra-code setting and a Re-score panel that
+previews stored results before applying the rules (passphrase, logged).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                           |   4 +
+ backend/models/practicelab.py                 |   5 +
+ backend/routers/practicelab_pkg/batches.py    |  19 +-
+ .../routers/practicelab_pkg/chart_grading.py  | 342 ++++++++++++++----
+ backend/routers/practicelab_pkg/config.py     |  54 +++
+ backend/routers/practicelab_pkg/grading.py    |  92 ++---
+ .../practicelab_pkg/practice_sessions.py      |  93 ++---
+ backend/services/audit_observations.py        |   4 +-
+ backend/services/grading_engine.py            | 208 +++++++++--
+ backend/tests/test_grading_engine.py          |   3 +-
+ backend/tests/test_ip_drg_scoring.py          | 263 ++++++++++++++
+ backend/tests/test_practicelab_scoring.py     |  28 +-
+ frontend/src/api/practicelabApi.ts            |   8 +
+ frontend/src/components/SessionActivity.tsx   |   2 +
+ frontend/src/pages/PracticeSession.tsx        |  14 +-
+ .../src/pages/practicelab/BatchDetailView.tsx |  46 ++-
+ .../src/pages/practicelab/DRGReviewView.tsx   |  13 +-
+ .../pages/practicelab/ScoringConfigView.tsx   | 123 ++++++-
+ 18 files changed, 1072 insertions(+), 249 deletions(-)
+ create mode 100644 backend/tests/test_ip_drg_scoring.py
+
+diff --git a/backend/database.py b/backend/database.py
+index 4e7db90..a115485 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -275,6 +275,10 @@ def _run_migrations():
+     _add_col("scoring_configs", "dpo_pass_threshold", "FLOAT NOT NULL DEFAULT 80.0", "REAL NOT NULL DEFAULT 80.0")
+     _add_col("scoring_configs", "facility_level_weight", "INTEGER", "INTEGER")
+     _add_col("scoring_configs", "profee_level_weight", "INTEGER", "INTEGER")
++    # Extra-code deduction for inpatient (points per extra code, cap per
++    # section). NULL means the defaults, 1 and 2.
++    _add_col("scoring_configs", "extra_code_points", "FLOAT", "REAL")
++    _add_col("scoring_configs", "extra_code_cap", "FLOAT", "REAL")
+ 
+     # Seed default scoring configs (ON CONFLICT works on both PG and SQLite ≥3.24)
+     _run("""INSERT INTO scoring_configs
+diff --git a/backend/models/practicelab.py b/backend/models/practicelab.py
+index 774807c..ef2b65d 100644
+--- a/backend/models/practicelab.py
++++ b/backend/models/practicelab.py
+@@ -390,6 +390,11 @@ class ScoringConfig(Base):
+     pass_threshold = Column(Integer, nullable=False, default=80)
+     drg_triggers = Column(JSON, nullable=True, default=list)
+     overcoding_penalty = Column(Boolean, nullable=False, default=True)
++    # Points taken off per extra code, and the most any one section can lose
++    # to extras. NULL reads as the defaults (1 and 2). 0 = no deduction.
++    # Inpatient only for now.
++    extra_code_points = Column(Float, nullable=True)
++    extra_code_cap = Column(Float, nullable=True)
+     weighted_enabled = Column(Boolean, nullable=False, default=True)
+     dpo_enabled = Column(Boolean, nullable=False, default=True)
+     dpo_pass_threshold = Column(Float, nullable=False, default=80.0)
+diff --git a/backend/routers/practicelab_pkg/batches.py b/backend/routers/practicelab_pkg/batches.py
+index 1554d3e..20a8d1c 100644
+--- a/backend/routers/practicelab_pkg/batches.py
++++ b/backend/routers/practicelab_pkg/batches.py
+@@ -24,6 +24,15 @@ from .shared import MASTER_PASSPHRASE, _is_ip, _is_ed, _uses_dpo
+ 
+ router = APIRouter()
+ 
++
++def _is_graded():
++    """A result the grader has dealt with: it has a score, or it is an
++    inpatient chart waiting on the trainer's DRG decision (no score until
++    then). Counting on the score alone reported a submitted, flagged chart as
++    not submitted, and blocked closing the batch for the wrong reason."""
++    from sqlalchemy import or_
++    return or_(GradingResult.total_score.isnot(None), GradingResult.drg_flag == True)  # noqa: E712
++
+ OPEN_BATCH_SOFT_LIMIT = 3
+ 
+ 
+@@ -374,7 +383,7 @@ def close_batch(batch_id: int, payload: BatchClose, db: Session = Depends(get_db
+         (r.coder_name, r.chart_id)
+         for r in db.query(GradingResult.coder_name, GradingResult.chart_id)
+         .filter(GradingResult.batch_id == batch_id,
+-                GradingResult.total_score.isnot(None)).all()
++                _is_graded()).all()
+     }
+     ungraded = sum(
+         1 for a in db.query(BatchChart).filter(BatchChart.batch_id == batch_id).all()
+@@ -646,7 +655,7 @@ def list_batches(
+         graded_counts = dict(
+             db.query(GradingResult.batch_id, func.count(GradingResult.id))
+               .filter(GradingResult.batch_id.in_(ids),
+-                      GradingResult.total_score.isnot(None))
++                      _is_graded())
+               .group_by(GradingResult.batch_id)
+               .all()
+         )
+@@ -721,7 +730,7 @@ def export_batch_list_xlsx(
+         graded_counts = dict(
+             db.query(GradingResult.batch_id, func.count(GradingResult.id))
+               .filter(GradingResult.batch_id.in_(ids),
+-                      GradingResult.total_score.isnot(None))
++                      _is_graded())
+               .group_by(GradingResult.batch_id)
+               .all()
+         )
+@@ -766,7 +775,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
+         (r.coder_name, r.chart_id)
+         for r in db.query(GradingResult.coder_name, GradingResult.chart_id)
+         .filter(GradingResult.batch_id == batch_id,
+-                GradingResult.total_score.isnot(None)).all()
++                _is_graded()).all()
+     }
+ 
+     # cycle_id -> {coder_name: token}. One query rather than one per cycle: a
+@@ -828,7 +837,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
+             FROM practice_results pr
+             JOIN practice_sessions ps ON pr.session_id = ps.id
+             JOIN charts c ON c.id = pr.chart_id
+-            WHERE ps.batch_id = :b AND pr.total_score IS NOT NULL
++            WHERE ps.batch_id = :b AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
+         """), {"b": batch_id}).fetchall()
+         direct_graded_count = len(graded_rows)
+         for gr in graded_rows:
+diff --git a/backend/routers/practicelab_pkg/chart_grading.py b/backend/routers/practicelab_pkg/chart_grading.py
+index 4786215..2bbb5c4 100644
+--- a/backend/routers/practicelab_pkg/chart_grading.py
++++ b/backend/routers/practicelab_pkg/chart_grading.py
+@@ -8,7 +8,7 @@ practice_sessions.py depends on it for every submit and re-grade.
+ from dataclasses import replace
+ 
+ from services.grading_engine import (
+-    grade_ip, grade_op,
++    grade_ip, grade_op, finalize_ip,
+     compute_dpo_ip, compute_dpo_op,
+     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
+ )
+@@ -42,8 +42,14 @@ def _dpo_fields(dpo, include_poa: bool):
+     }
+ 
+ 
+-def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, db=None):
+-    """Grade a single chart submission, return (result_kwargs, feedback_items)."""
++def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, db=None,
++                        drg_decision=None):
++    """Grade a single chart submission, return (result_kwargs, feedback_items).
++
++    drg_decision ("correct" / "wrong" / None) is the trainer's recorded DRG
++    call for this chart, applied every time the chart is graded so a re-grade
++    can never drop it. Ignored outside inpatient.
++    """
+     is_ip = chart.specialty in IP_SPECIALTIES
+     feedback_items = []
+ 
+@@ -106,10 +112,11 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None,
+             pcs=sub_data.get("pcs", []),
+         )
+         res = grade_ip(ak, s, ip_cfg)
+-        score = res.pdx_score + res.sdx_score + (res.pcs_score or 0)
+-        total_possible = ip_cfg.pdx_weight + ip_cfg.sdx_weight + ip_cfg.pcs_weight
+-        pct = round(score / total_possible * 100) if total_possible else 0
+-        passed = pct >= ip_cfg.pass_threshold
++        # One scale, out of 100, DRG included. Before this the stored score
++        # left DRG out and stretched the codes to 100, while a reviewed chart
++        # stored codes + DRG — two scales side by side, which ranked a coder
++        # whose DRG was judged wrong above one whose DRG was right.
++        fin = finalize_ip(res, drg_decision, ip_cfg.pass_threshold)
+         for fb in res.feedback:
+             # `detail` carries what the codes alone cannot say: which POA
+             # values differed, and how many extra codes were submitted. It was
+@@ -120,11 +127,16 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None,
+                                    "ak_code": fb.ak_code, "coder_code": fb.coder_code,
+                                    "detail": fb.detail})
+         result = {
+-            "weighted_score": pct,
+-            "pass_fail": "PASS" if passed else "FAIL",
++            "weighted_score": fin["total_score"],      # None while DRG is pending
++            "pass_fail": fin["pass_fail"],
+             "drg_flag": bool(res.drg_flag),
+-            "pdx_score": res.pdx_score, "sdx_score": res.sdx_score,
+-            "pcs_score": res.pcs_score, "cpt_score": None,
++            "drg_pending": fin["drg_pending"],
++            "drg_score": fin["drg_score"],
++            "drg_weight": fin["drg_weight"],
++            "pdx_score": fin["pdx_score"], "sdx_score": fin["sdx_score"],
++            "pcs_score": fin["pcs_score"], "cpt_score": None,
++            "sdx_applies": fin["sdx_applies"], "pcs_applies": fin["pcs_applies"],
++            "sdx_deduction": fin["sdx_deduction"], "pcs_deduction": fin["pcs_deduction"],
+         }
+         # Gated for the same reason the OP branch below is. Every specialty that
+         # reaches here is currently a DPO specialty, so this changes nothing
+@@ -245,10 +257,8 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
+     Writes through practice_results, which mirrors into grading_results, so
+     analytics and both PDF reports pick the new numbers up with no extra work.
+     """
+-    import json
+     from sqlalchemy import text
+-    from models import Chart, AnswerKey, Batch, BatchStatus, GradingResult
+-    from .practice_sessions import _upsert_practice_result
++    from models import Chart, AnswerKey, Batch, BatchStatus
+ 
+     chart = db.query(Chart).filter(Chart.id == chart_id).first()
+     if not chart:
+@@ -276,56 +286,8 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
+         if batch and batch.status == BatchStatus.CLOSED and not include_closed:
+             skipped += 1
+             continue
+-
+-        draft = db.execute(text("""
+-            SELECT pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
+-                   facility_level, profee_level
+-            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
+-        """), {"s": session_id, "c": chart_id}).fetchone()
+-        if not draft:
+-            continue
+-
+-        def _j(v):
+-            return json.loads(v) if isinstance(v, str) else (v or [])
+-
+-        class _Entry:
+-            pass
+-        entry = _Entry()
+-        entry.chart_id = chart_id
+-        entry.pdx_code, entry.pdx_poa = draft[0], draft[1]
+-        entry.sdx, entry.pcs, entry.cpt = _j(draft[2]), _j(draft[3]), _j(draft[4])
+-        entry.flagged, entry.coder_notes = draft[5], draft[6]
+-        entry.facility_level, entry.profee_level = draft[7], draft[8]
+-
+-        # Snapshot the trainer's decisions before the automatic pass overwrites them
+-        gr = (db.query(GradingResult)
+-              .filter(GradingResult.batch_id == batch_id,
+-                      GradingResult.coder_name == coder_name,
+-                      GradingResult.chart_id == chart_id).first())
+-        keep = None
+-        if gr and gr.drg_reviewed:
+-            keep = (gr.drg_reviewed, gr.drg_override, gr.drg_reviewed_by, gr.drg_reviewed_at)
+-
+-        sub_data = {
+-            "pdx_code": entry.pdx_code or "", "pdx_poa": entry.pdx_poa or "",
+-            "sdx": entry.sdx, "pcs": entry.pcs, "cpt": entry.cpt,
+-            "facility_level": entry.facility_level or "",
+-            "profee_level": entry.profee_level or "",
+-        }
+-        result_kwargs, feedback_items = _grade_chart_for_sp(
+-            chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
+-        _upsert_practice_result(db, session_id, entry, chart.specialty, graded=True,
+-                                result_kwargs=result_kwargs, feedback_items=feedback_items,
+-                                ak_rec=ak_rec)
+-
+-        if keep:
+-            gr2 = (db.query(GradingResult)
+-                   .filter(GradingResult.batch_id == batch_id,
+-                           GradingResult.coder_name == coder_name,
+-                           GradingResult.chart_id == chart_id).first())
+-            if gr2:
+-                gr2.drg_reviewed, gr2.drg_override, gr2.drg_reviewed_by, gr2.drg_reviewed_at = keep
+-        regraded += 1
++        if regrade_practice_chart(db, session_id, chart, ak_rec, ip_cfg, op_cfg, edsp_cfg) is not None:
++            regraded += 1
+ 
+     db.commit()
+     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+@@ -395,3 +357,255 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
+ 
+     db.commit()
+     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
++
++
++# ── One chart, one session ───────────────────────────────────────────────────
++
++def drg_decision_for(db, session_id: int, chart_id: int):
++    """The trainer's recorded DRG call for this chart: "correct", "wrong" or None."""
++    from sqlalchemy import text
++    row = db.execute(text(
++        "SELECT drg_reviewed, drg_override FROM practice_results "
++        "WHERE session_id=:s AND chart_id=:c"
++    ), {"s": session_id, "c": chart_id}).fetchone()
++    if not row or not row[0]:
++        return None
++    return {"Y": "wrong", "N": "correct"}.get((row[1] or "").strip().upper())
++
++
++def regrade_practice_chart(db, session_id: int, chart, ak_rec, ip_cfg, op_cfg, edsp_cfg=None):
++    """
++    Grade one submitted chart again from the coder's saved codes.
++
++    The one place a stored result is recomputed — a key edit, a DRG decision
++    and the one-time re-grade all come through here — so the trainer's DRG
++    decision is applied every time rather than restored afterwards. Returns
++    the result dict, or None when nothing was saved for this chart.
++    """
++    import json
++    from sqlalchemy import text
++    from .practice_sessions import _upsert_practice_result
++
++    draft = db.execute(text("""
++        SELECT pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
++               facility_level, profee_level, query_flag
++        FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
++    """), {"s": session_id, "c": chart.id}).fetchone()
++    if not draft:
++        return None
++
++    def _j(v):
++        return json.loads(v) if isinstance(v, str) else (v or [])
++
++    class _Entry:
++        pass
++    entry = _Entry()
++    entry.chart_id = chart.id
++    entry.pdx_code, entry.pdx_poa = draft[0], draft[1]
++    entry.sdx, entry.pcs, entry.cpt = _j(draft[2]), _j(draft[3]), _j(draft[4])
++    entry.flagged, entry.coder_notes = draft[5], draft[6]
++    entry.facility_level, entry.profee_level = draft[7], draft[8]
++    # _upsert_practice_result writes query_flag. Leaving it off this entry
++    # made every IP/OP/ED key edit with graded work behind it raise
++    # AttributeError, so the edit was refused and nothing was re-graded.
++    entry.query_flag = bool(draft[9])
++
++    sub_data = {
++        "pdx_code": entry.pdx_code or "", "pdx_poa": entry.pdx_poa or "",
++        "sdx": entry.sdx, "pcs": entry.pcs, "cpt": entry.cpt,
++        "facility_level": entry.facility_level or "",
++        "profee_level": entry.profee_level or "",
++    }
++    result_kwargs, feedback_items = _grade_chart_for_sp(
++        chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
++        drg_decision=drg_decision_for(db, session_id, chart.id))
++    _upsert_practice_result(db, session_id, entry, chart.specialty, graded=True,
++                            result_kwargs=result_kwargs, feedback_items=feedback_items,
++                            ak_rec=ak_rec)
++    return result_kwargs
++
++
++def apply_drg_decision(db, session_id: int, chart_id: int, drg_error: bool, reviewer: str) -> dict:
++    """
++    Record the trainer's DRG call and re-score the chart from its sections.
++
++    Both DRG review screens come here, so they cannot disagree. Changing a
++    decision is allowed and logged: re-grading from the sections makes a repeat
++    harmless, where the old path adjusted the stored total each time and a
++    second click compounded (67 -> 80 -> 88).
++    """
++    from datetime import datetime
++    from sqlalchemy import text
++    from models import Chart, AnswerKey, GradingResult, ScoringConfig
++    from services.grading_engine import (
++        cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
++    from services import session_events
++
++    reviewer = (reviewer or "").strip() or "Trainer"
++    sess = db.execute(text(
++        "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"
++    ), {"s": session_id}).fetchone()
++    before = drg_decision_for(db, session_id, chart_id)
++    override = "Y" if drg_error else "N"
++    db.execute(text("""
++        UPDATE practice_results SET drg_reviewed=TRUE, drg_override=:o,
++               drg_reviewed_by=:rb, drg_reviewed_at=CURRENT_TIMESTAMP
++        WHERE session_id=:s AND chart_id=:c
++    """), {"o": override, "rb": reviewer, "s": session_id, "c": chart_id})
++    gr = None
++    if sess:
++        gr = (db.query(GradingResult)
++              .filter(GradingResult.batch_id == sess[0],
++                      GradingResult.coder_name == sess[1],
++                      GradingResult.chart_id == chart_id).first())
++        if gr:
++            gr.drg_reviewed = True
++            gr.drg_override = override
++            gr.drg_reviewed_by = reviewer
++            gr.drg_reviewed_at = datetime.utcnow()
++
++    def _cfg(kind, default):
++        row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
++        return cfg_from_db(row) if row else default
++
++    chart = db.query(Chart).filter(Chart.id == chart_id).first()
++    ak_rec = db.query(AnswerKey).filter(AnswerKey.chart_id == chart_id).first()
++    res = None
++    if chart and ak_rec:
++        res = regrade_practice_chart(db, session_id, chart, ak_rec,
++                                     _cfg("IP", DEFAULT_IP_CFG), _cfg("OP", DEFAULT_OP_CFG),
++                                     _cfg("EDSP", DEFAULT_EDSP_CFG))
++
++    if res is None and gr is not None:
++        # Nothing saved to re-grade from (a result that predates in-browser
++        # practice): its section points are already on the 100-point scale,
++        # so DRG is added to them as it always was.
++        from services.grading_engine import finalize_ip_score
++        from models import PassFail
++        ip_cfg = _cfg("IP", DEFAULT_IP_CFG)
++        total, pf, drg_score = finalize_ip_score(
++            gr.pdx_score or 0, gr.sdx_score or 0, gr.pcs_score or 0, drg_error,
++            drg_weight=ip_cfg.drg_weight, pass_threshold=ip_cfg.pass_threshold)
++        gr.total_score, gr.pass_fail, gr.drg_score = total, PassFail(pf), drg_score
++        db.execute(text("UPDATE practice_results SET total_score=:t, pass_fail=:p "
++                        "WHERE session_id=:s AND chart_id=:c"),
++                   {"t": total, "p": pf, "s": session_id, "c": chart_id})
++
++    after = "wrong" if drg_error else "correct"
++    if sess and sess[0] is not None:
++        num = chart.chart_number if chart else chart_id
++        detail = (f"Chart {num}: DRG {after}" if before is None
++                  else f"Chart {num}: DRG changed from {before} to {after}")
++        session_events.record(db, "practicelab", sess[0], "drg_decision",
++                              actor=reviewer, session_id=session_id,
++                              person=sess[1], details=detail)
++    db.flush()
++    total = res.get("weighted_score") if res else (gr.total_score if gr else None)
++    pf = res.get("pass_fail") if res else (
++        getattr(gr.pass_fail, "value", gr.pass_fail) if gr else None)
++    return {"reviewed": True, "drg_error": drg_error, "changed": before is not None and before != after,
++            "total_score": total, "pass_fail": pf}
++
++
++def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dict:
++    """
++    Re-score every submitted inpatient result on the current scoring rules.
++
++    Run once after the one-scale change, and again whenever the inpatient
++    scoring settings change and old results should follow. Closed batches are
++    left alone unless include_closed. With apply=False nothing is written:
++    the same work runs and is rolled back, so the preview and the real run
++    cannot disagree.
++
++    Summarised per batch, not per person — a batch of hundreds would otherwise
++    return hundreds of rows to a screen that only needs the totals.
++    """
++    from sqlalchemy import text
++    from models import Chart, AnswerKey, Batch, BatchStatus, ScoringConfig
++    from services.grading_engine import (
++        cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
++
++    def _cfg(kind, default):
++        row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
++        return cfg_from_db(row) if row else default
++    ip_cfg = _cfg("IP", DEFAULT_IP_CFG)
++    op_cfg, edsp_cfg = _cfg("OP", DEFAULT_OP_CFG), _cfg("EDSP", DEFAULT_EDSP_CFG)
++
++    # practice_results.specialty holds the enum VALUE ("IP-DRG"); charts hold
++    # the enum NAME, so a raw comparison against charts matches nothing.
++    ip_values = sorted(s.value for s in IP_SPECIALTIES)
++    params = {f"sp{i}": v for i, v in enumerate(ip_values)}
++    rows = db.execute(text(
++        "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id "
++        "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "
++        "WHERE ps.status = 'submitted' AND pr.specialty IN ("
++        + ", ".join(f":{k}" for k in params) + ")"
++    ), params).fetchall()
++
++    batch_ids = {r[3] for r in rows if r[3] is not None}
++    batches = {b.id: b for b in db.query(Batch).filter(Batch.id.in_(batch_ids or {0})).all()}
++    chart_ids = {r[1] for r in rows}
++    charts = {c.id: c for c in db.query(Chart).filter(Chart.id.in_(chart_ids or {0})).all()}
++    keys = {k.chart_id: k for k in db.query(AnswerKey).filter(AnswerKey.chart_id.in_(chart_ids or {0})).all()}
++
++    per_batch: dict = {}
++    skipped_closed = 0
++    for session_id, chart_id, before, batch_id in rows:
++        b = batches.get(batch_id)
++        closed = bool(b and b.status == BatchStatus.CLOSED)
++        if closed and not include_closed:
++            skipped_closed += 1
++            continue
++        chart, key = charts.get(chart_id), keys.get(chart_id)
++        if not chart or not key:
++            continue
++        res = regrade_practice_chart(db, session_id, chart, key, ip_cfg, op_cfg, edsp_cfg)
++        if res is None:
++            continue
++        _tally(per_batch, batch_id, b, closed, before, res.get("weighted_score"))
++
++    return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
++
++
++def _tally(per_batch: dict, batch_id, b, closed: bool, before, after) -> None:
++    d = per_batch.setdefault(batch_id, {
++        "batch_id": batch_id, "batch_name": b.name if b else None, "closed": closed,
++        "results": 0, "changed": 0, "now_pending": 0,
++        "_before": [], "_after": []})
++    d["results"] += 1
++    if after != before:
++        d["changed"] += 1
++    if after is None:
++        d["now_pending"] += 1
++    if before is not None:
++        d["_before"].append(before)
++    if after is not None:
++        d["_after"].append(after)
++
++
++def _rescore_report(db, per_batch: dict, include_closed: bool, apply: bool,
++                    skipped_closed: int) -> dict:
++    """Per-batch summary of a rules re-score; commits only when applying."""
++    def _avg(xs):
++        return round(sum(xs) / len(xs), 1) if xs else None
++
++    out = []
++    for d in per_batch.values():
++        d["avg_before"] = _avg(d.pop("_before"))
++        d["avg_after"] = _avg(d.pop("_after"))
++        out.append(d)
++    out.sort(key=lambda d: (d["batch_name"] or ""))
++
++    if apply:
++        db.commit()
++    else:
++        db.rollback()
++    return {
++        "applied": apply,
++        "include_closed": include_closed,
++        "results": sum(d["results"] for d in out),
++        "changed": sum(d["changed"] for d in out),
++        "now_pending": sum(d["now_pending"] for d in out),
++        "skipped_closed": skipped_closed,
++        "batches": out,
++    }
+diff --git a/backend/routers/practicelab_pkg/config.py b/backend/routers/practicelab_pkg/config.py
+index b24e2f3..cf7635d 100644
+--- a/backend/routers/practicelab_pkg/config.py
++++ b/backend/routers/practicelab_pkg/config.py
+@@ -59,6 +59,10 @@ def parse_coder_list_upload(file: UploadFile = File(...)):
+ 
+ # ── Scoring config ────────────────────────────────────────────────────────────
+ 
++def _or(value, default):
++    return default if value is None else value
++
++
+ def _get_or_default(db: Session, specialty_type: str):
+     return db.query(ScoringConfig).filter(ScoringConfig.specialty_type == specialty_type).first()
+ 
+@@ -99,6 +103,10 @@ def get_scoring_configs(db: Session = Depends(get_db)):
+             "pass_threshold": row.pass_threshold,
+             "drg_triggers": getattr(row, "drg_triggers", None) or [],
+             "overcoding_penalty": row.overcoding_penalty,
++            "extra_code_points": _or(getattr(row, "extra_code_points", None),
++                                     DEFAULT_IP_CFG.extra_code_points) if stype == "IP" else None,
++            "extra_code_cap": _or(getattr(row, "extra_code_cap", None),
++                                  DEFAULT_IP_CFG.extra_code_cap) if stype == "IP" else None,
+             "weighted_enabled": getattr(row, "weighted_enabled", True),
+             "dpo_enabled": bool(getattr(row, "dpo_enabled", True)),
+             "dpo_pass_threshold": getattr(row, "dpo_pass_threshold", 80.0),
+@@ -122,6 +130,10 @@ class ScoringConfigUpdate(BaseModel):
+     pass_threshold: int
+     drg_triggers: list[str] = []
+     overcoding_penalty: bool = True
++    # Inpatient: points off per extra code, and the most one section can lose.
++    # Omitted = keep what is stored. 0 = no deduction.
++    extra_code_points: Optional[float] = None
++    extra_code_cap: Optional[float] = None
+     weighted_enabled: bool = True
+     dpo_enabled: bool = True
+     dpo_pass_threshold: float = 80.0
+@@ -165,6 +177,15 @@ def update_scoring_config(payload: ScoringConfigUpdate, db: Session = Depends(ge
+     row.pass_threshold = payload.pass_threshold
+     row.drg_triggers = payload.drg_triggers
+     row.overcoding_penalty = payload.overcoding_penalty
++    if stype == "IP":
++        for name, top in (("extra_code_points", 20), ("extra_code_cap", 100)):
++            v = getattr(payload, name)
++            if v is None:
++                continue
++            if v < 0 or v > top:
++                raise HTTPException(status_code=400,
++                                    detail=f"{name.replace('_', ' ')} must be between 0 and {top}")
++            setattr(row, name, float(v))
+     if not payload.weighted_enabled and not payload.dpo_enabled:
+         raise HTTPException(status_code=400, detail="At least one scoring method must be enabled")
+     row.weighted_enabled = payload.weighted_enabled
+@@ -175,6 +196,39 @@ def update_scoring_config(payload: ScoringConfigUpdate, db: Session = Depends(ge
+     return {"message": f"{stype} scoring config updated"}
+ 
+ 
++class IPRescorePayload(BaseModel):
++    include_closed: bool = False
++    apply: bool = False
++    passphrase: str = ""
++    updated_by: str = ""
++
++
++@router.post("/config/scoring/rescore-ip")
++def rescore_inpatient_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
++    """
++    Preview (apply=false) or apply the current inpatient scoring rules to
++    results already stored. Applying moves scores people may have seen, so it
++    takes the passphrase; the preview does not, and writes nothing.
++    """
++    from .chart_grading import regrade_all_ip
++    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
++        raise HTTPException(status_code=403, detail="Invalid passphrase")
++    report = regrade_all_ip(db, include_closed=payload.include_closed, apply=payload.apply)
++    if payload.apply:
++        # Logged on each batch it touched, where that batch's access
++        # activity list shows it beside every other trainer action.
++        from services import session_events
++        for b in report["batches"]:
++            if b["changed"]:
++                session_events.record(
++                    db, "practicelab", b["batch_id"], "rescore",
++                    actor=payload.updated_by or "Trainer",
++                    details=f"Re-scored on current inpatient rules: {b['changed']} of "
++                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
++        db.commit()
++    return report
++
++
+ # ── Answer keys ───────────────────────────────────────────────────────────────
+ 
+ @router.get("/answer-key/template")
+diff --git a/backend/routers/practicelab_pkg/grading.py b/backend/routers/practicelab_pkg/grading.py
+index 6923af4..db5e8d4 100644
+--- a/backend/routers/practicelab_pkg/grading.py
++++ b/backend/routers/practicelab_pkg/grading.py
+@@ -53,11 +53,26 @@ def coder_verdict(charts_passed: int, charts_scored: int) -> str:
+ 
+ @router.get("/batches/{batch_id}/drg-review")
+ def get_drg_review(batch_id: int, db: Session = Depends(get_db)):
++    from models import AnswerKey
++    from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, ip_effective_weights
+     results = (db.query(GradingResult)
+                .filter(GradingResult.batch_id == batch_id,
+                        GradingResult.drg_flag == True,
+                        GradingResult.drg_reviewed == False)
+                .join(Chart).all())
++    ip_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
++    ip_cfg = cfg_from_db(ip_row) if ip_row else DEFAULT_IP_CFG
++    keys = {k.chart_id: k for k in db.query(AnswerKey).filter(
++        AnswerKey.chart_id.in_({r.chart_id for r in results} or {0})).all()}
++
++    def _drg_points(chart_id):
++        # What the DRG is worth on THIS chart: more than the configured weight
++        # when the key has no secondaries or no procedures.
++        k = keys.get(chart_id)
++        has = lambda rows: any((x or {}).get("code") for x in (rows or []))
++        eff = ip_effective_weights(ip_cfg, has(k.sdx) if k else True, has(k.pcs) if k else True)
++        return int(round(eff["drg"]))
++
+     return [
+         {
+             "result_id": r.id,
+@@ -68,6 +83,7 @@ def get_drg_review(batch_id: int, db: Session = Depends(get_db)):
+             "sdx_score": r.sdx_score,
+             "pcs_score": r.pcs_score,
+             "drg_flag": r.drg_flag,
++            "drg_points": _drg_points(r.chart_id),
+             "feedback": [
+                 {"section": f.section.value, "issue_type": f.issue_type.value,
+                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
+@@ -85,58 +101,47 @@ class DRGDecision(BaseModel):
+ 
+ @router.post("/results/{result_id}/drg-decision")
+ def submit_drg_decision(result_id: int, payload: DRGDecision, db: Session = Depends(get_db)):
++    """
++    The trainer's answer to "Is the coder's DRG correct?" from the DRG Review tab.
++
++    Same path as the batch screen's review card (apply_drg_decision), so the two
++    cannot disagree. A decision can be changed while the batch is open; each
++    one is logged.
++    """
++    from .chart_grading import apply_drg_decision
+     gr = db.query(GradingResult).filter(GradingResult.id == result_id).first()
+     if not gr:
+         raise HTTPException(status_code=404, detail="Result not found")
+     if not gr.drg_flag:
+         raise HTTPException(status_code=400, detail="This result is not a DRG-flagged case — decision not permitted")
+-    if gr.drg_reviewed:
+-        raise HTTPException(status_code=409, detail="DRG decision already recorded for this result — cannot overwrite")
+     batch = db.query(Batch).filter(Batch.id == gr.batch_id).first()
+     if batch and batch.status == BatchStatus.CLOSED:
+         raise HTTPException(status_code=409, detail="Cannot modify results — batch is closed")
+ 
+-    gr.drg_override = "Y" if payload.drg_error else "N"
+-    gr.drg_reviewed = True
+-    gr.drg_reviewed_by = payload.reviewer
+-    gr.drg_reviewed_at = datetime.utcnow()
+-
+-    ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+-    drg_weight = (ip_cfg_row.drg_weight or 40) if ip_cfg_row else 40
+-    pass_threshold = (ip_cfg_row.pass_threshold or 80) if ip_cfg_row else 80
+-    total, pass_fail, drg_score = finalize_ip_score(
+-        gr.pdx_score, gr.sdx_score, gr.pcs_score or 0, payload.drg_error,
+-        drg_weight=drg_weight, pass_threshold=pass_threshold,
+-    )
+-    gr.drg_score = drg_score
+-    gr.total_score = total
+-    gr.pass_fail = pass_fail
+-
+-    # Coder-facing released results read practice_results, while trainer
+-    # reports read grading_results. Keep them in lockstep so a DRG decision
+-    # cannot show one score to the coder and a different score in reports.
+-    db.execute(text("""
+-        UPDATE practice_results
+-        SET drg_reviewed=TRUE,
+-            drg_override=:override,
+-            drg_reviewed_by=:reviewer,
+-            drg_reviewed_at=CURRENT_TIMESTAMP,
+-            total_score=:total,
+-            pass_fail=:pass_fail
+-        WHERE chart_id=:chart_id
+-          AND session_id IN (
+-            SELECT id FROM practice_sessions
+-            WHERE batch_id=:batch_id AND coder_name=:coder_name
+-          )
+-    """), {
+-        "override": gr.drg_override,
+-        "reviewer": payload.reviewer,
+-        "total": total,
+-        "pass_fail": pass_fail,
+-        "chart_id": gr.chart_id,
+-        "batch_id": gr.batch_id,
+-        "coder_name": gr.coder_name,
+-    })
++    sess = db.execute(text(
++        "SELECT ps.id FROM practice_sessions ps JOIN practice_results pr ON pr.session_id = ps.id "
++        "WHERE ps.batch_id=:b AND ps.coder_name=:n AND pr.chart_id=:c ORDER BY ps.id DESC LIMIT 1"
++    ), {"b": gr.batch_id, "n": gr.coder_name, "c": gr.chart_id}).fetchone()
++    if sess:
++        out = apply_drg_decision(db, sess[0], gr.chart_id, payload.drg_error, payload.reviewer)
++        total, pass_fail = out["total_score"], out["pass_fail"]
++    else:
++        # A result with no practice session behind it (historical import):
++        # its section points are already on the 100-point scale.
++        gr.drg_override = "Y" if payload.drg_error else "N"
++        gr.drg_reviewed = True
++        gr.drg_reviewed_by = payload.reviewer
++        gr.drg_reviewed_at = datetime.utcnow()
++        ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
++        drg_weight = (ip_cfg_row.drg_weight or 40) if ip_cfg_row else 40
++        pass_threshold = (ip_cfg_row.pass_threshold or 80) if ip_cfg_row else 80
++        total, pass_fail, drg_score = finalize_ip_score(
++            gr.pdx_score or 0, gr.sdx_score or 0, gr.pcs_score or 0, payload.drg_error,
++            drg_weight=drg_weight, pass_threshold=pass_threshold,
++        )
++        gr.drg_score = drg_score
++        gr.total_score = total
++        gr.pass_fail = PassFail(pass_fail)
+     db.commit()
+ 
+     pending = (db.query(GradingResult)
+@@ -144,7 +149,6 @@ def submit_drg_decision(result_id: int, payload: DRGDecision, db: Session = Depe
+                        GradingResult.drg_flag == True,
+                        GradingResult.drg_reviewed == False)
+                .count())
+-    db.commit()
+     return {"result_id": result_id, "total_score": total, "pass_fail": pass_fail, "pending_drg": pending}
+ 
+ 
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 5149f50..4977777 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -20,7 +20,7 @@ from models import (
+     GradingFeedback, ScoringConfig, Specialty, PassFail,
+ )
+ from services.grading_engine import (
+-    grade_ip, grade_op, finalize_ip_score, cfg_from_db,
++    grade_ip, grade_op, cfg_from_db,
+     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
+     DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units,
+ )
+@@ -28,7 +28,7 @@ from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normal
+ from services import session_claim, session_events
+ from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
+ from .em_grading import _is_em
+-from .chart_grading import _grade_chart_for_sp
++from .chart_grading import _grade_chart_for_sp, drg_decision_for, apply_drg_decision
+ 
+ router = APIRouter()
+ 
+@@ -757,7 +757,8 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+                 "profee_level": entry.profee_level or "",
+             }
+             result_kwargs, feedback_items = _grade_chart_for_sp(
+-                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
++                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
++                drg_decision=drg_decision_for(db, session_id, entry.chart_id))
+             _upsert_practice_result(db, session_id, entry, specialty, graded=True,
+                                     result_kwargs=result_kwargs, feedback_items=feedback_items,
+                                     ak_rec=ak_rec)
+@@ -856,7 +857,7 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
+     row.total_score = r.get("weighted_score")
+     row.pass_fail = pass_fail
+     row.drg_flag = bool(r.get("drg_flag", False))
+-    for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score",
++    for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score", "drg_score",
+               "dpo_dx_accuracy", "dpo_poa_accuracy", "dpo_proc_accuracy",
+               "dpo_overall_accuracy", "dpo_dx_correct", "dpo_dx_total",
+               "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total"):
+@@ -1006,7 +1007,8 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
+                pr.drg_reviewed, pr.drg_override,
+                pr.query_flag, pr.query_reviewed, pr.query_verdict,
+                pr.query_trainer_note, pr.query_reviewed_by, pr.query_reviewed_at,
+-               pcd.em_data, pcd.sdx, pcd.pcs, pcd.cpt, pcd.pdx_poa
++               pcd.em_data, pcd.sdx, pcd.pcs, pcd.cpt, pcd.pdx_poa,
++               pr.drg_reviewed_by
+         FROM practice_results pr
+         JOIN charts c ON c.id = pr.chart_id
+         LEFT JOIN practice_chart_drafts pcd
+@@ -1041,6 +1043,10 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
+             "ed_rationale_tier": r[29], "ed_trainer_note": r[30],
+             "drg_reviewed": bool(r[31]) if r[31] is not None else False,
+             "drg_override": r[32],
++            # Pending: the triggers flagged the chart and no trainer has
++            # decided the DRG, so it has no score yet.
++            "drg_pending": bool(r[6]) and not r[31] and r[4] is None,
++            "drg_reviewed_by": r[44] if for_trainer else None,
+             "query_flag": bool(r[33]) if r[33] is not None else False,
+             "query_reviewed": bool(r[34]) if r[34] is not None else False,
+             "query_verdict": r[35], "query_trainer_note": r[36],
+@@ -1069,7 +1075,9 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
+         res["pcs_submitted"] = pick(res["pcs_submitted"], r[41])
+         res["cpt_submitted"] = pick(res["cpt_submitted"], r[42])
+         res["pdx_poa_submitted"] = r[43] or ""
+-        if k is not None and res["total_score"] is not None:
++        # Graded = a total exists, OR the chart is waiting on a DRG decision
++        # (it has no total until then, and still has its key).
++        if k is not None and (res["total_score"] is not None or res.get("drg_pending")):
+             res["sdx_answer_key"] = pick(res["sdx_answer_key"], k.sdx)
+             res["pcs_answer_key"] = pick(res["pcs_answer_key"], k.pcs)
+             res["cpt_answer_key"] = pick(res["cpt_answer_key"], k.cpt)
+@@ -1533,21 +1541,22 @@ def drg_review_practice_chart(
+     payload: DRGReviewPayload, db: Session = Depends(get_db)
+ ):
+     """
+-    Trainer marks DRG as error (Yes) or correct (No).
+-    Yes → DRG component = 0, recalculate total.
+-    No  → DRG component = full drg_weight, recalculate total.
+-    Mirrors VBA: drgScore = IIf(drgError, 0, WT_DRG)
++    The trainer's answer to "Is the coder's DRG correct?".
++
++    drg_error=False -> DRG correct, it earns its weight; True -> DRG wrong, 0.
++    The chart is re-scored from its sections (chart_grading.apply_drg_decision),
++    the same path the Grading tab's DRG Review uses, so a repeat or a changed
++    decision lands on the same number rather than compounding.
+     """
+     from sqlalchemy import text
+ 
+-    result = db.execute(text(
+-        "SELECT total_score, pass_fail, specialty, "
+-        "pdx_submitted, sdx_submitted, pcs_submitted, cpt_submitted, "
+-        "pdx_answer_key, sdx_answer_key, pcs_answer_key, cpt_answer_key "
+-        "FROM practice_results WHERE session_id=:s AND chart_id=:c"
++    exists = db.execute(text(
++        "SELECT drg_flag FROM practice_results WHERE session_id=:s AND chart_id=:c"
+     ), {"s": session_id, "c": chart_id}).fetchone()
+-    if not result:
++    if not exists:
+         raise HTTPException(status_code=404, detail="Result not found")
++    if not exists[0]:
++        raise HTTPException(status_code=400, detail="This chart was not flagged for DRG review")
+ 
+     _sess_batch = db.execute(text(
+         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"
+@@ -1555,54 +1564,9 @@ def drg_review_practice_chart(
+     if _sess_batch:
+         assert_batch_open(db, _sess_batch[0], "record a DRG decision")
+ 
+-    specialty_str = result[2]
+-    ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+-    ip_cfg = cfg_from_db(ip_cfg_row) if ip_cfg_row else DEFAULT_IP_CFG
+-
+-    # DRG score is either 0 (error) or the full drg_weight (correct).
+-    drg_score = 0 if payload.drg_error else ip_cfg.drg_weight
+-    existing_total = result[0] or 0
+-
+-    # The stored value is a PERCENTAGE of the non-DRG components only —
+-    # _grade_chart_for_sp divides by (pdx + sdx + pcs), not by 100. Adding raw
+-    # DRG points straight onto that percentage inflated the result: 50% + 40
+-    # came out as 90 when the true weighted score is (30 + 40) = 70.
+-    # Convert the percentage back to raw points before adding DRG.
+-    non_drg_weight = ip_cfg.pdx_weight + ip_cfg.sdx_weight + ip_cfg.pcs_weight
+-    non_drg_raw = existing_total / 100.0 * non_drg_weight
+-    new_total = int(round(min(100.0, non_drg_raw + drg_score)))
+-    new_pf = "PASS" if new_total >= ip_cfg.pass_threshold else "FAIL"
+-
+-    db.execute(text("""
+-        UPDATE practice_results SET
+-          drg_reviewed=TRUE, drg_reviewed_by=:rb,
+-          drg_override=:override,
+-          drg_reviewed_at=CURRENT_TIMESTAMP,
+-          total_score=:tot, pass_fail=:pf
+-        WHERE session_id=:s AND chart_id=:c
+-    """), {
+-        "rb": payload.reviewed_by,
+-        "override": "Y" if payload.drg_error else "N",
+-        "tot": new_total,
+-        "pf": new_pf, "s": session_id, "c": chart_id,
+-    })
+-
+-    if _sess_batch:
+-        gr = (db.query(GradingResult)
+-              .filter(GradingResult.batch_id == _sess_batch[0],
+-                      GradingResult.coder_name == _sess_batch[1],
+-                      GradingResult.chart_id == chart_id)
+-              .first())
+-        if gr:
+-            gr.drg_reviewed = True
+-            gr.drg_override = "Y" if payload.drg_error else "N"
+-            gr.drg_reviewed_by = payload.reviewed_by
+-            gr.drg_reviewed_at = datetime.utcnow()
+-            gr.drg_score = drg_score
+-            gr.total_score = new_total
+-            gr.pass_fail = PassFail(new_pf)
++    out = apply_drg_decision(db, session_id, chart_id, payload.drg_error, payload.reviewed_by)
+     db.commit()
+-    return {"reviewed": True, "drg_error": payload.drg_error, "total_score": new_total, "pass_fail": new_pf}
++    return out
+ 
+ 
+ # ── Trainer-facing: physician query review ───────────────────────────────────
+@@ -1745,7 +1709,8 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
+             result_kwargs, feedback_items = graded
+         else:
+             result_kwargs, feedback_items = _grade_chart_for_sp(
+-                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
++                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
++                drg_decision=drg_decision_for(db, session_id, chart_id))
+         _upsert_practice_result(db, session_id, entry, specialty, graded=True,
+                                 result_kwargs=result_kwargs, feedback_items=feedback_items,
+                                 ak_rec=ak_rec)
+diff --git a/backend/services/audit_observations.py b/backend/services/audit_observations.py
+index 31359c3..6b4a628 100644
+--- a/backend/services/audit_observations.py
++++ b/backend/services/audit_observations.py
+@@ -206,7 +206,7 @@ def load_observations_bulk(db, chart_ids, keys) -> dict:
+             FROM practice_results pr
+             LEFT JOIN practice_chart_drafts d
+               ON d.session_id = pr.session_id AND d.chart_id = pr.chart_id
+-            WHERE pr.chart_id IN (%s) AND pr.total_score IS NOT NULL
++            WHERE pr.chart_id IN (%s) AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
+         """ % placeholders), params).fetchall()
+         for r in rows:
+             grouped[r[0]].append(_submission(r[1:]))
+@@ -233,7 +233,7 @@ def load_observations(db, chart_id: int, key,
+         FROM practice_results pr
+         LEFT JOIN practice_chart_drafts d
+           ON d.session_id = pr.session_id AND d.chart_id = pr.chart_id
+-        WHERE pr.chart_id = :c AND pr.total_score IS NOT NULL
++        WHERE pr.chart_id = :c AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
+     """), {"c": chart_id}).fetchall()
+ 
+     return observations_for_chart([_submission(r) for r in rows], key)
+diff --git a/backend/services/grading_engine.py b/backend/services/grading_engine.py
+index c498d4d..9878979 100644
+--- a/backend/services/grading_engine.py
++++ b/backend/services/grading_engine.py
+@@ -6,6 +6,7 @@ Weights and thresholds are passed in via ScoringCfg dataclass so the
+ admin can change them without touching code. Defaults match the original
+ VBA constants exactly.
+ """
++import math
+ import re
+ from dataclasses import dataclass, field
+ from typing import Optional
+@@ -34,6 +35,13 @@ class IPScoringCfg:
+         "pdx_mismatch", "ccmcc_missing", "pcs_undercoded",
+         "pcs_overcoded", "spurious_pcs",
+     ])
++    # Extra codes (submitted beyond the key's count) cost a fixed number of
++    # points each, capped per section — NOT a key code's share of the section,
++    # which made one extra on a one-code section wipe all of it. 0 points (or
++    # a 0 cap) means extra codes cost nothing. Applied only while
++    # overcoding_penalty is on.
++    extra_code_points: float = 1.0
++    extra_code_cap: float = 2.0
+ 
+ 
+ @dataclass
+@@ -133,11 +141,28 @@ class FeedbackRow:
+ 
+ @dataclass
+ class IPGradingResult:
++    # Display points per section, already net of extra-code deductions and
++    # apportioned so that pdx + sdx + pcs + drg equals the final total.
++    # Filled by finalize_ip(); grade_ip() leaves them at the provisional
++    # "DRG correct" values.
+     pdx_score: int = 0
+     sdx_score: int = 0
+     pcs_score: int = 0
+     drg_flag: bool = False
+     feedback: list[FeedbackRow] = field(default_factory=list)
++    # Exact (unrounded) section values. A section the key does not use carries
++    # no weight; its share is redistributed across the sections that apply,
++    # DRG included, so every chart is scored out of the same 100.
++    pdx_exact: float = 0.0
++    sdx_exact: float = 0.0
++    pcs_exact: float = 0.0
++    drg_weight: float = 0.0          # effective DRG weight after redistribution
++    sdx_applies: bool = True
++    pcs_applies: bool = True
++    sdx_extra: int = 0
++    pcs_extra: int = 0
++    sdx_deduction: float = 0.0
++    pcs_deduction: float = 0.0
+ 
+ 
+ @dataclass
+@@ -733,62 +758,178 @@ def _drg_flag(ak: IPAnswerKey, sub: IPSubmission, pdx_ok: bool,
+ 
+ # ── Main grading functions ────────────────────────────────────────────────────
+ 
++def _half_up(x: float) -> int:
++    """Round half away from zero. round() is banker's rounding: 82.5 -> 82."""
++    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
++
++
++def _apportion(values: list, target: int) -> list:
++    """
++    Whole-number parts that add up to `target` (largest remainder).
++
++    Section points are shown beside the total, so rounding each one on its own
++    let 6.67 + 6.67 + 6.67 read as 21 beside a total of 20.
++    """
++    floors = [math.floor(v) for v in values]
++    short = target - sum(floors)
++    if short < 0 or short > len(values):
++        return [_half_up(v) for v in values]
++    order = sorted(range(len(values)), key=lambda i: values[i] - floors[i], reverse=True)
++    for i in order[:short]:
++        floors[i] += 1
++    return [int(v) for v in floors]
++
++
++def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
++    """
++    Section weights for one chart once the sections its key does not use drop
++    out: their weight is shared across the rest in proportion, DRG included,
++    so the chart is still scored out of the configured total (100).
++    """
++    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
++            "pcs": cfg.pcs_weight, "drg": cfg.drg_weight}
++    applies = {"pdx": True, "sdx": sdx_applies, "pcs": pcs_applies, "drg": True}
++    full = float(sum(base.values()))
++    live = float(sum(w for k, w in base.items() if applies[k]))
++    scale = (full / live) if live else 0.0
++    return {k: (base[k] * scale if applies[k] else 0.0) for k in base}
++
++
++def _extra_deduction(extra: int, cfg: IPScoringCfg) -> float:
++    if not cfg.overcoding_penalty or extra <= 0:
++        return 0.0
++    pts = max(0.0, float(cfg.extra_code_points or 0))
++    cap = max(0.0, float(cfg.extra_code_cap or 0))
++    return min(cap, pts * extra)
++
++
+ def grade_ip(ak: IPAnswerKey, sub: IPSubmission,
+              cfg: IPScoringCfg = DEFAULT_IP_CFG) -> IPGradingResult:
++    """
++    Score one inpatient chart out of 100: PDx + SDx + PCS + DRG.
++
++    * A section the key does not use (no secondaries, no procedures) drops out
++      and its weight is shared across the sections that do apply, in
++      proportion to their weights — DRG included.
++    * SDx and PCS earn matched / key codes of their weight. Extra codes no
++      longer cancel matches.
++    * Each extra code beyond the key's count costs cfg.extra_code_points,
++      capped at cfg.extra_code_cap per section — also in a section that does
++      not apply (that is the only way to be wrong there).
++    * DRG earns its full weight unless a trainer decides it is wrong. A chart
++      the DRG triggers flag is pending until that decision; finalize_ip()
++      turns this result into the stored score.
++    """
+     result = IPGradingResult()
+     feedback = []
+     penalty = cfg.overcoding_penalty
+ 
+     # PDx
+-    pdx_ok = (norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code) and
+-               poa_same(ak.pdx_code, sub.pdx_poa, ak.pdx_poa, ak.poa_exempt))
+-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
++    pdx_code_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
++    pdx_ok = (pdx_code_ok and
++              poa_same(ak.pdx_code, sub.pdx_poa, ak.pdx_poa, ak.poa_exempt))
+     if not pdx_ok:
+-        if norm_dx(sub.pdx_code) != norm_dx(ak.pdx_code):
++        if not pdx_code_ok:
+             feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
+         else:
+             feedback.append(FeedbackRow("PDx", "Wrong_POA", ak.pdx_code, sub.pdx_code,
+                                         f"POA: {ak.pdx_poa} vs {sub.pdx_poa}"))
+ 
+-    # SDx
+     ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
+     cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
+-    if ak_sdx_cnt > 0:
++    ak_pcs_cnt = len([p for p in ak.pcs if norm_pcs(p.get("code", ""))])
++    cdr_pcs_cnt = len([p for p in sub.pcs if norm_pcs(p.get("code", ""))])
++    result.sdx_applies = ak_sdx_cnt > 0
++    result.pcs_applies = ak_pcs_cnt > 0
++
++    # Effective weights: drop the sections that do not apply, scale the rest
++    # back up to the configured total.
++    eff = ip_effective_weights(cfg, result.sdx_applies, result.pcs_applies)
++
++    # SDx
++    sdx_matched = 0
++    if result.sdx_applies:
+         sdx_matched, sdx_extra, sdx_fb = _match_sdx_ip(ak.sdx, sub.sdx, penalty, ak.poa_exempt)
+-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
+-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
+         feedback.extend(sdx_fb)
+-    elif cdr_sdx_cnt == 0:
+-        result.sdx_score = cfg.sdx_weight
+-        sdx_matched = sdx_extra = 0
++        result.sdx_extra = sdx_extra
+     else:
+-        result.sdx_score = 0
+-        sdx_matched = sdx_extra = 0
+-        feedback.append(FeedbackRow("SDx", "Over_coded",
+-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
++        result.sdx_extra = cdr_sdx_cnt if penalty else 0
++        if cdr_sdx_cnt:
++            feedback.append(FeedbackRow("SDx", "Over_coded",
++                                        detail=_none_expected_detail(sub.sdx, norm_dx)))
+ 
+     # PCS
+-    ak_pcs_cnt = len([p for p in ak.pcs if norm_pcs(p.get("code", ""))])
+-    cdr_pcs_cnt = len([p for p in sub.pcs if norm_pcs(p.get("code", ""))])
+-    if ak_pcs_cnt > 0:
++    pcs_matched = pcs_extra = 0
++    if result.pcs_applies:
+         pcs_matched, pcs_extra, pcs_fb = _match_pcs(ak.pcs, sub.pcs, penalty)
+-        pcs_per = cfg.pcs_weight / ak_pcs_cnt
+-        result.pcs_score = max(0, round((pcs_matched - pcs_extra) * pcs_per))
+         feedback.extend(pcs_fb)
+-    elif cdr_pcs_cnt == 0:
+-        result.pcs_score = cfg.pcs_weight
+-        pcs_matched = pcs_extra = 0
++        result.pcs_extra = pcs_extra
+     else:
+-        result.pcs_score = 0
+-        pcs_matched = pcs_extra = 0
+-        feedback.append(FeedbackRow("PCS", "Over_coded",
+-                                    detail=_none_expected_detail(sub.pcs, norm_pcs)))
+-
+-    result.drg_flag = _drg_flag(ak, sub, pdx_ok, pcs_matched, pcs_extra, cfg.drg_triggers)
++        result.pcs_extra = cdr_pcs_cnt if penalty else 0
++        if cdr_pcs_cnt:
++            feedback.append(FeedbackRow("PCS", "Over_coded",
++                                        detail=_none_expected_detail(sub.pcs, norm_pcs)))
++
++    result.sdx_deduction = _extra_deduction(result.sdx_extra, cfg)
++    result.pcs_deduction = _extra_deduction(result.pcs_extra, cfg)
++
++    result.pdx_exact = eff["pdx"] if pdx_ok else 0.0
++    result.sdx_exact = ((sdx_matched / ak_sdx_cnt) * eff["sdx"] if result.sdx_applies else 0.0) \
++        - result.sdx_deduction
++    result.pcs_exact = ((pcs_matched / ak_pcs_cnt) * eff["pcs"] if result.pcs_applies else 0.0) \
++        - result.pcs_deduction
++    result.drg_weight = eff["drg"]
++
++    # A PDx POA-only mismatch does not move the DRG, so only the CODE is
++    # tested by the pdx_mismatch trigger.
++    result.drg_flag = _drg_flag(ak, sub, pdx_code_ok, pcs_matched, pcs_extra, cfg.drg_triggers)
+     result.feedback = feedback
++
++    provisional = finalize_ip(result, drg_decision="correct", pass_threshold=cfg.pass_threshold)
++    result.pdx_score = provisional["pdx_score"]
++    result.sdx_score = provisional["sdx_score"]
++    result.pcs_score = provisional["pcs_score"]
+     return result
+ 
+ 
++def finalize_ip(res: IPGradingResult, drg_decision: Optional[str] = None,
++                pass_threshold: int = 80) -> dict:
++    """
++    The stored score for one inpatient chart, given the trainer's DRG decision.
++
++    drg_decision: "correct", "wrong", or None (no decision recorded).
++      * Not flagged          -> DRG earns its weight; a decision is not needed.
++      * Flagged, no decision -> pending: total and pass/fail are None, so the
++                                chart stays out of averages and pass rates.
++      * Flagged, decided     -> DRG earns its weight or 0.
++
++    Idempotent: computed from the graded sections every time, never by
++    adjusting a total that was already stored.
++    """
++    if drg_decision not in ("correct", "wrong"):
++        drg_decision = None
++    pending = bool(res.drg_flag) and drg_decision is None
++    if res.drg_flag and drg_decision == "wrong":
++        drg_exact = 0.0
++    else:
++        drg_exact = res.drg_weight
++    parts = [res.pdx_exact, res.sdx_exact, res.pcs_exact, drg_exact]
++    total = max(0, _half_up(sum(parts)))
++    pdx, sdx, pcs, drg = _apportion(parts, total) if sum(parts) >= 0 else \
++        [_half_up(v) for v in parts]
++    out = {
++        "pdx_score": pdx, "sdx_score": sdx, "pcs_score": pcs,
++        "drg_score": None if pending else drg,
++        "drg_pending": pending,
++        "total_score": None if pending else total,
++        "pass_fail": None if pending else ("PASS" if total >= pass_threshold else "FAIL"),
++        "drg_weight": _half_up(res.drg_weight),
++        "sdx_deduction": res.sdx_deduction, "pcs_deduction": res.pcs_deduction,
++        "sdx_applies": res.sdx_applies, "pcs_applies": res.pcs_applies,
++    }
++    return out
++
++
+ def grade_op(ak: OPAnswerKey, sub: OPSubmission,
+              cfg: OPScoringCfg = DEFAULT_OP_CFG,
+              check_pointers: bool = False) -> OPGradingResult:
+@@ -842,7 +983,12 @@ def grade_op(ak: OPAnswerKey, sub: OPSubmission,
+ 
+ def finalize_ip_score(pdx_score: int, sdx_score: int, pcs_score: int,
+                        drg_error: bool, drg_weight: int = 40,
+-                       pass_threshold: int = 80) -> tuple[int, str, int]:
++                       pass_threshold: int = 80) -> tuple:
++    """Add DRG to section points already on the 100-point scale.
++
++    Kept for results graded before the one-scale model (no submission left
++    to re-grade from). Everything graded now goes through finalize_ip().
++    """
+     drg_score = 0 if drg_error else drg_weight
+     total = pdx_score + sdx_score + pcs_score + drg_score
+     pass_fail = "PASS" if total >= pass_threshold else "FAIL"
+@@ -1072,6 +1218,8 @@ def cfg_from_db(db_row) -> "IPScoringCfg | OPScoringCfg | EDSinglePathCfg":
+             pass_threshold=db_row.pass_threshold,
+             overcoding_penalty=db_row.overcoding_penalty,
+             drg_triggers=db_row.drg_triggers or [],
++            extra_code_points=float(_value("extra_code_points", 1)),
++            extra_code_cap=float(_value("extra_code_cap", 2)),
+         )
+     if db_row.specialty_type == "EDSP":
+         return EDSinglePathCfg(
+diff --git a/backend/tests/test_grading_engine.py b/backend/tests/test_grading_engine.py
+index 0680360..58f8246 100644
+--- a/backend/tests/test_grading_engine.py
++++ b/backend/tests/test_grading_engine.py
+@@ -364,7 +364,8 @@ class TestEdgeCases:
+         ak = IPAnswerKey(pdx_code="J18.9", pdx_poa="Y", sdx=[], pcs=[])
+         sub = IPSubmission(pdx_code=" J18.9 ", pdx_poa="Y", sdx=[], pcs=[])
+         result = grade_ip(ak, sub)
+-        assert result.pdx_score == IPScoringCfg().pdx_weight
++        # Only PDx and DRG apply on this key, so PDx carries 20/60 of 100.
++        assert result.pdx_exact == pytest.approx(100 * 20 / 60)
+ 
+     def test_grade_ip_does_not_raise_on_empty_ak(self):
+         ak = IPAnswerKey(pdx_code="", pdx_poa="", sdx=[], pcs=[])
+diff --git a/backend/tests/test_ip_drg_scoring.py b/backend/tests/test_ip_drg_scoring.py
+new file mode 100644
+index 0000000..733fbc8
+--- /dev/null
++++ b/backend/tests/test_ip_drg_scoring.py
+@@ -0,0 +1,263 @@
++"""
++Inpatient (IP-DRG) scoring on one scale (2026-12).
++
++The defect: an unflagged chart stored its codes stretched to 100 with DRG left
++out, while a reviewed chart stored codes + DRG. Two scales side by side ranked
++a coder whose DRG was judged WRONG (missed CC, confirmed "correct": 90) above
++one whose DRG was right (missed a minor secondary: 83).
++
++Each rule below is one test, anchored on the number the rule produces.
++"""
++from dataclasses import replace
++
++import pytest
++from sqlalchemy import text
++
++from conftest import make_chart
++from models import AnswerKey, GradingResult, ScoringConfig, Specialty
++from services.grading_engine import (
++    IPAnswerKey, IPSubmission, IPScoringCfg, grade_ip, finalize_ip,
++)
++from test_practice_submission_phase3a import _coder_session
++
++KEY = IPAnswerKey(
++    pdx_code="J18.9", pdx_poa="Y",
++    sdx=[{"code": "I10", "poa": "Y", "ccmcc": "CC"}, {"code": "E78.5", "poa": "Y"}],
++    pcs=[{"code": "0DTJ4ZZ"}],
++)
++NO_PCS = replace(KEY, pcs=[])
++SDX = [{"code": "I10", "poa": "Y"}, {"code": "E78.5", "poa": "Y"}]
++
++
++def _sub(**o):
++    base = dict(pdx_code="J18.9", pdx_poa="Y", sdx=list(SDX), pcs=[{"code": "0DTJ4ZZ"}])
++    base.update(o)
++    return IPSubmission(**base)
++
++
++def _total(ak, sub, decision="correct", cfg=None):
++    cfg = cfg or IPScoringCfg()
++    return finalize_ip(grade_ip(ak, sub, cfg), decision, cfg.pass_threshold)["total_score"]
++
++
++# ── One scale ─────────────────────────────────────────────────────────────────
++
++def test_an_unflagged_chart_earns_the_drg_points():
++    # Missed a non-CC secondary: 20 + 10 + 20 + 40. Was stored as 83 (codes
++    # stretched to 100) — below a DRG-wrong chart confirmed correct.
++    res = grade_ip(KEY, _sub(sdx=[{"code": "I10", "poa": "Y"}]))
++    assert res.drg_flag is False
++    assert finalize_ip(res, None)["total_score"] == 90
++
++
++def test_drg_right_never_ranks_below_drg_wrong():
++    right = _total(KEY, _sub(sdx=[{"code": "I10", "poa": "Y"}]))           # minor SDx missed
++    wrong = _total(KEY, _sub(sdx=[{"code": "E78.5", "poa": "Y"}]), "wrong")  # CC missed, DRG wrong
++    assert right > wrong
++
++
++def test_a_flagged_chart_is_pending_until_decided():
++    res = grade_ip(KEY, _sub(pdx_code="J15.9"))
++    assert res.drg_flag is True
++    pending = finalize_ip(res, None)
++    assert pending["total_score"] is None and pending["pass_fail"] is None
++    assert pending["drg_pending"] is True
++    assert finalize_ip(res, "correct")["total_score"] == 80
++    assert finalize_ip(res, "wrong")["total_score"] == 40
++
++
++def test_section_points_add_up_to_the_total():
++    # Three key secondaries, one matched: 6.67 would round to 7 on its own.
++    ak = replace(KEY, sdx=SDX + [{"code": "R05.9", "poa": "Y"}])
++    fin = finalize_ip(grade_ip(ak, _sub(sdx=[{"code": "E78.5", "poa": "Y"}])), "correct")
++    assert fin["pdx_score"] + fin["sdx_score"] + fin["pcs_score"] + fin["drg_score"] == fin["total_score"]
++
++
++# ── A section the key does not use ────────────────────────────────────────────
++
++def test_a_section_with_no_key_codes_is_redistributed_including_drg():
++    res = grade_ip(NO_PCS, _sub(pcs=[]))
++    assert res.pcs_applies is False
++    assert res.pdx_exact == pytest.approx(25) and res.drg_weight == pytest.approx(50)
++    assert finalize_ip(res, None)["total_score"] == 100
++
++
++def test_no_pcs_on_the_key_still_scores_a_missed_secondary_out_of_100():
++    # PDx 25 + SDx 12.5 + DRG 50 = 87.5 -> 88. Was 83, with PCS's 20 free.
++    assert _total(NO_PCS, _sub(pcs=[], sdx=[{"code": "I10", "poa": "Y"}])) == 88
++
++
++# ── Extra codes ──────────────────────────────────────────────────────────────
++
++def test_an_extra_code_costs_a_point_not_the_section():
++    # Key has one PCS, coder adds a second: 20 + 20 + (20 - 1) + 40.
++    res = grade_ip(KEY, _sub(pcs=[{"code": "0DTJ4ZZ"}, {"code": "0DTJ0ZZ"}]))
++    assert finalize_ip(res, "correct")["total_score"] == 99
++
++
++def test_extras_are_capped_per_section():
++    five = SDX + [{"code": "R05.9", "poa": "Y"}, {"code": "R50.9", "poa": "Y"},
++                  {"code": "R53.83", "poa": "Y"}]
++    res = grade_ip(KEY, _sub(sdx=five))
++    assert res.sdx_extra == 3 and res.sdx_deduction == 2
++    assert finalize_ip(res, None)["total_score"] == 98
++
++
++def test_an_extra_in_a_section_the_key_does_not_use_costs_a_point():
++    # The user's example: no PCS on the key, coder assigns one -> 99.
++    res = grade_ip(NO_PCS, _sub(pcs=[{"code": "0DTJ4ZZ"}]))
++    assert res.pcs_deduction == 1
++    assert finalize_ip(res, "correct")["total_score"] == 99
++
++
++@pytest.mark.parametrize("cfg", [IPScoringCfg(extra_code_points=0),
++                                 IPScoringCfg(extra_code_cap=0),
++                                 IPScoringCfg(overcoding_penalty=False)],
++                         ids=["zero points", "zero cap", "penalty off"])
++def test_extra_codes_can_cost_nothing(cfg):
++    res = grade_ip(KEY, _sub(sdx=SDX + [{"code": "R05.9", "poa": "Y"}]), cfg)
++    assert finalize_ip(res, None)["total_score"] == 100
++
++
++def test_the_deduction_follows_the_settings():
++    cfg = IPScoringCfg(extra_code_points=2, extra_code_cap=5)
++    four = SDX + [{"code": c, "poa": "Y"} for c in ("R05.9", "R50.9", "R53.83", "R51.9")]
++    res = grade_ip(KEY, _sub(sdx=four), cfg)
++    assert res.sdx_deduction == 5                      # 4 x 2 = 8, capped at 5
++    assert finalize_ip(res, None, cfg.pass_threshold)["total_score"] == 95
++
++
++# ── DRG triggers ─────────────────────────────────────────────────────────────
++
++def test_a_pdx_poa_only_difference_does_not_flag_the_drg():
++    res = grade_ip(KEY, _sub(pdx_poa="N"))
++    assert res.drg_flag is False
++    assert finalize_ip(res, None)["total_score"] == 80      # PDx points still lost
++
++
++# ── Through the app ──────────────────────────────────────────────────────────
++
++APP_KEY = {"pdx_code": "J18.9", "pdx_poa": "Y",
++           "sdx": [{"code": "I10", "poa": "Y", "ccmcc": "CC"}, {"code": "E78.5", "poa": "Y"}],
++           "pcs": [{"code": "0DTJ4ZZ"}]}
++
++
++def _entry(cid, **o):
++    e = {"chart_id": cid, "pdx_code": "J18.9", "pdx_poa": "Y", "sdx": list(SDX),
++         "pcs": [{"code": "0DTJ4ZZ"}], "cpt": [], "flagged": False, "coder_notes": ""}
++    e.update(o)
++    return e
++
++
++def _setup(client, db, tag, **entry_kw):
++    chart = make_chart(db, specialty=Specialty.IP_DRG.value, chart_number=f"IPS{tag}")
++    db.add(AnswerKey(chart_id=chart.id, specialty=Specialty.IP_DRG, entered_by="QA", **APP_KEY))
++    db.commit()
++    s = _coder_session(client, Specialty.IP_DRG, chart.id)
++    r = client.post(f"/practicelab/practice-sessions/{s['session_id']}/submit",
++                    json={"entries": [_entry(chart.id, **entry_kw)]})
++    assert r.status_code == 200, r.text
++    return chart, s
++
++
++def _stored(db, s, chart):
++    db.expire_all()
++    pr = db.execute(text("SELECT total_score FROM practice_results WHERE session_id=:s"),
++                    {"s": s["session_id"]}).scalar()
++    gr = db.query(GradingResult).filter_by(batch_id=s["batch_id"], chart_id=chart.id).one()
++    return pr, gr
++
++
++def test_a_pending_chart_is_stored_without_a_score(client, db):
++    chart, s = _setup(client, db, "P1", pdx_code="J15.9")
++    pr, gr = _stored(db, s, chart)
++    assert pr is None and gr.total_score is None and gr.pass_fail is None
++    assert gr.drg_flag is True and gr.drg_score is None
++
++
++def test_both_review_screens_agree_and_a_repeat_does_not_compound(client, db):
++    chart, s = _setup(client, db, "P2", pdx_code="J15.9")
++    url = f"/practicelab/practice-sessions/{s['session_id']}/chart/{chart.id}/drg-review"
++    for _ in range(3):
++        assert client.post(url, json={"drg_error": False, "reviewed_by": "T"}).status_code == 200
++    pr, gr = _stored(db, s, chart)
++    assert pr == gr.total_score == 80
++
++    # The DRG Review tab, changing the decision: allowed, same arithmetic.
++    r = client.post(f"/practicelab/results/{gr.id}/drg-decision",
++                    json={"drg_error": True, "reviewer": "T"})
++    assert r.status_code == 200, r.text
++    pr, gr = _stored(db, s, chart)
++    assert pr == gr.total_score == 40 and gr.drg_override == "Y"
++
++
++def test_a_decision_is_logged_including_a_change(client, db):
++    chart, s = _setup(client, db, "P3", pdx_code="J15.9")
++    url = f"/practicelab/practice-sessions/{s['session_id']}/chart/{chart.id}/drg-review"
++    client.post(url, json={"drg_error": False, "reviewed_by": "Asha"})
++    client.post(url, json={"drg_error": True, "reviewed_by": "Asha"})
++    rows = db.execute(text("SELECT details FROM session_events WHERE batch_id=:b AND action='drg_decision' "
++                           "ORDER BY id"), {"b": s["batch_id"]}).fetchall()
++    assert [r[0].split(": ", 1)[1] for r in rows] == ["DRG correct", "DRG changed from correct to wrong"]
++
++
++def test_a_key_edit_regrades_and_keeps_the_drg_decision(client, db):
++    from routers.practicelab_pkg.chart_grading import regrade_chart_everywhere
++    from services.grading_engine import DEFAULT_IP_CFG, DEFAULT_OP_CFG
++    chart, s = _setup(client, db, "P4", pdx_code="J15.9")
++    client.post(f"/practicelab/practice-sessions/{s['session_id']}/chart/{chart.id}/drg-review",
++                json={"drg_error": False, "reviewed_by": "T"})
++    # Raised AttributeError (no query_flag on the re-grade entry) before.
++    out = regrade_chart_everywhere(db, chart.id, DEFAULT_IP_CFG, DEFAULT_OP_CFG)
++    assert out["regraded"] == 1
++    pr, gr = _stored(db, s, chart)
++    assert pr == gr.total_score == 80 and gr.drg_reviewed and gr.drg_override == "N"
++
++
++def test_drg_accuracy_counts_unflagged_charts_as_correct(client, db):
++    chart, s = _setup(client, db, "P5")                       # all right, unflagged
++    res = client.get(f"/practicelab/batches/{s['batch_id']}/results").json()
++    dpo = res["coder_summaries"][0]["cumulative_dpo"]
++    assert dpo["drg_correct"] == 1 and dpo["drg_total"] == 1
++
++
++def test_extra_code_settings_save_and_apply(client, db):
++    from routers.practicelab_pkg.shared import MASTER_PASSPHRASE
++    body = {"specialty_type": "IP", "pdx_weight": 20, "sdx_weight": 20, "pcs_weight": 20,
++            "drg_weight": 40, "pass_threshold": 80, "drg_triggers": ["pdx_mismatch"],
++            "overcoding_penalty": True, "extra_code_points": 0, "extra_code_cap": 2,
++            "passphrase": MASTER_PASSPHRASE, "updated_by": "T"}
++    assert client.put("/practicelab/config/scoring", json=body).status_code == 200
++    got = client.get("/practicelab/config/scoring").json()["IP"]
++    assert got["extra_code_points"] == 0 and got["extra_code_cap"] == 2
++    chart, s = _setup(client, db, "P6", pcs=[{"code": "0DTJ4ZZ"}, {"code": "0DTJ0ZZ"}])
++    pr, gr = _stored(db, s, chart)
++    assert pr == 100                                    # extra PCS, no deduction
++    body.update(extra_code_points=-1)
++    assert client.put("/practicelab/config/scoring", json=body).status_code == 400
++    db.query(ScoringConfig).filter_by(specialty_type="IP").delete()
++    db.commit()
++
++
++def test_rescore_previews_without_writing_and_spares_closed_batches(client, db):
++    from routers.practicelab_pkg.shared import MASTER_PASSPHRASE
++    from models import Batch, BatchStatus
++    chart, s = _setup(client, db, "P7", sdx=[{"code": "I10", "poa": "Y"}])
++    # Make the stored score look like the old scale (codes stretched to 100).
++    db.execute(text("UPDATE practice_results SET total_score=83 WHERE session_id=:s"), {"s": s["session_id"]})
++    db.commit()
++    prev = client.post("/practicelab/config/scoring/rescore-ip", json={"apply": False}).json()
++    assert prev["changed"] >= 1 and prev["applied"] is False
++    assert _stored(db, s, chart)[0] == 83                       # preview wrote nothing
++
++    db.query(Batch).filter_by(id=s["batch_id"]).update({"status": BatchStatus.CLOSED})
++    db.commit()
++    r = client.post("/practicelab/config/scoring/rescore-ip",
++                    json={"apply": True, "passphrase": MASTER_PASSPHRASE}).json()
++    assert r["skipped_closed"] >= 1 and _stored(db, s, chart)[0] == 83
++
++    assert client.post("/practicelab/config/scoring/rescore-ip",
++                       json={"apply": True, "include_closed": True, "passphrase": "nope"}).status_code == 403
++    client.post("/practicelab/config/scoring/rescore-ip",
++                json={"apply": True, "include_closed": True, "passphrase": MASTER_PASSPHRASE})
++    assert _stored(db, s, chart)[0] == 90
+diff --git a/backend/tests/test_practicelab_scoring.py b/backend/tests/test_practicelab_scoring.py
+index bae204a..487b265 100644
+--- a/backend/tests/test_practicelab_scoring.py
++++ b/backend/tests/test_practicelab_scoring.py
+@@ -7,12 +7,13 @@ import sys, os
+ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+ 
+ import pytest
++from dataclasses import replace
+ from services.grading_engine import (
+     grade_ip, grade_op,
+     IPAnswerKey, OPAnswerKey,
+     IPSubmission, OPSubmission,
+     IPScoringCfg, OPScoringCfg,
+-    finalize_ip_score,
++    finalize_ip_score, finalize_ip,
+ )
+ 
+ 
+@@ -25,11 +26,11 @@ def ip_total(result, cfg=None, drg_error=False):
+     finalize_ip_score() is what combines them.
+     """
+     cfg = cfg or IPScoringCfg()
+-    total, pass_fail, _ = finalize_ip_score(
+-        result.pdx_score, result.sdx_score, result.pcs_score,
+-        drg_error=drg_error, drg_weight=cfg.drg_weight,
+-        pass_threshold=cfg.pass_threshold)
+-    return total, pass_fail
++    # finalize_ip() is what the app stores. A DRG decision only exists on a
++    # flagged chart, so asking for "DRG wrong" treats the chart as flagged.
++    r = replace(result, drg_flag=True) if drg_error else result
++    fin = finalize_ip(r, "wrong" if drg_error else "correct", cfg.pass_threshold)
++    return fin["total_score"], fin["pass_fail"]
+ 
+ 
+ class TestFinalizeIPScore:
+@@ -233,11 +234,12 @@ class TestCustomScoringConfig:
+         result_easy = grade_ip(ak, sub, cfg=cfg_easy)
+         result_hard = grade_ip(ak, sub, cfg=cfg_hard)
+ 
+-        # DRG error drops the 40-point DRG component, leaving 60 — above the
+-        # easy threshold (50) and below the hard one (95).
++        # The key has no PCS, so its 20 is shared: PDx 25, SDx 25, DRG 50.
++        # A DRG error drops the DRG, leaving 50 — at the easy threshold (50)
++        # and below the hard one (95).
+         total_easy, pf_easy = ip_total(result_easy, cfg_easy, drg_error=True)
+         total_hard, pf_hard = ip_total(result_hard, cfg_hard, drg_error=True)
+-        assert total_easy == total_hard == 60
++        assert total_easy == total_hard == 50
+         assert pf_easy == "PASS"
+         assert pf_hard == "FAIL"
+ 
+@@ -296,11 +298,15 @@ class TestDRGReviewTriggers:
+                            pcs=[{"code": "0BHN3BZ"}])
+         assert grade_ip(self.AK, sub).drg_flag is True
+ 
+-    def test_pdx_poa_error_flags(self):
++    def test_pdx_poa_only_error_does_not_flag(self):
++        # POA on the principal diagnosis does not move the DRG, so a POA-only
++        # mismatch needs no trainer decision (it still costs the PDx points).
+         sub = IPSubmission(pdx_code="J18.9", pdx_poa="N",
+                            sdx=[{"code": "E11.65", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
+                            pcs=[{"code": "0BHN3BZ"}])
+-        assert grade_ip(self.AK, sub).drg_flag is True
++        res = grade_ip(self.AK, sub)
++        assert res.drg_flag is False
++        assert res.pdx_exact == 0
+ 
+     def test_missing_ccmcc_secondary_flags(self):
+         sub = IPSubmission(pdx_code="J18.9", pdx_poa="Y",
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 427e0f5..4f13792 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -101,12 +101,20 @@ export async function getScoringConfigs() {
+   return data
+ }
+ 
++export async function rescoreInpatientResults(payload: {
++  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
++}) {
++  const { data } = await api.post('/practicelab/config/scoring/rescore-ip', payload)
++  return data
++}
++
+ export async function updateScoringConfig(payload: {
+   specialty_type: string; pdx_weight: number; sdx_weight: number;
+   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
+   facility_level_weight?: number; profee_level_weight?: number;
+   pass_threshold: number; drg_triggers: string[];
+   overcoding_penalty: boolean;
++  extra_code_points?: number; extra_code_cap?: number;
+   weighted_enabled: boolean; dpo_enabled: boolean; dpo_pass_threshold: number;
+   passphrase: string; updated_by: string;
+ }) {
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 9834e92..fe62950 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -23,6 +23,8 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'join-open': { text: 'Joining opened', colour: '#6b7280' },
+   'join-close': { text: 'Joining closed', colour: '#6b7280' },
+   'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
++  drg_decision: { text: 'DRG decision', colour: '#7c3aed' },
++  rescore: { text: 'Re-scored', colour: '#0f766e' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index a84455d..f7d5e2d 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -1811,7 +1811,13 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+         <CheckCircle size={28} color="#059669" />
+         <div>
+           <div style={{ fontSize: 20, fontWeight: 800 }}>Practice Complete — {coderName}</div>
+-          <div style={{ fontSize: 13, color: '#6b7280' }}>Average score: {avg.toFixed(1)}%</div>
++          <div style={{ fontSize: 13, color: '#6b7280' }}>
++            {/* A chart waiting on the trainer's DRG decision has no score yet;
++                averaging none of them is not 0%. */}
++            {results.some(r => r.total_score !== null)
++              ? `Average score: ${avg.toFixed(1)}%${results.some((r: any) => r.drg_pending) ? ' (charts awaiting DRG review not included)' : ''}`
++              : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
++          </div>
+         </div>
+         {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
+       </div>
+@@ -1821,6 +1827,12 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+           return (
+             <div key={i} style={reviewCardStyle}>
+               <ReviewHeader chartNumber={r.chart_number} score={r.total_score} passFail={r.pass_fail} flagged={r.flagged} />
++              {(r as any).drg_pending && (
++                <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a',
++                              borderRadius: 6, padding: '6px 10px', margin: '6px 0' }}>
++                  Score pending: your trainer is reviewing the DRG on this chart.
++                </div>
++              )}
+               <DpoStrip dpo={r.dpo} />
+               {/* On an inpatient chart the notes box IS the physician query. */}
+               <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index 95221ce..e873c1b 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -1201,6 +1201,7 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+   const [rubrics, setRubrics] = useState<Record<number, any>>({})
+   const [scoring, setScoring] = useState<number | null>(null)
+   const [drgSaving, setDrgSaving] = useState<number | null>(null)
++  const [drgChanging, setDrgChanging] = useState<number | null>(null)
+   const [querySaving, setQuerySaving] = useState<number | null>(null)
+   const [queryNotes, setQueryNotes] = useState<Record<number, string>>({})
+ 
+@@ -1231,7 +1232,8 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+         drg_error: drgError,
+         reviewed_by: 'Trainer',
+       })
+-      toast.success(drgError ? 'DRG marked as error — score set to 0' : 'DRG confirmed correct — full DRG score applied')
++      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
++      setDrgChanging(null)
+       onRefresh()
+     } catch {
+       toast.error('Failed to save DRG review')
+@@ -1373,7 +1375,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+             }
+ 
+             // IP / OP view
+-            const noAK = c.total_score === null && c.pass_fail === null
++            // A flagged chart has no total until the DRG is decided, so a
++            // missing total alone no longer means "no answer key".
++            const noAK = c.total_score === null && c.pass_fail === null && !c.drg_flag
+             const hasDRG = c.drg_flag && !noAK
+             const drgDone = c.drg_reviewed
+             const borderColor = noAK ? '#fed7aa' : hasDRG && !drgDone ? '#fca5a5' : '#e5e7eb'
+@@ -1386,7 +1390,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+                   flagged={c.flagged}>
+                   {noAK && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚠ No Answer Key</span>}
+                   {hasDRG && !drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fee2e2', color: '#b91c1c' }}>⚑ DRG Review Needed</span>}
+-                  {hasDRG && drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ DRG Reviewed{c.drg_override ? ` — ${c.drg_override}` : ''}</span>}
++                  {hasDRG && drgDone && (c.drg_override === 'Y'
++                    ? <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef2f2', color: '#b91c1c' }}>DRG wrong · decided</span>
++                    : <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>DRG correct · decided</span>)}
+                   {c.query_flag && !c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚑ Query Review Needed</span>}
+                   {c.query_flag && c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ Query Reviewed</span>}
+                 </ReviewHeader>
+@@ -1420,32 +1426,42 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+                     {hasDRG && (
+                       <div style={{ marginTop: 10, padding: '10px 12px', background: drgDone ? '#f0fdf4' : '#fff1f2', borderRadius: 8, border: `1px solid ${drgDone ? '#bbf7d0' : '#fecaca'}` }}>
+                         <div style={{ fontSize: 12, fontWeight: 700, color: drgDone ? '#059669' : '#dc2626', marginBottom: 6 }}>
+-                          {drgDone ? '✓ DRG Reviewed' : '⚑ DRG Review Required'}
++                          {drgDone ? '✓ DRG decided' : '⚑ DRG review needed — score pending'}
+                         </div>
+                         <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 8 }}>
+                           {drgDone
+-                            ? `Reviewed by Trainer${c.drg_override ? ` — confirmed DRG/PDx: ${c.drg_override}` : ' — no override needed'}`
+-                            : 'This chart has a DRG flag. Confirm the submitted code is acceptable or enter the correct DRG/PDx code below.'}
++                            ? (c.drg_override === 'Y'
++                                ? `DRG wrong — DRG earns 0 points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`
++                                : `DRG correct — DRG earns its points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`)
++                            : 'The coding differs from the key in a way that can move the DRG. The chart has no score, and is left out of averages, until you decide.'}
+                         </div>
+-                        {!drgDone && (
+-                          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+-                            <div style={{ fontSize: 11, color: '#6b7280', marginRight: 4 }}>DRG Change?</div>
++                        {(!drgDone || drgChanging === c.chart_id) && (
++                          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
++                            <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginRight: 4 }}>Is the coder's DRG correct?</div>
+                             <button
+-                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
++                              style={{ padding: '6px 18px', background: '#059669', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
+                               disabled={drgSaving === c.chart_id}
+-                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
++                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, false)}
+                             >
+-                              Yes — DRG Error (0 pts)
++                              DRG correct
+                             </button>
+                             <button
+-                              style={{ padding: '6px 18px', background: '#059669', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
++                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
+                               disabled={drgSaving === c.chart_id}
+-                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, false)}
++                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
+                             >
+-                              No — DRG Correct (full pts)
++                              DRG wrong (0 pts)
+                             </button>
++                            {drgDone && (
++                              <button style={{ background: 'none', border: 'none', color: '#6b7280', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
++                                onClick={() => setDrgChanging(null)}>Cancel</button>
++                            )}
+                           </div>
+                         )}
++                        {drgDone && drgChanging !== c.chart_id && (
++                          <button style={{ background: 'none', border: 'none', padding: 0, color: '#2563eb', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
++                            onClick={() => setDrgChanging(c.chart_id)}>Change decision</button>
++                        )}
+                       </div>
+                     )}
+                   </>
+diff --git a/frontend/src/pages/practicelab/DRGReviewView.tsx b/frontend/src/pages/practicelab/DRGReviewView.tsx
+index 4a32203..ee4b0aa 100644
+--- a/frontend/src/pages/practicelab/DRGReviewView.tsx
++++ b/frontend/src/pages/practicelab/DRGReviewView.tsx
+@@ -23,7 +23,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
+     try {
+       await submitDRGDecision(resultId, drgError, trainerName())
+       setRows(r => r.filter(x => x.result_id !== resultId))
+-      toast.success(drgError ? 'Marked as DRG error (0 pts)' : 'Confirmed correct DRG (40 pts)')
++      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
+     } catch { toast.error('Failed to save decision') }
+     finally { setSubmitting(s => ({ ...s, [resultId]: false })) }
+   }
+@@ -44,8 +44,8 @@ export function DRGReviewView({ batchId, onDone }: any) {
+     <div style={styles.section}>
+       <div style={styles.sectionTitle}>DRG Review</div>
+       <p style={styles.helpText}>
+-        Review flagged cases. Confirm if the DRG is correct (40 pts) or mark as DRG error (0 pts).
+-        Results are finalized after all rows are reviewed.
++        Each chart below differs from the key in a way that can move the DRG. It has no score,
++        and is left out of averages, until you answer: is the coder's DRG correct?
+       </p>
+       {rows.length === 0 ? (
+         <div style={styles.empty}>
+@@ -60,7 +60,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
+               <span style={{ fontWeight: 700 }}>{r.coder_name}</span>
+               <span style={styles.badge}>{r.chart_number}</span>
+               <span style={{ fontSize: 12, color: '#6b7280' }}>
+-                PDx {r.pdx_score} + SDx {r.sdx_score} + PCS {r.pcs_score || 0} = {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts (before DRG)
++                Codes {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts · DRG worth {r.drg_points ?? 40} pts on this chart
+               </span>
+             </div>
+             {r.feedback?.length > 0 && (
+@@ -76,14 +76,15 @@ export function DRGReviewView({ batchId, onDone }: any) {
+                 ))}
+               </div>
+             )}
++            <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', margin: '10px 0 6px' }}>Is the coder's DRG correct?</div>
+             <div style={styles.drgActions}>
+               <button style={{ ...styles.outlineBtn, borderColor: '#16a34a', color: '#16a34a' }}
+                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, false)}>
+-                ✓ DRG Correct (+40 pts)
++                ✓ DRG correct (+{r.drg_points ?? 40} pts)
+               </button>
+               <button style={{ ...styles.outlineBtn, borderColor: '#dc2626', color: '#dc2626' }}
+                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, true)}>
+-                ✗ DRG Error (0 pts)
++                ✗ DRG wrong (0 pts)
+               </button>
+             </div>
+           </div>
+diff --git a/frontend/src/pages/practicelab/ScoringConfigView.tsx b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+index 6064782..3dc0acd 100644
+--- a/frontend/src/pages/practicelab/ScoringConfigView.tsx
++++ b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+@@ -2,11 +2,12 @@ import { useState, useEffect } from 'react'
+ import { Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
++import { rescoreInpatientResults } from '../../api/practicelabApi'
+ import { trainerName } from './shared'
+ import styles from './styles'
+ 
+ const ALL_DRG_TRIGGERS = [
+-  { key: 'pdx_mismatch', label: 'PDx code or POA mismatch' },
++  { key: 'pdx_mismatch', label: 'PDx code mismatch (a POA-only difference does not move the DRG)' },
+   { key: 'ccmcc_missing', label: 'CC/MCC SDx from AK missing from coder' },
+   { key: 'pcs_undercoded', label: 'PCS under-coded (missed AK procedures)' },
+   { key: 'pcs_overcoded', label: 'PCS over-coded (extra procedures)' },
+@@ -118,6 +119,8 @@ export function ScoringConfigView() {
+         pass_threshold: f.pass_threshold,
+         drg_triggers: tab === 'IP' ? (f.drg_triggers || []) : [],
+         overcoding_penalty: f.overcoding_penalty,
++        extra_code_points: tab === 'IP' ? (f.extra_code_points ?? 1) : undefined,
++        extra_code_cap: tab === 'IP' ? (f.extra_code_cap ?? 2) : undefined,
+         weighted_enabled: f.weighted_enabled ?? true,
+         dpo_enabled: f.dpo_enabled ?? true,
+         dpo_pass_threshold: f.dpo_pass_threshold ?? 80,
+@@ -141,8 +144,8 @@ export function ScoringConfigView() {
+     <div style={styles.section}>
+       <div style={styles.sectionTitle}>Scoring Configuration</div>
+       <div style={styles.warnBox}>
+-        ⚠ Changes apply to <strong>future batches only</strong>. In-progress and completed batches are not affected.
+-        Requires master admin passphrase.
++        ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
++        {tab === 'IP' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
+       </div>
+ 
+       <div style={styles.chipRow}>
+@@ -229,11 +232,11 @@ export function ScoringConfigView() {
+         </div>
+ 
+         <div style={styles.configSection}>
+-          <div style={styles.configSectionTitle}>Overcoding Penalty</div>
++          <div style={styles.configSectionTitle}>Extra Codes</div>
+           <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
+             <input type="checkbox" checked={emForm.overcoding_penalty}
+               onChange={e => updateEmField('overcoding_penalty', e.target.checked)} />
+-            Penalize extra Dx or CPT codes submitted beyond the answer key count
++            Deduct for extra Dx or CPT codes beyond the answer key
+           </label>
+         </div>
+ 
+@@ -290,11 +293,33 @@ export function ScoringConfigView() {
+       </div>
+ 
+       <div style={styles.configSection}>
+-        <div style={styles.configSectionTitle}>Overcoding Penalty</div>
++        <div style={styles.configSectionTitle}>{tab === 'IP' ? 'Extra Codes' : 'Overcoding Penalty'}</div>
+         <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
+           <input type="checkbox" checked={f.overcoding_penalty} onChange={e => updateField(tab, 'overcoding_penalty', e.target.checked)} />
+           Penalize extra codes submitted beyond the answer key count
+         </label>
++        {tab === 'IP' && f.overcoding_penalty && (
++          <div style={{ marginTop: 10 }}>
++            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 13 }}>
++              <span>Deduct</span>
++              <input type="number" min={0} max={20} step={0.5} style={{ ...styles.input, width: 70 }}
++                aria-label="Points per extra code"
++                value={f.extra_code_points ?? 1}
++                onChange={e => updateField(tab, 'extra_code_points', Math.max(0, parseFloat(e.target.value) || 0))} />
++              <span>point(s) per extra code, at most</span>
++              <input type="number" min={0} max={100} step={0.5} style={{ ...styles.input, width: 70 }}
++                aria-label="Most points one section can lose"
++                value={f.extra_code_cap ?? 2}
++                onChange={e => updateField(tab, 'extra_code_cap', Math.max(0, parseFloat(e.target.value) || 0))} />
++              <span>point(s) per section (SDx, PCS)</span>
++            </div>
++            <div style={{ ...styles.hint, marginTop: 6 }}>
++              {(f.extra_code_points ?? 1) === 0 || (f.extra_code_cap ?? 2) === 0
++                ? 'No deduction: extra codes are reported to the coder but cost nothing.'
++                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included.`}
++            </div>
++          </div>
++        )}
+       </div>
+ 
+       {tab === 'IP' && (
+@@ -366,7 +391,93 @@ export function ScoringConfigView() {
+           </div>
+         )}
+       </div>
++      {tab === 'IP' && <RescorePanel scope="IP" passphrase={passphrase} />}
+       </>)}
+     </div>
+   )
+ }
++
++/**
++ * Settings apply to work graded from now on. This brings results already
++ * stored onto the current inpatient rules — previewed first, written only on
++ * confirm, and closed batches only when asked for, because coders may have
++ * seen those scores.
++ */
++function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' }) {
++  const [includeClosed, setIncludeClosed] = useState(false)
++  const [busy, setBusy] = useState(false)
++  const [report, setReport] = useState<any>(null)
++
++  async function run(apply: boolean) {
++    if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
++    setBusy(true)
++    try {
++      const send = rescoreInpatientResults
++      const r = await send({ include_closed: includeClosed, apply,
++        passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
++      setReport(r)
++      if (apply) toast.success(`Re-scored: ${r.changed} of ${r.results} results changed`)
++    } catch (err: any) {
++      toast.error(err?.response?.data?.detail || 'Re-score failed')
++    } finally { setBusy(false) }
++  }
++
++  return (
++    <div style={styles.configSection}>
++      <div style={styles.configSectionTitle}>
++        Re-score Existing {scope === 'IP' ? 'Inpatient' : 'E/M and ED Profee'} Results
++      </div>
++      <div style={{ ...styles.hint, marginBottom: 8 }}>
++        Saved settings apply to charts graded from now on. To put results already stored on the current
++        rules, preview the change, then apply it.{scope === 'IP' ? ' Trainer DRG decisions are kept.' : ''}
++      </div>
++      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 10, cursor: 'pointer' }}>
++        <input type="checkbox" checked={includeClosed}
++          onChange={e => { setIncludeClosed(e.target.checked); setReport(null) }} />
++        Include closed batches (coders may already have seen those scores)
++      </label>
++      <div style={{ display: 'flex', gap: 10 }}>
++        <button style={styles.outlineBtn} disabled={busy} onClick={() => run(false)}>Preview</button>
++        <button style={report && !report.applied && report.results ? styles.primaryBtn : { ...styles.primaryBtn, opacity: 0.5 }}
++          disabled={busy || !report || report.applied || !report.results} onClick={() => run(true)}>
++          {busy ? 'Working…' : 'Apply'}
++        </button>
++      </div>
++      {report && (
++        <div style={{ marginTop: 12, fontSize: 13 }}>
++          <div style={{ fontWeight: 700, marginBottom: 6 }}>
++            {report.applied ? 'Applied' : 'Preview'}: {report.changed} of {report.results} results change
++            {scope === 'IP' && report.now_pending > 0 && ` · ${report.now_pending} wait for a DRG decision`}
++            {report.skipped_closed > 0 && ` · ${report.skipped_closed} in closed batches left as they are`}
++          </div>
++          {report.batches.length > 0 && (
++            <div style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 6 }}>
++              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
++                <thead>
++                  <tr style={{ background: '#f9fafb', textAlign: 'left', position: 'sticky', top: 0 }}>
++                    <th style={{ padding: '6px 8px' }}>Batch</th>
++                    <th style={{ padding: '6px 8px' }}>Results</th>
++                    <th style={{ padding: '6px 8px' }}>Changed</th>
++                    {scope === 'IP' && <th style={{ padding: '6px 8px' }}>DRG pending</th>}
++                    <th style={{ padding: '6px 8px' }}>Average before → after</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {report.batches.map((b: any) => (
++                    <tr key={b.batch_id} style={{ borderTop: '1px solid #f3f4f6' }}>
++                      <td style={{ padding: '6px 8px' }}>{b.batch_name || `Batch ${b.batch_id}`}{b.closed ? ' (closed)' : ''}</td>
++                      <td style={{ padding: '6px 8px' }}>{b.results}</td>
++                      <td style={{ padding: '6px 8px' }}>{b.changed}</td>
++                      {scope === 'IP' && <td style={{ padding: '6px 8px' }}>{b.now_pending}</td>}
++                      <td style={{ padding: '6px 8px' }}>{b.avg_before ?? 'NA'} → {b.avg_after ?? 'NA'}</td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
+-- 
+2.43.0
+

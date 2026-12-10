@@ -1,0 +1,920 @@
+From a712e045fea4392c913c9673f2c5a36de54458e8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:48:44 +0000
+Subject: [PATCH] CR-016-Dec: E/M and ED Profee scoring rules
+
+The E/M level is earned on the exact code, not the complexity word,
+which passed 99204 or 99284 for a 99214 key. A right code with a wrong
+modifier keeps 70% of its points, on the E/M line and on CPT lines.
+Extra codes follow the inpatient setting. Submit and re-grade read one
+config. Re-score for E/M and ED Profee on the E/M settings tab.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ .../routers/practicelab_pkg/chart_grading.py  | 121 +++++++++----
+ backend/routers/practicelab_pkg/config.py     |  23 +++
+ backend/routers/practicelab_pkg/em_grading.py | 171 ++++++++++++------
+ .../practicelab_pkg/practice_sessions.py      |  82 ++++++---
+ backend/services/practice_review.py           |   5 +-
+ backend/tests/test_em_grading.py              |  14 +-
+ backend/tests/test_em_scoring_rules.py        | 162 +++++++++++++++++
+ backend/tests/test_practice_review.py         |  11 +-
+ frontend/src/api/practicelabApi.ts            |   7 +
+ .../pages/practicelab/ScoringConfigView.tsx   |  12 +-
+ 10 files changed, 477 insertions(+), 131 deletions(-)
+ create mode 100644 backend/tests/test_em_scoring_rules.py
+
+diff --git a/backend/routers/practicelab_pkg/chart_grading.py b/backend/routers/practicelab_pkg/chart_grading.py
+index 2bbb5c4..ab1e729 100644
+--- a/backend/routers/practicelab_pkg/chart_grading.py
++++ b/backend/routers/practicelab_pkg/chart_grading.py
+@@ -301,10 +301,8 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
+     Closed batches are skipped unless the trainer chose to rewrite them, the
+     same rule the IP/OP path follows.
+     """
+-    import json
+     from sqlalchemy import text
+-    from models import Batch, BatchStatus, Specialty
+-    from .practice_sessions import _upsert_practice_result, _grade_em_entry
++    from models import Batch, BatchStatus
+ 
+     rows = db.execute(text("""
+         SELECT ps.id, ps.batch_id, ps.specialty
+@@ -321,42 +319,60 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
+         if batch and batch.status == BatchStatus.CLOSED and not include_closed:
+             skipped += 1
+             continue
+-        # The same columns the one-session re-grade reads, so a result
+-        # re-graded either way is stored identically.
+-        draft = db.execute(text("""
+-            SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
+-                   facility_level, profee_level, query_flag
+-            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
+-        """), {"s": session_id, "c": chart_id}).fetchone()
+-        if not draft:
+-            continue
++        if regrade_em_result(db, session_id, chart_id, spec) is not _NOT_GRADED:
++            regraded += 1
++
++    db.commit()
++    return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+ 
+-        def _j(v):
+-            return json.loads(v) if isinstance(v, str) else (v or [])
+ 
+-        em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
+-        graded = _grade_em_entry(db, chart_id, em_data)
+-        if graded is None:          # key deleted meanwhile: nothing to grade against
+-            continue
++_NOT_GRADED = object()
+ 
+-        class _Entry:
+-            pass
+-        entry = _Entry()
+-        entry.chart_id = chart_id
+-        entry.em_data = em_data
+-        entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
+-        entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
+-        entry.flagged, entry.coder_notes = draft[6], draft[7]
+-        entry.facility_level, entry.profee_level = draft[8], draft[9]
+-        entry.query_flag = bool(draft[10])
+-        result_kwargs, feedback_items = graded
+-        _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
+-                                result_kwargs=result_kwargs, feedback_items=feedback_items,
+-                                ak_rec=None)
+-        regraded += 1
+ 
+-    db.commit()
+-    return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
++def regrade_em_result(db, session_id: int, chart_id: int, spec: str):
++    """
++    Re-grade ONE submitted E/M or ED Profee result from the coder's stored
++    entry; returns the new total, or _NOT_GRADED when there is no entry or no
++    key. Writes, does not commit. Shared by the chart-wide re-grade and the
++    rules re-score, so a result re-graded either way is stored identically.
++    """
++    import json
++    from sqlalchemy import text
++    from models import Specialty
++    from .practice_sessions import _upsert_practice_result, _grade_em_entry
++
++    # The same columns the one-session re-grade reads.
++    draft = db.execute(text("""
++        SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
++               facility_level, profee_level, query_flag
++        FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
++    """), {"s": session_id, "c": chart_id}).fetchone()
++    if not draft:
++        return _NOT_GRADED
++
++    def _j(v):
++        return json.loads(v) if isinstance(v, str) else (v or [])
++
++    em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
++    graded = _grade_em_entry(db, chart_id, em_data)
++    if graded is None:          # key deleted meanwhile: nothing to grade against
++        return _NOT_GRADED
++
++    class _Entry:
++        pass
++    entry = _Entry()
++    entry.chart_id = chart_id
++    entry.em_data = em_data
++    entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
++    entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
++    entry.flagged, entry.coder_notes = draft[6], draft[7]
++    entry.facility_level, entry.profee_level = draft[8], draft[9]
++    entry.query_flag = bool(draft[10])
++    result_kwargs, feedback_items = graded
++    _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
++                            result_kwargs=result_kwargs, feedback_items=feedback_items,
++                            ak_rec=None)
++    return result_kwargs.get("weighted_score")
+ 
+ 
+ # ── One chart, one session ───────────────────────────────────────────────────
+@@ -567,6 +583,41 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
+     return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
+ 
+ 
++def regrade_all_em(db, include_closed: bool = False, apply: bool = False) -> dict:
++    """
++    Re-score every submitted E/M and ED Profee result on the current rules —
++    the E/M twin of regrade_all_ip, with the same preview/apply and
++    closed-batch behaviour, and the same per-batch report.
++    """
++    from sqlalchemy import text
++    from models import Batch, BatchStatus, Specialty
++
++    em_values = sorted(s.value for s in (Specialty.EM, Specialty.ED_PROFEE))
++    params = {f"sp{i}": v for i, v in enumerate(em_values)}
++    rows = db.execute(text(
++        "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id, pr.specialty "
++        "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "
++        "WHERE ps.status = 'submitted' AND pr.specialty IN ("
++        + ", ".join(f":{k}" for k in params) + ")"
++    ), params).fetchall()
++    batch_ids = {r[3] for r in rows if r[3] is not None}
++    batches = {b.id: b for b in db.query(Batch).filter(Batch.id.in_(batch_ids or {0})).all()}
++
++    per_batch: dict = {}
++    skipped_closed = 0
++    for session_id, chart_id, before, batch_id, spec in rows:
++        b = batches.get(batch_id)
++        closed = bool(b and b.status == BatchStatus.CLOSED)
++        if closed and not include_closed:
++            skipped_closed += 1
++            continue
++        after = regrade_em_result(db, session_id, chart_id, spec)
++        if after is _NOT_GRADED:
++            continue
++        _tally(per_batch, batch_id, b, closed, before, after)
++    return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
++
++
+ def _tally(per_batch: dict, batch_id, b, closed: bool, before, after) -> None:
+     d = per_batch.setdefault(batch_id, {
+         "batch_id": batch_id, "batch_name": b.name if b else None, "closed": closed,
+diff --git a/backend/routers/practicelab_pkg/config.py b/backend/routers/practicelab_pkg/config.py
+index cf7635d..201cb07 100644
+--- a/backend/routers/practicelab_pkg/config.py
++++ b/backend/routers/practicelab_pkg/config.py
+@@ -229,6 +229,29 @@ def rescore_inpatient_results(payload: IPRescorePayload, db: Session = Depends(g
+     return report
+ 
+ 
++@router.post("/config/scoring/rescore-em")
++def rescore_em_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
++    """
++    The E/M and ED Profee twin of rescore-ip: preview freely, apply with the
++    passphrase, closed batches only when asked, logged on each batch changed.
++    """
++    from .chart_grading import regrade_all_em
++    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
++        raise HTTPException(status_code=403, detail="Invalid passphrase")
++    report = regrade_all_em(db, include_closed=payload.include_closed, apply=payload.apply)
++    if payload.apply:
++        from services import session_events
++        for b in report["batches"]:
++            if b["changed"]:
++                session_events.record(
++                    db, "practicelab", b["batch_id"], "rescore",
++                    actor=payload.updated_by or "Trainer",
++                    details=f"Re-scored on current E/M rules: {b['changed']} of "
++                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
++        db.commit()
++    return report
++
++
+ # ── Answer keys ───────────────────────────────────────────────────────────────
+ 
+ @router.get("/answer-key/template")
+diff --git a/backend/routers/practicelab_pkg/em_grading.py b/backend/routers/practicelab_pkg/em_grading.py
+index adc51e1..184ecf3 100644
+--- a/backend/routers/practicelab_pkg/em_grading.py
++++ b/backend/routers/practicelab_pkg/em_grading.py
+@@ -457,8 +457,32 @@ RISK_FIELDS = [
+ ]
+ 
+ 
++# A right code with the wrong modifier keeps this share of its credit (user,
++# 2026-12): the service was identified, the billing detail was not.
++MODIFIER_CREDIT = 0.7
++
++
++def extra_code_deduction(extra: int, cfg: Optional[dict],
++                         overcoding_penalty: bool = True) -> float:
++    """
++    Points lost for codes beyond the key's count, in ONE part (Dx or CPT).
++
++    The inpatient rule and its settings (scoring_configs, IP row): a fixed
++    number of points per extra code, capped per part, whatever that part is
++    worth. 0 points or a 0 cap means no deduction. Before this an extra code
++    cost one key code's share of the part, so a single extra diagnosis beside
++    a one-diagnosis key wiped the whole Dx component.
++    """
++    if not overcoding_penalty or extra <= 0:
++        return 0.0
++    cfg = cfg or {}
++    pts = max(0.0, float(cfg.get("extra_code_points", 1.0) or 0.0))
++    cap = max(0.0, float(cfg.get("extra_code_cap", 2.0) or 0.0))
++    return min(cap, pts * extra)
++
++
+ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
+-                overcoding_penalty: bool = True) -> dict:
++                overcoding_penalty: bool = True, cfg: Optional[dict] = None) -> dict:
+     """
+     The E/M diagnosis component. The PRIMARY diagnosis is a scoring factor
+     (user, 2026-11-19): it was order-blind before, so a coder who buried the
+@@ -471,18 +495,21 @@ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
+       codes, credited wherever the coder lists them.
+     - A key with one diagnosis puts the whole weight on the primary, or half
+       the weight would be free.
+-    - Over-coding: unchanged — each code beyond the key's count costs one
+-      key code's share of the weight, floored at zero.
+-    - No key diagnoses: full weight, as before.
++    - Over-coding: each code beyond the key's count costs the inpatient
++      extra-code points, capped per part (extra_code_deduction). The part can
++      go below zero; the chart total cannot.
++    - No key diagnoses: full weight, less any extra codes.
+ 
+     Shared with services/practice_review so the review explains the score
+     with the same rule that produced it.
+     """
+     ak_dx, sub_dx = _clean_codes(ak_dx), _clean_codes(sub_dx)   # idempotent
++    over = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
++    penalty = extra_code_deduction(over, cfg, overcoding_penalty)
+     if not ak_dx:
+-        return {"score": weight, "primary_ok": None, "primary_pts": 0.0,
++        return {"score": weight - penalty, "primary_ok": None, "primary_pts": 0.0,
+                 "primary_max": 0.0, "sec_matched": 0, "sec_total": 0,
+-                "sec_pts": 0.0, "sec_max": 0.0, "over": 0, "penalty": 0.0}
++                "sec_pts": 0.0, "sec_max": 0.0, "over": over, "penalty": penalty}
+     secondaries = ak_dx[1:]
+     primary_max = weight / 2 if secondaries else weight
+     sec_max = weight - primary_max
+@@ -490,9 +517,7 @@ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
+     primary_pts = primary_max if primary_ok else 0.0
+     sec_matched = sum(1 for c in secondaries if c in sub_dx)
+     sec_pts = (sec_max / len(secondaries)) * sec_matched if secondaries else 0.0
+-    over = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
+-    penalty = over * (weight / len(ak_dx))
+-    return {"score": max(0.0, primary_pts + sec_pts - penalty),
++    return {"score": primary_pts + sec_pts - penalty,
+             "primary_ok": primary_ok, "primary_pts": primary_pts,
+             "primary_max": primary_max, "sec_matched": sec_matched,
+             "sec_total": len(secondaries), "sec_pts": sec_pts, "sec_max": sec_max,
+@@ -549,22 +574,25 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+     ak_code_n, ak_mod_n = resolve_cpt_modifier(ak.get("em_code"), ak.get("em_modifier"))
+     sub_code_n, sub_mod_n = resolve_cpt_modifier(sub.get("sub_em_code"), sub.get("sub_em_modifier"))
+ 
+-    sub_em_level = em_code_to_level(sub_code_n)
+-    ak_em_level = em_code_to_level(ak_code_n)
+     ak_patient_type = (ak.get("patient_type") or "NA").upper().strip()
+     sub_patient_type = (sub.get("sub_patient_type") or "NA").upper().strip()
+     patient_type_ok = (ak_patient_type == "NA") or (sub_patient_type == ak_patient_type)
+     # 99211 (nurse visit) carries no MDM level, so em_code_to_level returns None
+     # and a level comparison can never succeed — an exactly-correct 99211 scored
+     # zero. Fall back to code equality for any code outside the MDM table.
+-    level_match = bool(sub_em_level) and sub_em_level == ak_em_level
++    # The CODE must match the key's — nothing looser (user, 2026-12). Matching
++    # on the complexity word ("Moderate") passed 99284 or 99204 for a 99214
++    # key at full marks, because it is the same word on another ladder: the
++    # office-vs-ED and new-vs-established mistakes scored as correct. Within
++    # one ladder a different code is always a different level, so the looser
++    # test only ever let wrong-ladder codes through.
+     code_match = bool(ak_code_n) and sub_code_n == ak_code_n
+-    # Modifier is graded exactly like a CPT modifier: the code+modifier PAIR has
+-    # to match, so a missing or wrong modifier 25 costs the E/M level component
+-    # the same way it costs a CPT line.
++    # A right code with the wrong modifier keeps MODIFIER_CREDIT of the part,
++    # the same rule as a CPT line.
+     modifier_ok = (ak_mod_n == sub_mod_n)
+-    em_level_score = em_w_adj if (
+-        (level_match or code_match) and patient_type_ok and modifier_ok) else 0.0
++    em_level_score = 0.0
++    if code_match and patient_type_ok:
++        em_level_score = em_w_adj if modifier_ok else em_w_adj * MODIFIER_CREDIT
+     patient_type_mismatch = (ak_patient_type != "NA") and (not patient_type_ok)
+ 
+     # ── Critical care: the clock is part of picking the code ─────────────────
+@@ -609,7 +637,7 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+             em_level_score = em_level_score / 2
+     # Only flagged when everything else was right — so the feedback can say the
+     # modifier alone was what cost the points.
+-    modifier_mismatch = (level_match or code_match) and patient_type_ok and not modifier_ok
++    modifier_mismatch = code_match and patient_type_ok and not modifier_ok
+ 
+     # ── Levelling method: MDM or Time ────────────────────────────────────────
+     # Coding Accuracy is scored on the final code regardless of method — either
+@@ -638,50 +666,80 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+     cpt_score = 0.0
+     pointer_errors = []
+     unit_errors = []
++    modifier_errors = []
++    # The 99292 add-on is not an extra procedure on a critical-care key that
++    # lists no lines: that key cannot say whether add-on time was due (the
++    # units rule above declines to judge it for the same reason).
++    counted = sub_cpt_rows
++    if category == CRITICAL_CARE and not ak_cpt_rows:
++        counted = [s for s in sub_cpt_rows if s["code"] != CRITICAL_CARE_ADDON]
++    cpt_extra = max(0, len(counted) - len(ak_cpt_rows)) if overcoding_penalty else 0
++    cpt_deduction = extra_code_deduction(cpt_extra, cfg, overcoding_penalty)
+     if ak_cpt_rows and cpt_w_adj > 0:
+         per_cpt = cpt_w_adj / len(ak_cpt_rows)
+         used = [False] * len(sub_cpt_rows)
+         matched = 0.0
+-        for a in ak_cpt_rows:
+-            for i, s in enumerate(sub_cpt_rows):
+-                if used[i] or a["code"] != s["code"] or a["modifier"] != s["modifier"]:
++        # Pair exact code+modifier lines first, so a key carrying the same code
++        # twice (20610-RT and 20610-LT) pairs each with its own side before any
++        # code-only pairing takes a line that belonged to the other.
++        pairs = {}
++        for exact in (True, False):
++            for ai, a in enumerate(ak_cpt_rows):
++                if ai in pairs:
+                     continue
+-                used[i] = True
+-                credit = 1.0
+-                if a["pointers"]:
+-                    # Pointers are positional, so compare the diagnosis CODES
+-                    # they resolve to — never the letters themselves.
+-                    if (resolve_pointers(a["pointers"], ak_dx_ordered)
+-                            != resolve_pointers(s["pointers"], sub_dx_ordered)):
+-                        # A linkage error is a lesser mistake than a wrong code,
+-                        # so it costs half the line — same rule as OP/Surgery.
+-                        credit = 0.5
+-                        pointer_errors.append({
+-                            "code": a["code"],
+-                            "ak": ",".join(a["pointers"]),
+-                            "sub": ",".join(s["pointers"]) or "(none)",
+-                        })
+-
+-                # Graded only where the key states units, so older keys are
+-                # unaffected. Half the line, and it does not stack with a
+-                # pointer error — one line, one half-credit.
+-                if "units" in a:
+-                    from services.grading_engine import norm_units
+-                    ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
+-                    if ak_u != sub_u:
+-                        credit = min(credit, 0.5)
+-                        unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
+-                matched += credit
+-                break
++                for i, s in enumerate(sub_cpt_rows):
++                    if used[i] or a["code"] != s["code"]:
++                        continue
++                    if exact and a["modifier"] != s["modifier"]:
++                        continue
++                    used[i] = True
++                    pairs[ai] = i
++                    break
++        for ai, a in enumerate(ak_cpt_rows):
++            if ai not in pairs:
++                continue
++            s = sub_cpt_rows[pairs[ai]]
++            credit = 1.0
++            if a["modifier"] != s["modifier"]:
++                credit = MODIFIER_CREDIT
++                modifier_errors.append({"code": a["code"], "ak": a["modifier"] or "(none)",
++                                        "sub": s["modifier"] or "(none)"})
++            if a["pointers"]:
++                # Pointers are positional, so compare the diagnosis CODES
++                # they resolve to — never the letters themselves.
++                if (resolve_pointers(a["pointers"], ak_dx_ordered)
++                        != resolve_pointers(s["pointers"], sub_dx_ordered)):
++                    # A linkage error is a lesser mistake than a wrong code,
++                    # so it costs half the line — same rule as OP/Surgery.
++                    # One line, one cut: the larger of the two applies.
++                    credit = min(credit, 0.5)
++                    pointer_errors.append({
++                        "code": a["code"],
++                        "ak": ",".join(a["pointers"]),
++                        "sub": ",".join(s["pointers"]) or "(none)",
++                    })
++
++            # Graded only where the key states units, so older keys are
++            # unaffected. Half the line, and it does not stack with a
++            # pointer error — one line, one half-credit.
++            if "units" in a:
++                from services.grading_engine import norm_units
++                ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
++                if ak_u != sub_u:
++                    credit = min(credit, 0.5)
++                    unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
++            matched += credit
+         cpt_score = matched * per_cpt
+-        if overcoding_penalty:
+-            over = max(0, len(sub_cpt_rows) - len(ak_cpt_rows))
+-            cpt_score = max(0.0, cpt_score - over * per_cpt)
++    # Extra CPT lines cost points even when the key has no procedures — the
++    # part does not apply, but coding a procedure that was not done is still
++    # an error (the inpatient rule for a section the key does not use).
++    cpt_score -= cpt_deduction
+ 
+     # Dx — primary first, then the rest (see score_em_dx)
+     ak_dx = _clean_codes(_j(ak.get("dx_codes", "[]")))
+     sub_dx = _clean_codes(_j(sub.get("sub_dx_codes", "[]")))
+-    dx_score = score_em_dx(ak_dx, sub_dx, dx_w_adj, overcoding_penalty)["score"]
++    dx_sc = score_em_dx(ak_dx, sub_dx, dx_w_adj, overcoding_penalty, cfg)
++    dx_score = dx_sc["score"]
+ 
+     coding_accuracy_total = em_level_score + cpt_score + dx_score
+ 
+@@ -732,7 +790,8 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+         risk_element_score = _element_score(risk_fields, ak, sub, weights.get("risk", 0.0))
+         reasoning_accuracy_total = copa_element_score + dr_element_score + risk_element_score
+ 
+-    total_score = round(coding_accuracy_total + reasoning_accuracy_total, 1)
++    # Parts may go below zero on extra codes; the chart cannot.
++    total_score = max(0.0, round(coding_accuracy_total + reasoning_accuracy_total, 1))
+     pass_threshold = cfg.get("pass_threshold", 80.0)
+     pass_fail = "PASS" if total_score >= pass_threshold else "FAIL"
+ 
+@@ -754,6 +813,12 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+         "sub_critical_care_minutes": _minutes(sub.get("sub_critical_care_minutes")),
+         "pointer_errors": pointer_errors,
+         "unit_errors": unit_errors,
++        "modifier_errors": modifier_errors,
++        "cpt_extra": cpt_extra,
++        "cpt_deduction": cpt_deduction,
++        "cpt_applies": bool(ak_cpt_rows),
++        "dx_extra": dx_sc["over"],
++        "dx_deduction": dx_sc["penalty"],
+         "modifier_mismatch": modifier_mismatch,
+         "ak_em_modifier": ak_mod_n,
+         "sub_em_modifier": sub_mod_n,
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index 9c02b2f..29ca787 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -89,7 +89,15 @@ class SubmitPracticeSession(BaseModel):
+ 
+ 
+ def _em_scoring_cfg(db):
+-    """Load the E/M scoring config, falling back to defaults."""
++    """
++    The E/M scoring config — one row for E/M and ED Profee alike — falling
++    back to defaults. The ONE loader: submit and every re-grade read it, so a
++    chart cannot be graded on two configs.
++
++    Extra-code points and cap come from the INPATIENT settings (user,
++    2026-12): one rule for an extra code everywhere it applies, set in one
++    place. The E/M row's own over-coding switch still turns it off for E/M.
++    """
+     from sqlalchemy import text
+     row = db.execute(text(
+         "SELECT line1_weight, line2_weight, em_level_weight, cpt_weight, dx_weight, "
+@@ -97,14 +105,21 @@ def _em_scoring_cfg(db):
+         "FROM em_scoring_configs WHERE id=1"
+     )).fetchone()
+     if not row:
+-        return {"line1_weight": 70.0, "line2_weight": 30.0,
+-                "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
+-                "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
+-                "pass_threshold": 80.0, "overcoding_penalty": True}
+-    return {"line1_weight": row[0], "line2_weight": row[1],
+-            "em_level_weight": row[2], "cpt_weight": row[3], "dx_weight": row[4],
+-            "copa_weight": row[5], "dr_weight": row[6], "risk_weight": row[7],
+-            "pass_threshold": row[8], "overcoding_penalty": bool(row[9])}
++        cfg = {"line1_weight": 70.0, "line2_weight": 30.0,
++               "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
++               "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
++               "pass_threshold": 80.0, "overcoding_penalty": True}
++    else:
++        cfg = {"line1_weight": row[0], "line2_weight": row[1],
++               "em_level_weight": row[2], "cpt_weight": row[3], "dx_weight": row[4],
++               "copa_weight": row[5], "dr_weight": row[6], "risk_weight": row[7],
++               "pass_threshold": row[8], "overcoding_penalty": bool(row[9])}
++    ip = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
++    pts = getattr(ip, "extra_code_points", None)
++    cap = getattr(ip, "extra_code_cap", None)
++    cfg["extra_code_points"] = 1.0 if pts is None else float(pts)
++    cfg["extra_code_cap"] = 2.0 if cap is None else float(cap)
++    return cfg
+ 
+ 
+ def _em_submission_dict(em_data: dict) -> dict:
+@@ -214,7 +229,7 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
+         items.append({
+             "section": "Coding Accuracy",
+             "issue": f"E/M modifier mismatch — key {scoring.get('ak_em_modifier') or '(none)'}, "
+-                     f"coded {scoring.get('sub_em_modifier') or '(none)'}; level points not earned",
++                     f"coded {scoring.get('sub_em_modifier') or '(none)'}; 30% of the E/M level points lost",
+             "ak_code": scoring.get("ak_em_modifier", ""),
+             "coder_code": scoring.get("sub_em_modifier", ""),
+         })
+@@ -240,6 +255,24 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
+             "ak_code": str(scoring.get("ak_critical_care_minutes") or ""),
+             "coder_code": str(scoring.get("sub_critical_care_minutes") or ""),
+         })
++    for me in scoring.get("modifier_errors", []):
++        items.append({
++            "section": "Coding Accuracy",
++            "issue": f"Modifier on CPT {me['code']} — key {me['ak']}, coded {me['sub']}; "
++                     f"30% of this line's points lost",
++            "ak_code": me["ak"], "coder_code": me["sub"],
++        })
++    for part, n_key, ded_key in (("Dx", "dx_extra", "dx_deduction"),
++                                 ("CPT", "cpt_extra", "cpt_deduction")):
++        n = scoring.get(n_key) or 0
++        if n:
++            ded = scoring.get(ded_key) or 0.0
++            items.append({
++                "section": "Coding Accuracy",
++                "issue": (f"{n} extra {part} code{'s' if n != 1 else ''} beyond the key — "
++                          + (f"-{ded:g} pts" if ded else "no deduction set")),
++                "ak_code": "", "coder_code": "",
++            })
+     for ue in scoring.get("unit_errors", []):
+         items.append({
+             "section": "Coding Accuracy",
+@@ -257,6 +290,15 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
+     # No procedures on the key means no CPT line to score. The row read
+     # "CPT: 0.0/0.0 pts", which looks like a component the coder lost rather
+     # than one that does not apply.
++    if not (scoring.get("applied_weights") or {}).get("cpt") and scoring.get("cpt_extra"):
++        # The key has no procedures, so the part does not apply — but extra
++        # lines still cost points, and the review reads them from this row.
++        sub_cpts = normalise_cpts(_em_submission_dict(em).get("sub_procedure_cpts", []))
++        items.append({
++            "section": "Coding Accuracy",
++            "issue": f"CPT: {scoring.get('cpt_score', 0):.1f} pts (none expected)",
++            "ak_code": "[]", "coder_code": json.dumps(sub_cpts),
++        })
+     if (scoring.get("applied_weights") or {}).get("cpt"):
+         ak_cpts = normalise_cpts(ak.get("procedure_cpts", "[]"))
+         sub_cpts = normalise_cpts(_em_submission_dict(em).get("sub_procedure_cpts", []))
+@@ -689,23 +731,9 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
+         for entry in payload.entries:
+             _upsert_ed_practice_result(db, session_id, entry, specialty)
+     elif is_em_batch:
+-        # E/M MDM: auto-grade against em_answer_keys using MDM scoring engine
+-        cfg_row = db.execute(text(
+-            "SELECT line1_weight, line2_weight, em_level_weight, cpt_weight, dx_weight, "
+-            "copa_weight, dr_weight, risk_weight, pass_threshold, overcoding_penalty "
+-            "FROM em_scoring_configs WHERE id=1"
+-        )).fetchone()
+-        cfg = {
+-            "line1_weight": cfg_row[0], "line2_weight": cfg_row[1],
+-            "em_level_weight": cfg_row[2], "cpt_weight": cfg_row[3], "dx_weight": cfg_row[4],
+-            "copa_weight": cfg_row[5], "dr_weight": cfg_row[6], "risk_weight": cfg_row[7],
+-            "pass_threshold": cfg_row[8], "overcoding_penalty": bool(cfg_row[9]),
+-        } if cfg_row else {
+-            "line1_weight": 70, "line2_weight": 30,
+-            "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
+-            "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
+-            "pass_threshold": 80, "overcoding_penalty": True,
+-        }
++        # E/M MDM: auto-grade against em_answer_keys using MDM scoring engine.
++        # The same loader every re-grade uses, so submit and re-grade agree.
++        cfg = _em_scoring_cfg(db)
+         for entry in payload.entries:
+             em = entry.em_data or {}
+             # Build sub dict with sub_ prefix for grading engine
+diff --git a/backend/services/practice_review.py b/backend/services/practice_review.py
+index 700c45c..081d5b9 100644
+--- a/backend/services/practice_review.py
++++ b/backend/services/practice_review.py
+@@ -467,7 +467,7 @@ def _em_sections(r: dict, ak: Optional[dict], em: Optional[dict], cfg: Optional[
+     dx_k, dx_c = [_norm(c) for c in shown_k], [_norm(c) for c in shown_c]
+     dx_pts, dx_out = _fb_points(feedback, "Dx:")
+     weight = dx_out if dx_out is not None else 0.0
+-    sc = score_em_dx(dx_k, dx_c, weight, bool((cfg or {}).get("overcoding_penalty", True)))
++    sc = score_em_dx(dx_k, dx_c, weight, bool((cfg or {}).get("overcoding_penalty", True)), cfg)
+     dx_rows = []
+     consumed = None
+     if dx_k or dx_c:
+@@ -517,7 +517,8 @@ def _em_sections(r: dict, ak: Optional[dict], em: Optional[dict], cfg: Optional[
+     if cpt_k or cpt_c:
+         pts, out = _fb_points(feedback, "CPT:")
+         notes = [f["issue"] for f in feedback
+-                 if str(f.get("issue") or "").startswith("Dx pointers on CPT")]
++                 if str(f.get("issue") or "").startswith(("Dx pointers on CPT", "Modifier on CPT"))
++                 or " extra CPT code" in str(f.get("issue") or "")]
+         sections.append(_section("cpt", "CPT / Procedures", "Coding",
+                                  _set_rows("CPT", cpt_k, cpt_c, _cpt_note, kind="cpt"), pts, out,
+                                  "; ".join(notes) or None))
+diff --git a/backend/tests/test_em_grading.py b/backend/tests/test_em_grading.py
+index 6d42b76..d003c0d 100644
+--- a/backend/tests/test_em_grading.py
++++ b/backend/tests/test_em_grading.py
+@@ -321,8 +321,8 @@ class TestEMSubmissionCarriesPointers:
+ 
+ class TestEMModifier:
+     """
+-    Graded exactly like a CPT modifier: the code+modifier PAIR must match, so a
+-    missing or wrong modifier 25 costs the E/M level component outright.
++    Graded exactly like a CPT modifier (user, 2026-12): the right code with a
++    missing or wrong modifier keeps 70% of the E/M level component.
+     """
+ 
+     def test_matching_modifier_scores(self):
+@@ -330,14 +330,16 @@ class TestEMModifier:
+         assert res["em_level_score"] > 0
+         assert not res["modifier_mismatch"]
+ 
+-    def test_missing_modifier_loses_the_level(self):
++    def test_missing_modifier_keeps_70_percent_of_the_level(self):
++        full = grade({"em_modifier": "25"}, {"sub_em_modifier": "25"})["em_level_score"]
+         res = grade({"em_modifier": "25"}, {"sub_em_modifier": ""})
+-        assert res["em_level_score"] == 0
++        assert res["em_level_score"] == pytest.approx(full * 0.7, abs=0.01)
+         assert res["modifier_mismatch"]
+ 
+-    def test_unexpected_modifier_loses_the_level(self):
++    def test_unexpected_modifier_keeps_70_percent_of_the_level(self):
++        full = grade({"em_modifier": ""}, {"sub_em_modifier": ""})["em_level_score"]
+         res = grade({"em_modifier": ""}, {"sub_em_modifier": "25"})
+-        assert res["em_level_score"] == 0
++        assert res["em_level_score"] == pytest.approx(full * 0.7, abs=0.01)
+         assert res["modifier_mismatch"]
+ 
+     def test_both_blank_is_fine(self):
+diff --git a/backend/tests/test_em_scoring_rules.py b/backend/tests/test_em_scoring_rules.py
+new file mode 100644
+index 0000000..d7dd874
+--- /dev/null
++++ b/backend/tests/test_em_scoring_rules.py
+@@ -0,0 +1,162 @@
++"""
++E/M and ED Profee scoring rules (user, 2026-12), held through the real submit
++path in both specialties:
++
++* the E/M code must match the key exactly — 99284 or 99204 for a 99214 key
++  used to score full marks because they share the complexity word;
++* a right code with the wrong modifier keeps 70% of its points, on the E/M
++  line and on a CPT line alike;
++* an extra Dx or CPT code costs the INPATIENT extra-code points, capped per
++  part, and still costs them when the key has none in that part;
++* stored results move onto the rules through the E/M re-score.
++"""
++import json
++
++import pytest
++from sqlalchemy import text
++
++from conftest import make_chart
++from models import Batch, BatchStatus, ScoringConfig, Specialty
++from routers.practicelab_pkg.shared import MASTER_PASSPHRASE
++from test_practice_submission_phase3a import _coder_session, _em_entry, _em_key_payload
++
++SPECS = [Specialty.EM, Specialty.ED_PROFEE]
++
++
++def _submit(client, db, spec, number, key_changes=None, entry_changes=None):
++    chart = make_chart(db, specialty=spec.value, chart_number=number)
++    db.commit()
++    key = {**_em_key_payload(chart.id, spec), **(key_changes or {})}
++    assert client.post("/practicelab/em/answer-key", json=key).status_code == 200
++    session = _coder_session(client, spec, chart.id)
++    entry = _em_entry(chart.id, spec)
++    entry["em_data"].update(entry_changes or {})
++    r = client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
++                    json={"entries": [entry]})
++    assert r.status_code == 200, r.text
++    return chart, session, r.json()["results"][0]
++
++
++def _total(db, session, chart):
++    db.expire_all()
++    return db.execute(text(
++        "SELECT total_score FROM practice_results WHERE session_id=:s AND chart_id=:c"),
++        {"s": session["session_id"], "c": chart.id}).scalar()
++
++
++def _issues(result):
++    return [str(f.get("issue") or "") for f in result.get("feedback") or []]
++
++
++@pytest.mark.parametrize("spec,wrong", [
++    (Specialty.EM, "99284"),         # ED code on an office visit
++    (Specialty.EM, "99204"),         # new patient for established, same "Moderate"
++    (Specialty.ED_PROFEE, "99214"),  # office code on an ED chart
++    (Specialty.ED_PROFEE, "99204"),
++], ids=lambda v: getattr(v, "value", v))
++def test_a_code_from_another_ladder_earns_no_level_points(client, db, spec, wrong):
++    chart, s, res = _submit(client, db, spec, f"EMR{spec.name[:3]}{wrong}",
++                            entry_changes={"em_code": wrong})
++    assert _total(db, s, chart) < 100
++    assert any(i.startswith("E/M Level: 0.0/") for i in _issues(res))
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_the_exact_code_still_scores_full(client, db, spec):
++    chart, s, _ = _submit(client, db, spec, f"EMRFULL{spec.name[:3]}")
++    assert _total(db, s, chart) == 100
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_a_wrong_em_modifier_keeps_70_percent_of_the_level(client, db, spec):
++    chart, s, res = _submit(client, db, spec, f"EMRMOD{spec.name[:3]}",
++                            key_changes={"em_modifier": "25"})
++    level = next(i for i in _issues(res) if i.startswith("E/M Level:"))
++    earned, out_of = [float(x) for x in level.split(":")[1].split("pts")[0].split("/")]
++    assert earned == pytest.approx(out_of * 0.7, abs=0.06)
++    assert any("30% of the E/M level points lost" in i for i in _issues(res))
++
++
++@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
++def test_a_wrong_cpt_modifier_keeps_70_percent_of_the_line(client, db, spec):
++    rows = [{"code": "20610", "modifier": "LT", "pointers": ["1"], "units": 1}]
++    chart, s, res = _submit(client, db, spec, f"EMRCPT{spec.name[:3]}",
++                            entry_changes={"em_cpt": rows})
++    cpt = next(i for i in _issues(res) if i.startswith("CPT:"))
++    earned, out_of = [float(x) for x in cpt.split(":")[1].split("pts")[0].split("/")]
++    assert earned == pytest.approx(out_of * 0.7, abs=0.06)
++    assert any(i.startswith("Modifier on CPT 20610") for i in _issues(res))
++
++
++def _ip_extra(db, points, cap):
++    row = db.query(ScoringConfig).filter_by(specialty_type="IP").first()
++    if row is None:
++        row = ScoringConfig(specialty_type="IP", pdx_weight=20, sdx_weight=20, pcs_weight=20,
++                            drg_weight=40, pass_threshold=80, overcoding_penalty=True)
++        db.add(row)
++    row.extra_code_points, row.extra_code_cap = points, cap
++    db.commit()
++
++
++@pytest.mark.parametrize("points,cap,expected", [(1, 2, 98), (0, 2, 100), (3, 5, 95)])
++def test_extra_diagnoses_follow_the_inpatient_setting(client, db, points, cap, expected):
++    _ip_extra(db, points, cap)
++    try:
++        extra = [{"code": "E11.9"}, {"code": "I10"}, {"code": "E78.5"},
++                 {"code": "K21.9"}, {"code": "Z79.4"}]       # three beyond the key's two
++        chart, s, res = _submit(client, db, Specialty.EM, f"EMRX{points}{cap}",
++                                entry_changes={"em_dx": extra})
++        assert _total(db, s, chart) == expected
++        assert any("3 extra Dx codes beyond the key" in i for i in _issues(res))
++    finally:
++        db.query(ScoringConfig).filter_by(specialty_type="IP").delete()
++        db.commit()
++
++
++def test_extra_cpt_costs_points_when_the_key_has_none(client, db):
++    chart, s, res = _submit(
++        client, db, Specialty.ED_PROFEE, "EMRNOCPT",
++        key_changes={"procedure_cpts": []},
++        entry_changes={"em_cpt": [{"code": "93000", "modifier": "", "units": 1},
++                                  {"code": "36415", "modifier": "", "units": 1}]})
++    assert _total(db, s, chart) == 98
++    assert any(i.startswith("CPT: -2.0 pts (none expected)") for i in _issues(res))
++    review = client.get(f"/practicelab/practice-sessions/{s['session_id']}/review").json()
++    cpt = next(sec for c in review["charts"] for sec in c["review"]["sections"]
++               if sec["key"] == "cpt")
++    assert cpt["points"] == -2.0
++
++
++def test_rescore_moves_stored_results_onto_the_rules(client, db):
++    chart, s, _ = _submit(client, db, Specialty.EM, "EMRRESCORE",
++                          entry_changes={"em_code": "99284"})
++    now = _total(db, s, chart)
++    # A result stored under the old rule, which passed the wrong ladder.
++    db.execute(text("UPDATE practice_results SET total_score=100 WHERE session_id=:s"),
++               {"s": s["session_id"]})
++    db.commit()
++
++    preview = client.post("/practicelab/config/scoring/rescore-em",
++                          json={"include_closed": False, "apply": False}).json()
++    assert preview["applied"] is False and preview["changed"] >= 1
++    assert _total(db, s, chart) == 100                    # preview wrote nothing
++
++    refused = client.post("/practicelab/config/scoring/rescore-em",
++                          json={"include_closed": False, "apply": True, "passphrase": "no"})
++    assert refused.status_code == 403
++
++    db.query(Batch).filter(Batch.id == s["batch_id"]).update({"status": BatchStatus.CLOSED})
++    db.commit()
++    held = client.post("/practicelab/config/scoring/rescore-em",
++                       json={"include_closed": False, "apply": True,
++                             "passphrase": MASTER_PASSPHRASE, "updated_by": "T"}).json()
++    assert held["skipped_closed"] >= 1 and _total(db, s, chart) == 100
++
++    done = client.post("/practicelab/config/scoring/rescore-em",
++                       json={"include_closed": True, "apply": True,
++                             "passphrase": MASTER_PASSPHRASE, "updated_by": "T"}).json()
++    assert done["applied"] is True and _total(db, s, chart) == now
++    logged = db.execute(text(
++        "SELECT details FROM session_events WHERE batch_id=:b AND action='rescore'"),
++        {"b": s["batch_id"]}).scalars().all()
++    assert logged and "E/M rules" in logged[0]
+diff --git a/backend/tests/test_practice_review.py b/backend/tests/test_practice_review.py
+index 514fddc..2b793a3 100644
+--- a/backend/tests/test_practice_review.py
++++ b/backend/tests/test_practice_review.py
+@@ -169,13 +169,14 @@ def test_a_single_diagnosis_key_puts_the_whole_weight_on_the_primary():
+     assert _dx(["I10"], key=("E11.9",)) == 0.0
+ 
+ 
+-def test_over_coding_still_costs_one_key_code_share():
+-    # full 35, one extra code beyond three: -35/3
+-    assert _dx(["E11.9", "I10", "J45.909", "R05.9"]) == round(35 - 35 / 3, 2)
++def test_over_coding_costs_the_extra_code_points():
++    # The inpatient rule: 1 point per extra code (default), whatever the part is worth.
++    assert _dx(["E11.9", "I10", "J45.909", "R05.9"]) == 34.0
+ 
+ 
+-def test_no_key_diagnoses_still_earns_full_credit():
+-    assert _dx(["I10"], key=()) == 35.0
++def test_no_key_diagnoses_earns_full_credit_less_extras():
++    assert _dx([], key=()) == 35.0
++    assert _dx(["I10"], key=()) == 34.0
+ 
+ 
+ def test_the_grader_applies_the_primary_rule_end_to_end():
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 4f13792..df7f836 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -108,6 +108,13 @@ export async function rescoreInpatientResults(payload: {
+   return data
+ }
+ 
++export async function rescoreEmResults(payload: {
++  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
++}) {
++  const { data } = await api.post('/practicelab/config/scoring/rescore-em', payload)
++  return data
++}
++
+ export async function updateScoringConfig(payload: {
+   specialty_type: string; pdx_weight: number; sdx_weight: number;
+   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
+diff --git a/frontend/src/pages/practicelab/ScoringConfigView.tsx b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+index 3dc0acd..f60e035 100644
+--- a/frontend/src/pages/practicelab/ScoringConfigView.tsx
++++ b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
+ import { Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
+-import { rescoreInpatientResults } from '../../api/practicelabApi'
++import { rescoreInpatientResults, rescoreEmResults } from '../../api/practicelabApi'
+ import { trainerName } from './shared'
+ import styles from './styles'
+ 
+@@ -145,7 +145,7 @@ export function ScoringConfigView() {
+       <div style={styles.sectionTitle}>Scoring Configuration</div>
+       <div style={styles.warnBox}>
+         ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
+-        {tab === 'IP' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
++        {tab === 'IP' || tab === 'EM' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
+       </div>
+ 
+       <div style={styles.chipRow}>
+@@ -238,6 +238,11 @@ export function ScoringConfigView() {
+               onChange={e => updateEmField('overcoding_penalty', e.target.checked)} />
+             Deduct for extra Dx or CPT codes beyond the answer key
+           </label>
++          <div style={{ ...styles.hint, marginTop: 6 }}>
++            Uses the IP-DRG extra-code setting: {form.IP?.extra_code_points ?? 1} point{(form.IP?.extra_code_points ?? 1) === 1 ? '' : 's'} per
++            extra code, at most {form.IP?.extra_code_cap ?? 2} per part (Dx, CPT). Change it on the IP-DRG tab.
++            A right code with the wrong modifier keeps 70% of its points. These settings apply to E/M and ED Profee alike.
++          </div>
+         </div>
+ 
+         <div style={styles.configSection}>
+@@ -256,6 +261,7 @@ export function ScoringConfigView() {
+             </div>
+           )}
+         </div>
++        <RescorePanel scope="EM" passphrase={passphrase} />
+       </>)}
+ 
+       {/* ── IP / OP Config ── */}
+@@ -412,7 +418,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
+     if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
+     setBusy(true)
+     try {
+-      const send = rescoreInpatientResults
++      const send = scope === 'IP' ? rescoreInpatientResults : rescoreEmResults
+       const r = await send({ include_closed: includeClosed, apply,
+         passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
+       setReport(r)
+-- 
+2.43.0
+

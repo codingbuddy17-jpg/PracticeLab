@@ -1,0 +1,401 @@
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 427e0f5..4f13792 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -101,12 +101,20 @@ export async function getScoringConfigs() {
+   return data
+ }
+ 
++export async function rescoreInpatientResults(payload: {
++  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
++}) {
++  const { data } = await api.post('/practicelab/config/scoring/rescore-ip', payload)
++  return data
++}
++
+ export async function updateScoringConfig(payload: {
+   specialty_type: string; pdx_weight: number; sdx_weight: number;
+   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
+   facility_level_weight?: number; profee_level_weight?: number;
+   pass_threshold: number; drg_triggers: string[];
+   overcoding_penalty: boolean;
++  extra_code_points?: number; extra_code_cap?: number;
+   weighted_enabled: boolean; dpo_enabled: boolean; dpo_pass_threshold: number;
+   passphrase: string; updated_by: string;
+ }) {
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 9834e92..fe62950 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -23,6 +23,8 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'join-open': { text: 'Joining opened', colour: '#6b7280' },
+   'join-close': { text: 'Joining closed', colour: '#6b7280' },
+   'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
++  drg_decision: { text: 'DRG decision', colour: '#7c3aed' },
++  rescore: { text: 'Re-scored', colour: '#0f766e' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index a84455d..f7d5e2d 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -1811,7 +1811,13 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+         <CheckCircle size={28} color="#059669" />
+         <div>
+           <div style={{ fontSize: 20, fontWeight: 800 }}>Practice Complete — {coderName}</div>
+-          <div style={{ fontSize: 13, color: '#6b7280' }}>Average score: {avg.toFixed(1)}%</div>
++          <div style={{ fontSize: 13, color: '#6b7280' }}>
++            {/* A chart waiting on the trainer's DRG decision has no score yet;
++                averaging none of them is not 0%. */}
++            {results.some(r => r.total_score !== null)
++              ? `Average score: ${avg.toFixed(1)}%${results.some((r: any) => r.drg_pending) ? ' (charts awaiting DRG review not included)' : ''}`
++              : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
++          </div>
+         </div>
+         {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
+       </div>
+@@ -1821,6 +1827,12 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+           return (
+             <div key={i} style={reviewCardStyle}>
+               <ReviewHeader chartNumber={r.chart_number} score={r.total_score} passFail={r.pass_fail} flagged={r.flagged} />
++              {(r as any).drg_pending && (
++                <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a',
++                              borderRadius: 6, padding: '6px 10px', margin: '6px 0' }}>
++                  Score pending: your trainer is reviewing the DRG on this chart.
++                </div>
++              )}
+               <DpoStrip dpo={r.dpo} />
+               {/* On an inpatient chart the notes box IS the physician query. */}
+               <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index 95221ce..e873c1b 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -1201,6 +1201,7 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+   const [rubrics, setRubrics] = useState<Record<number, any>>({})
+   const [scoring, setScoring] = useState<number | null>(null)
+   const [drgSaving, setDrgSaving] = useState<number | null>(null)
++  const [drgChanging, setDrgChanging] = useState<number | null>(null)
+   const [querySaving, setQuerySaving] = useState<number | null>(null)
+   const [queryNotes, setQueryNotes] = useState<Record<number, string>>({})
+ 
+@@ -1231,7 +1232,8 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+         drg_error: drgError,
+         reviewed_by: 'Trainer',
+       })
+-      toast.success(drgError ? 'DRG marked as error — score set to 0' : 'DRG confirmed correct — full DRG score applied')
++      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
++      setDrgChanging(null)
+       onRefresh()
+     } catch {
+       toast.error('Failed to save DRG review')
+@@ -1373,7 +1375,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+             }
+ 
+             // IP / OP view
+-            const noAK = c.total_score === null && c.pass_fail === null
++            // A flagged chart has no total until the DRG is decided, so a
++            // missing total alone no longer means "no answer key".
++            const noAK = c.total_score === null && c.pass_fail === null && !c.drg_flag
+             const hasDRG = c.drg_flag && !noAK
+             const drgDone = c.drg_reviewed
+             const borderColor = noAK ? '#fed7aa' : hasDRG && !drgDone ? '#fca5a5' : '#e5e7eb'
+@@ -1386,7 +1390,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+                   flagged={c.flagged}>
+                   {noAK && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚠ No Answer Key</span>}
+                   {hasDRG && !drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fee2e2', color: '#b91c1c' }}>⚑ DRG Review Needed</span>}
+-                  {hasDRG && drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ DRG Reviewed{c.drg_override ? ` — ${c.drg_override}` : ''}</span>}
++                  {hasDRG && drgDone && (c.drg_override === 'Y'
++                    ? <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef2f2', color: '#b91c1c' }}>DRG wrong · decided</span>
++                    : <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>DRG correct · decided</span>)}
+                   {c.query_flag && !c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚑ Query Review Needed</span>}
+                   {c.query_flag && c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ Query Reviewed</span>}
+                 </ReviewHeader>
+@@ -1420,32 +1426,42 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
+                     {hasDRG && (
+                       <div style={{ marginTop: 10, padding: '10px 12px', background: drgDone ? '#f0fdf4' : '#fff1f2', borderRadius: 8, border: `1px solid ${drgDone ? '#bbf7d0' : '#fecaca'}` }}>
+                         <div style={{ fontSize: 12, fontWeight: 700, color: drgDone ? '#059669' : '#dc2626', marginBottom: 6 }}>
+-                          {drgDone ? '✓ DRG Reviewed' : '⚑ DRG Review Required'}
++                          {drgDone ? '✓ DRG decided' : '⚑ DRG review needed — score pending'}
+                         </div>
+                         <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 8 }}>
+                           {drgDone
+-                            ? `Reviewed by Trainer${c.drg_override ? ` — confirmed DRG/PDx: ${c.drg_override}` : ' — no override needed'}`
+-                            : 'This chart has a DRG flag. Confirm the submitted code is acceptable or enter the correct DRG/PDx code below.'}
++                            ? (c.drg_override === 'Y'
++                                ? `DRG wrong — DRG earns 0 points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`
++                                : `DRG correct — DRG earns its points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`)
++                            : 'The coding differs from the key in a way that can move the DRG. The chart has no score, and is left out of averages, until you decide.'}
+                         </div>
+-                        {!drgDone && (
+-                          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+-                            <div style={{ fontSize: 11, color: '#6b7280', marginRight: 4 }}>DRG Change?</div>
++                        {(!drgDone || drgChanging === c.chart_id) && (
++                          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
++                            <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginRight: 4 }}>Is the coder's DRG correct?</div>
+                             <button
+-                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
++                              style={{ padding: '6px 18px', background: '#059669', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
+                               disabled={drgSaving === c.chart_id}
+-                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
++                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, false)}
+                             >
+-                              Yes — DRG Error (0 pts)
++                              DRG correct
+                             </button>
+                             <button
+-                              style={{ padding: '6px 18px', background: '#059669', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
++                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
+                               disabled={drgSaving === c.chart_id}
+-                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, false)}
++                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
+                             >
+-                              No — DRG Correct (full pts)
++                              DRG wrong (0 pts)
+                             </button>
++                            {drgDone && (
++                              <button style={{ background: 'none', border: 'none', color: '#6b7280', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
++                                onClick={() => setDrgChanging(null)}>Cancel</button>
++                            )}
+                           </div>
+                         )}
++                        {drgDone && drgChanging !== c.chart_id && (
++                          <button style={{ background: 'none', border: 'none', padding: 0, color: '#2563eb', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
++                            onClick={() => setDrgChanging(c.chart_id)}>Change decision</button>
++                        )}
+                       </div>
+                     )}
+                   </>
+diff --git a/frontend/src/pages/practicelab/DRGReviewView.tsx b/frontend/src/pages/practicelab/DRGReviewView.tsx
+index 4a32203..ee4b0aa 100644
+--- a/frontend/src/pages/practicelab/DRGReviewView.tsx
++++ b/frontend/src/pages/practicelab/DRGReviewView.tsx
+@@ -23,7 +23,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
+     try {
+       await submitDRGDecision(resultId, drgError, trainerName())
+       setRows(r => r.filter(x => x.result_id !== resultId))
+-      toast.success(drgError ? 'Marked as DRG error (0 pts)' : 'Confirmed correct DRG (40 pts)')
++      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
+     } catch { toast.error('Failed to save decision') }
+     finally { setSubmitting(s => ({ ...s, [resultId]: false })) }
+   }
+@@ -44,8 +44,8 @@ export function DRGReviewView({ batchId, onDone }: any) {
+     <div style={styles.section}>
+       <div style={styles.sectionTitle}>DRG Review</div>
+       <p style={styles.helpText}>
+-        Review flagged cases. Confirm if the DRG is correct (40 pts) or mark as DRG error (0 pts).
+-        Results are finalized after all rows are reviewed.
++        Each chart below differs from the key in a way that can move the DRG. It has no score,
++        and is left out of averages, until you answer: is the coder's DRG correct?
+       </p>
+       {rows.length === 0 ? (
+         <div style={styles.empty}>
+@@ -60,7 +60,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
+               <span style={{ fontWeight: 700 }}>{r.coder_name}</span>
+               <span style={styles.badge}>{r.chart_number}</span>
+               <span style={{ fontSize: 12, color: '#6b7280' }}>
+-                PDx {r.pdx_score} + SDx {r.sdx_score} + PCS {r.pcs_score || 0} = {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts (before DRG)
++                Codes {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts · DRG worth {r.drg_points ?? 40} pts on this chart
+               </span>
+             </div>
+             {r.feedback?.length > 0 && (
+@@ -76,14 +76,15 @@ export function DRGReviewView({ batchId, onDone }: any) {
+                 ))}
+               </div>
+             )}
++            <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', margin: '10px 0 6px' }}>Is the coder's DRG correct?</div>
+             <div style={styles.drgActions}>
+               <button style={{ ...styles.outlineBtn, borderColor: '#16a34a', color: '#16a34a' }}
+                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, false)}>
+-                ✓ DRG Correct (+40 pts)
++                ✓ DRG correct (+{r.drg_points ?? 40} pts)
+               </button>
+               <button style={{ ...styles.outlineBtn, borderColor: '#dc2626', color: '#dc2626' }}
+                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, true)}>
+-                ✗ DRG Error (0 pts)
++                ✗ DRG wrong (0 pts)
+               </button>
+             </div>
+           </div>
+diff --git a/frontend/src/pages/practicelab/ScoringConfigView.tsx b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+index 6064782..3dc0acd 100644
+--- a/frontend/src/pages/practicelab/ScoringConfigView.tsx
++++ b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+@@ -2,11 +2,12 @@ import { useState, useEffect } from 'react'
+ import { Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
++import { rescoreInpatientResults } from '../../api/practicelabApi'
+ import { trainerName } from './shared'
+ import styles from './styles'
+ 
+ const ALL_DRG_TRIGGERS = [
+-  { key: 'pdx_mismatch', label: 'PDx code or POA mismatch' },
++  { key: 'pdx_mismatch', label: 'PDx code mismatch (a POA-only difference does not move the DRG)' },
+   { key: 'ccmcc_missing', label: 'CC/MCC SDx from AK missing from coder' },
+   { key: 'pcs_undercoded', label: 'PCS under-coded (missed AK procedures)' },
+   { key: 'pcs_overcoded', label: 'PCS over-coded (extra procedures)' },
+@@ -118,6 +119,8 @@ export function ScoringConfigView() {
+         pass_threshold: f.pass_threshold,
+         drg_triggers: tab === 'IP' ? (f.drg_triggers || []) : [],
+         overcoding_penalty: f.overcoding_penalty,
++        extra_code_points: tab === 'IP' ? (f.extra_code_points ?? 1) : undefined,
++        extra_code_cap: tab === 'IP' ? (f.extra_code_cap ?? 2) : undefined,
+         weighted_enabled: f.weighted_enabled ?? true,
+         dpo_enabled: f.dpo_enabled ?? true,
+         dpo_pass_threshold: f.dpo_pass_threshold ?? 80,
+@@ -141,8 +144,8 @@ export function ScoringConfigView() {
+     <div style={styles.section}>
+       <div style={styles.sectionTitle}>Scoring Configuration</div>
+       <div style={styles.warnBox}>
+-        ⚠ Changes apply to <strong>future batches only</strong>. In-progress and completed batches are not affected.
+-        Requires master admin passphrase.
++        ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
++        {tab === 'IP' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
+       </div>
+ 
+       <div style={styles.chipRow}>
+@@ -229,11 +232,11 @@ export function ScoringConfigView() {
+         </div>
+ 
+         <div style={styles.configSection}>
+-          <div style={styles.configSectionTitle}>Overcoding Penalty</div>
++          <div style={styles.configSectionTitle}>Extra Codes</div>
+           <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
+             <input type="checkbox" checked={emForm.overcoding_penalty}
+               onChange={e => updateEmField('overcoding_penalty', e.target.checked)} />
+-            Penalize extra Dx or CPT codes submitted beyond the answer key count
++            Deduct for extra Dx or CPT codes beyond the answer key
+           </label>
+         </div>
+ 
+@@ -290,11 +293,33 @@ export function ScoringConfigView() {
+       </div>
+ 
+       <div style={styles.configSection}>
+-        <div style={styles.configSectionTitle}>Overcoding Penalty</div>
++        <div style={styles.configSectionTitle}>{tab === 'IP' ? 'Extra Codes' : 'Overcoding Penalty'}</div>
+         <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
+           <input type="checkbox" checked={f.overcoding_penalty} onChange={e => updateField(tab, 'overcoding_penalty', e.target.checked)} />
+           Penalize extra codes submitted beyond the answer key count
+         </label>
++        {tab === 'IP' && f.overcoding_penalty && (
++          <div style={{ marginTop: 10 }}>
++            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 13 }}>
++              <span>Deduct</span>
++              <input type="number" min={0} max={20} step={0.5} style={{ ...styles.input, width: 70 }}
++                aria-label="Points per extra code"
++                value={f.extra_code_points ?? 1}
++                onChange={e => updateField(tab, 'extra_code_points', Math.max(0, parseFloat(e.target.value) || 0))} />
++              <span>point(s) per extra code, at most</span>
++              <input type="number" min={0} max={100} step={0.5} style={{ ...styles.input, width: 70 }}
++                aria-label="Most points one section can lose"
++                value={f.extra_code_cap ?? 2}
++                onChange={e => updateField(tab, 'extra_code_cap', Math.max(0, parseFloat(e.target.value) || 0))} />
++              <span>point(s) per section (SDx, PCS)</span>
++            </div>
++            <div style={{ ...styles.hint, marginTop: 6 }}>
++              {(f.extra_code_points ?? 1) === 0 || (f.extra_code_cap ?? 2) === 0
++                ? 'No deduction: extra codes are reported to the coder but cost nothing.'
++                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included.`}
++            </div>
++          </div>
++        )}
+       </div>
+ 
+       {tab === 'IP' && (
+@@ -366,7 +391,93 @@ export function ScoringConfigView() {
+           </div>
+         )}
+       </div>
++      {tab === 'IP' && <RescorePanel scope="IP" passphrase={passphrase} />}
+       </>)}
+     </div>
+   )
+ }
++
++/**
++ * Settings apply to work graded from now on. This brings results already
++ * stored onto the current inpatient rules — previewed first, written only on
++ * confirm, and closed batches only when asked for, because coders may have
++ * seen those scores.
++ */
++function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' }) {
++  const [includeClosed, setIncludeClosed] = useState(false)
++  const [busy, setBusy] = useState(false)
++  const [report, setReport] = useState<any>(null)
++
++  async function run(apply: boolean) {
++    if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
++    setBusy(true)
++    try {
++      const send = rescoreInpatientResults
++      const r = await send({ include_closed: includeClosed, apply,
++        passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
++      setReport(r)
++      if (apply) toast.success(`Re-scored: ${r.changed} of ${r.results} results changed`)
++    } catch (err: any) {
++      toast.error(err?.response?.data?.detail || 'Re-score failed')
++    } finally { setBusy(false) }
++  }
++
++  return (
++    <div style={styles.configSection}>
++      <div style={styles.configSectionTitle}>
++        Re-score Existing {scope === 'IP' ? 'Inpatient' : 'E/M and ED Profee'} Results
++      </div>
++      <div style={{ ...styles.hint, marginBottom: 8 }}>
++        Saved settings apply to charts graded from now on. To put results already stored on the current
++        rules, preview the change, then apply it.{scope === 'IP' ? ' Trainer DRG decisions are kept.' : ''}
++      </div>
++      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 10, cursor: 'pointer' }}>
++        <input type="checkbox" checked={includeClosed}
++          onChange={e => { setIncludeClosed(e.target.checked); setReport(null) }} />
++        Include closed batches (coders may already have seen those scores)
++      </label>
++      <div style={{ display: 'flex', gap: 10 }}>
++        <button style={styles.outlineBtn} disabled={busy} onClick={() => run(false)}>Preview</button>
++        <button style={report && !report.applied && report.results ? styles.primaryBtn : { ...styles.primaryBtn, opacity: 0.5 }}
++          disabled={busy || !report || report.applied || !report.results} onClick={() => run(true)}>
++          {busy ? 'Working…' : 'Apply'}
++        </button>
++      </div>
++      {report && (
++        <div style={{ marginTop: 12, fontSize: 13 }}>
++          <div style={{ fontWeight: 700, marginBottom: 6 }}>
++            {report.applied ? 'Applied' : 'Preview'}: {report.changed} of {report.results} results change
++            {scope === 'IP' && report.now_pending > 0 && ` · ${report.now_pending} wait for a DRG decision`}
++            {report.skipped_closed > 0 && ` · ${report.skipped_closed} in closed batches left as they are`}
++          </div>
++          {report.batches.length > 0 && (
++            <div style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 6 }}>
++              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
++                <thead>
++                  <tr style={{ background: '#f9fafb', textAlign: 'left', position: 'sticky', top: 0 }}>
++                    <th style={{ padding: '6px 8px' }}>Batch</th>
++                    <th style={{ padding: '6px 8px' }}>Results</th>
++                    <th style={{ padding: '6px 8px' }}>Changed</th>
++                    {scope === 'IP' && <th style={{ padding: '6px 8px' }}>DRG pending</th>}
++                    <th style={{ padding: '6px 8px' }}>Average before → after</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {report.batches.map((b: any) => (
++                    <tr key={b.batch_id} style={{ borderTop: '1px solid #f3f4f6' }}>
++                      <td style={{ padding: '6px 8px' }}>{b.batch_name || `Batch ${b.batch_id}`}{b.closed ? ' (closed)' : ''}</td>
++                      <td style={{ padding: '6px 8px' }}>{b.results}</td>
++                      <td style={{ padding: '6px 8px' }}>{b.changed}</td>
++                      {scope === 'IP' && <td style={{ padding: '6px 8px' }}>{b.now_pending}</td>}
++                      <td style={{ padding: '6px 8px' }}>{b.avg_before ?? 'NA'} → {b.avg_after ?? 'NA'}</td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
