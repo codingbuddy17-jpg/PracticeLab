@@ -1496,11 +1496,10 @@ def analytics_error_analysis(
              for m, c in sorted(months.items())]
 
     # ── Coverage ─────────────────────────────────────────────────────────────
-    # This tab reads grading_feedback. E/M and ED Profee emit free-text issue
-    # strings that do not map to the IssueType/GradingSection enums, so those
-    # rows are skipped when practice results are mirrored — they live on in
-    # practice_results.feedback and the E/M breakdown endpoint instead. Rubric
-    # specialties (Edits, Denials) produce no code-level feedback at all.
+    # This tab reads grading_feedback. E/M and ED Profee write their code
+    # errors there since CR-019-Dec; results graded before it have none until
+    # the E/M Re-score runs. Rubric specialties (Edits, Denials) produce no
+    # code-level feedback at all.
     #
     # The tab therefore under-reports for those specialties, and a silent
     # under-report is worse than a gap: "no errors in E/M" reads as a clean

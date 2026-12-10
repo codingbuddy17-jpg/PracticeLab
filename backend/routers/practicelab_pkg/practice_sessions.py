@@ -205,6 +205,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
         "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
         "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
         **dpo_result_fields(scoring.get("dpo")),
+        "code_errors": scoring.get("code_errors") or [],
     }
     return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
 
@@ -764,6 +765,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
                                         "em_dx_ak": em_dx_ak,
                                         "em_cpt_ak": em_cpt_ak,
                                         **dpo_result_fields(scoring.get("dpo")),
+                                        "code_errors": scoring.get("code_errors") or [],
                                     },
                                     feedback_items=em_feedback, ak_rec=None)
     else:
@@ -900,13 +902,16 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
             setattr(row, f, r[f])
     db.flush()
 
-    # Replace feedback rows. E/M emits free-text issue strings that don't map to
-    # the IssueType/GradingSection enums — those are skipped here and stay in
-    # practice_results.feedback + the E/M breakdown endpoint.
+    # Replace feedback rows. E/M's free-text coaching lines don't map to the
+    # IssueType/GradingSection enums and are skipped; its code errors arrive
+    # as result_kwargs["code_errors"] in the same shape IP and OP use.
     db.query(GradingFeedback).filter(GradingFeedback.result_id == row.id).delete()
     valid_sections = {s.value for s in GradingSection}
     valid_issues = {i.value for i in IssueType}
-    for item in (feedback_items or []):
+    # E/M and ED Profee: their own feedback is free text for the coder's
+    # screen; the structured code errors come with the result, so every
+    # error table reads E/M from the same place as IP and OP.
+    for item in list(feedback_items or []) + list(r.get("code_errors") or []):
         section = str(item.get("section") or "")
         issue = str(item.get("issue") or item.get("issue_type") or "")
         if section not in valid_sections or issue not in valid_issues:

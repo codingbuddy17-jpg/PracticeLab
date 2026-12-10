@@ -529,6 +529,96 @@ def em_dpo_counts(ak_code, ak_mod, sub_code, sub_mod, patient_type_ok,
             "overall": round(correct / total * 100, 1) if total else None}
 
 
+def em_code_errors(ak_code, ak_mod, sub_code, sub_mod,
+                   ak_dx, sub_dx, ak_cpt_rows, sub_cpt_rows, overcoding_penalty=True) -> list:
+    """
+    The code-level mistakes on an E/M or ED Profee chart, in the shape IP and
+    OP grading write to grading_feedback (section, issue, key code, coder
+    code). Every error table — the batch PDF, the coder PDF, Error Patterns,
+    most-missed codes — reads that table, and E/M wrote nothing to it, so an
+    E/M batch printed no error tables at all (user, 2026-12: reports must not
+    deviate between specialties).
+
+    Counted the way DPO counts (code accuracy, not points): the E/M code is a
+    CPT-section line; the key's first diagnosis is the PDx line and the rest
+    SDx; unmatched codes of the same family pair as Wrong_Code, the grader's
+    own rule. MDM reasoning is not a code and is not listed here.
+    """
+    from services.grading_engine import _near_miss_detail, pair_near_misses
+
+    out = []
+
+    def dotted(code):
+        # Compared without dots; shown with them, as IP and OP rows read.
+        return code[:3] + "." + code[3:] if code and len(code) > 3 and "." not in code else code
+
+    def add(section, issue, ak="", coder="", detail=""):
+        if section in ("PDx", "SDx"):
+            ak, coder = dotted(ak), dotted(coder)
+        out.append({"section": section, "issue": issue, "ak_code": ak or "",
+                    "coder_code": coder or "", "detail": detail or ""})
+
+    if ak_code:
+        if sub_code != ak_code:
+            if sub_code:
+                add("CPT", "Wrong_Code", ak_code, sub_code, "E/M code")
+            else:
+                add("CPT", "Missed", ak_code, "", "E/M code")
+        elif (ak_mod or "") != (sub_mod or ""):
+            add("CPT", "Wrong_Modifier", ak_code, sub_code,
+                "Modifier: %s vs %s" % (ak_mod or "(none)", sub_mod or "(none)"))
+
+    # Diagnoses, order-blind as DPO counts them.
+    left = list(sub_dx)
+    unmatched = []
+    for i, c in enumerate(ak_dx):
+        if c in left:
+            left.remove(c)
+        else:
+            unmatched.append(i)
+    pairs = dict(pair_near_misses([ak_dx[i] for i in unmatched], left, "dx"))
+    paired_coder = set()
+    for n, i in enumerate(unmatched):
+        section = "PDx" if i == 0 else "SDx"
+        if n in pairs:
+            c = left[pairs[n]]
+            paired_coder.add(pairs[n])
+            add(section, "Wrong_Code", ak_dx[i], c, _near_miss_detail(ak_dx[i], c, "dx"))
+        else:
+            add(section, "Missed", ak_dx[i])
+    dx_extra = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
+    if dx_extra:
+        add("SDx", "Over_coded", detail="%d extra code(s) submitted" % dx_extra)
+
+    # Procedures: code AND modifier, as DPO counts them.
+    used = [False] * len(sub_cpt_rows)
+    ak_left = []
+    for a in ak_cpt_rows:
+        hit = next((i for i, s in enumerate(sub_cpt_rows)
+                    if not used[i] and s["code"] == a["code"]), None)
+        if hit is None:
+            ak_left.append(a)
+            continue
+        used[hit] = True
+        s = sub_cpt_rows[hit]
+        if (s.get("modifier") or "") != (a.get("modifier") or ""):
+            add("CPT", "Wrong_Modifier", a["code"], s["code"],
+                "Modifier: %s vs %s" % (a.get("modifier") or "(none)", s.get("modifier") or "(none)"))
+    sub_left = [s for i, s in enumerate(sub_cpt_rows) if not used[i]]
+    cpairs = dict(pair_near_misses([a["code"] for a in ak_left],
+                                   [s["code"] for s in sub_left], "cpt"))
+    for n, a in enumerate(ak_left):
+        if n in cpairs:
+            c = sub_left[cpairs[n]]["code"]
+            add("CPT", "Wrong_Code", a["code"], c, _near_miss_detail(a["code"], c, "cpt"))
+        else:
+            add("CPT", "Missed", a["code"])
+    cpt_extra = max(0, len(sub_cpt_rows) - len(ak_cpt_rows)) if overcoding_penalty else 0
+    if cpt_extra:
+        add("CPT", "Over_coded", detail="%d extra code(s) submitted" % cpt_extra)
+    return out
+
+
 def dpo_result_fields(dpo: Optional[dict]) -> dict:
     """The grading_results columns an E/M chart's DPO is stored in."""
     if not dpo or dpo.get("overall") is None:
@@ -862,8 +952,12 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
     pass_threshold = cfg.get("pass_threshold", 80.0)
     pass_fail = "PASS" if total_score >= pass_threshold else "FAIL"
 
+    code_errors = em_code_errors(ak_code_n, ak_mod_n, sub_code_n, sub_mod_n,
+                                 ak_dx, sub_dx, ak_cpt_rows, counted, overcoding_penalty)
+
     return {
         "derived_copa_level": derived_copa,
+        "code_errors": code_errors,
         "derived_dr_level": derived_dr,
         "derived_risk_level": derived_risk,
         "ak_level_method": ak_method,

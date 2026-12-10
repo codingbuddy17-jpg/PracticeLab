@@ -290,9 +290,9 @@ class GradingFeedback(Base):
     coder wrote, and which kind of error it was.
 
     This is what a coder reads to learn from, and what the Error Analysis
-    reporting aggregates over. E/M grading emits free-text issues that do not
-    map to the IssueType enum; those stay in the practice-result payload and
-    are not written here.
+    reporting aggregates over. E/M and ED Profee write their code errors here
+    too (E/M code and CPT as CPT, diagnoses as PDx/SDx); their free-text
+    coaching lines stay in the practice-result payload.
     """
 
     __tablename__ = "grading_feedback"
