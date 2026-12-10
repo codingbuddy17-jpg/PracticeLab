@@ -868,18 +868,60 @@ means one shifted element usually moves nothing, and without the split every
 reasoning error reads as equally costly.
 
 **Analytics says "Score", not "Accuracy"** — Audit Score, Clean Chart Score,
-PCS Score, Query Score. IP leads with PCS Score rather than DRG accuracy.
+Procedure Score, Query Score. IP leads with Procedure Score rather than DRG
+accuracy. The procedure element reads "Procedure" in every specialty and
+report, PCS or CPT alike (user, 2026-12); only a view holding both names the
+code set ("Procedure (PCS)") — `services/audit_export.procedure_label`.
 
 ---
 
-## Where things stand (updated 2026-12-08)
+## Where things stand (updated 2026-12-10)
 
-**Shipped to `main`, in apply order:** CR-001-Dec to CR-013-Dec. IT is sent a
+**Shipped to `main`, in apply order:** CR-001-Dec to CR-020-Dec. IT is sent a
 table of CR · Title · spec link · short commit link (`/commit/<7-char sha>`),
 plus the order and, per step, backend-first, schema change and score impact.
 The user wants exactly that format for every handover. CR-013-Dec deliberately
 carries two changes at the user's request (2026-12-08) — the delete-sessions
 fix and the E/M key re-grade — although the second moves scores; the spec says so.
+
+**CR-014 to CR-020-Dec (2026-12-10), rules worth knowing:**
+- **IP-DRG is one 100-point scale, DRG included** (`grading_engine.finalize_ip`).
+  A section the key does not use gives its weight to the others, DRG
+  included. An extra code costs `extra_code_points` (default 1), capped at
+  `extra_code_cap` (default 2) per section. A flagged chart has NO total until
+  a trainer decides the DRG (`drg_pending`), so it stays out of every average.
+  A decision re-scores from the sections every time (`apply_drg_decision`);
+  never add DRG onto a stored total. A POA-only PDx difference does not flag.
+- **E/M grades the CODE, not the complexity word.** A right code with a wrong
+  modifier keeps 70% (`MODIFIER_CREDIT`). Extras use the INPATIENT setting,
+  one rule everywhere, and `_em_scoring_cfg` is the one config loader.
+- **Stored scores move only through Re-score** (Scoring Config, IP and E/M
+  tabs): Preview writes nothing; Apply needs the passphrase and is logged.
+- **A coder passes on their AVERAGE score against the specialty's own mark**
+  (`grading.coder_verdict`, `pass_mark`); every report uses it. An auditor
+  pass rate counts each PERSON once.
+- **Two DPO switches per batch:** `dpo_reports` (trainer reports, default on)
+  and `use_dpo` (coders, only while reports are on). DPO is always computed.
+- **E/M writes its code errors to `grading_feedback`** (`em_code_errors`), so
+  every error table covers it. Old results get rows when the E/M Re-score runs.
+- **A submitted PracticeLab/Auditor code opens for 3 days**, then 410
+  (`services/session_view_window.py`); reissue does not restart it.
+- **Reactivate** reopens an expired, NEVER-started assessment code: same ID
+  and paper, 8 hours from the click, no passphrase, logged. A started paper is
+  refused, so it cannot become a retake. Status `expired` answers 410 on the
+  take routes (it used to fall through and 500).
+- **Anyone holding a code can sit it as its owner** (raised 2026-12-10). Not
+  built: the user is asking IT whether their SSO binds a session to the
+  signed-in person. If it does, an employee-ID check or room PIN adds nothing;
+  the test is Kate, signed in, opening John's code and being refused.
+- **Decided 2026-12-10, to build as CR-021-Dec:** one partial-credit rule in
+  every specialty — a right code with a wrong POA, modifier, Dx pointers or
+  units keeps 70% of that code's points, once per line (they never stack).
+  The OP family (ED Facility, SDS, Surgery, Ancillary) and ED Single Path get
+  the IP fixes: extra codes on the shared inpatient setting, an unused
+  section's weight redistributed, half-up rounding; an ED Single Path level
+  the key leaves blank drops out. Excel point headings use each specialty's
+  real weights; Re-score on the OP and ED Single Path tabs too.
 
 **IT's environment (user, 2026-12-08):** IT built SSO and role-based access.
 Unconfirmed whether the API checks the ROLE on each request or only that the
