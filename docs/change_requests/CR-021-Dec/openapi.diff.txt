@@ -1,0 +1,15 @@
+Generated (request side):
++ POST /practicelab/config/scoring/rescore-op
+    body IPRescorePayload: include_closed (boolean, default false), apply (boolean, default false), passphrase (string, default ""), updated_by (string, default "")
+
+Hand-written:
+POST /practicelab/config/scoring/rescore-op
+  200  same report shape as rescore-ip (now_pending is always 0)
+  403  apply=true with a missing or wrong passphrase
+  Covers ED Facility, SDS, Surgery, Ancillary and ED Single Path results.
+GET /practicelab/batches/{batch_id}/results/export  (xlsx, Results by Chart sheet)
+  ED Single Path: "ED levels points (of N)", "Facility level", "Professional level" columns
+  Ancillary: PDx and SDx only, each of 50
+Grading results: no field added or removed; the values move (see the spec).
+
+No schema change.

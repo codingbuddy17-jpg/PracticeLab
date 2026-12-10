@@ -55,6 +55,7 @@ Kinds: **A** frontend only · **B** backend only · **C** both · **D** schema �
 | [018-Dec](CR-018-Dec/CR-018-Dec.md) | Dec 2026 | Auditor reports aligned with PracticeLab | C | No | None | `de8af57` | After CR-017-Dec; backend first |
 | [019-Dec](CR-019-Dec/CR-019-Dec.md) | Dec 2026 | E/M and ED Profee errors in every error table | B | No | None | `070dd5f` | After CR-018-Dec; then Re-score (E/M) fills old results |
 | [020-Dec](CR-020-Dec/CR-020-Dec.md) | Dec 2026 | Reactivate an expired assessment code | C | No | None | `5a828f7` | After CR-019-Dec; backend first |
+| [021-Dec](CR-021-Dec/CR-021-Dec.md) | Dec 2026 | One partial-credit rule; OP and ED Single Path on the IP rules | C | Yes | None | `037e72b` | After CR-020-Dec; backend first; then Re-score (IP, OP, E/M) |
 
 Built 10 December 2026 by `docs/_change_register_build.py`, which also writes `docs/PracticeLab_Change_Register.xlsx` — the detailed version, with one row per file-level change and the columns IT uses to track progress.
 

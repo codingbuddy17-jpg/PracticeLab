@@ -357,6 +357,18 @@ CRS.append({
                 "An expired code now answers 410 instead of a server error."),
 })
 
+CRS.append({
+    "id": "CR-021-Dec", "title": "One partial-credit rule; OP and ED Single Path on the IP rules",
+    "kind": "C", "module": "PracticeLab grading (all specialties), Scoring Config, batch Excel",
+    "score_impact": "Yes", "schema": "None", "commits": "037e72b", "date": "2026-12-10",
+    "order": "After CR-020-Dec; backend first; then Re-score (IP, OP, E/M)",
+    "spec": "change_requests/CR-021-Dec/CR-021-Dec.md",
+    "summary": ("A right code with a wrong POA, modifier, pointers or units keeps 70%, once per line. "
+                "OP family and ED Single Path: unused sections redistributed, extras on the inpatient "
+                "setting, half-up rounding, a blank ED level drops out. Excel weights per specialty; "
+                "Re-score for OP and ED Single Path."),
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -393,6 +405,7 @@ SAME_BACKEND = {
     "CR-018-Dec": "git am code.patch; deploy. Display only.",
     "CR-019-Dec": "git am code.patch; deploy. The E/M Re-score fills old results.",
     "CR-020-Dec": "git am code.patch; deploy.",
+    "CR-021-Dec": "git am code.patch; deploy; then Re-score on the IP-DRG, OP and E/M tabs: Preview, Apply.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -672,6 +685,13 @@ CHANGES = [
     ('CR-019-Dec', 'Backend', 'backend/routers/practicelab_pkg/em_grading.py · practice_sessions.py', 'em_code_errors · _sync_grading_result', 'Modified', 'E/M code errors written to grading_feedback.', 'None written.', 'Written as IP/OP.', 'Implement in .NET', 'No', 'CR-019-Dec'),
     ('CR-020-Dec', 'Backend', 'backend/routers/assessment_pkg/sessions.py · take.py', 'POST /assessment/sessions/{session_id}/reactivate · take GET/start', 'Added', "Reopen a never-started expired paper for 8 hours, logged; status 'expired' answers 410.", 'No way back; expired code gave 500.', 'Reactivate.', 'Implement in .NET', 'No', 'CR-020-Dec'),
     ('CR-020-Dec', 'Frontend', 'SessionsView · SessionActivity · assessmentApi', 'Reactivate button', 'Added', 'Confirmation, then reopen.', '—', '—', 'Apply patch', 'No', 'CR-020-Dec'),
+    # ── CR-021-Dec ──
+    ('CR-021-Dec', 'Backend', 'backend/services/grading_engine.py', 'PARTIAL_CREDIT · _match_cpt · _match_sdx_ip · grade_ip · grade_op · grade_ed_single_path · effective_weights', 'Modified', 'Right code, wrong POA/modifier/pointers/units keeps 70% once per line; OP and ED Single Path redistribute unused sections, charge extras on the inpatient setting, round half-up; a blank ED level drops out.', 'POA and OP modifier 0; pointers/units 50%; extras cancel matches; free weight for empty sections; ED Single Path max 80 with a blank level.', 'One 70% rule; IP scoring rules everywhere.', 'Implement in .NET', 'Yes', 'CR-021-Dec'),
+    ('CR-021-Dec', 'Backend', 'backend/routers/practicelab_pkg/em_grading.py', 'grade_em_chart CPT loop', 'Modified', 'Pointers and units keep 70%, as a modifier does.', '50%.', '70%.', 'Implement in .NET', 'Yes', 'CR-021-Dec'),
+    ('CR-021-Dec', 'Backend', 'backend/routers/practicelab_pkg/chart_grading.py · config.py', 'regrade_all_op · POST /practicelab/config/scoring/rescore-op', 'Added', 'Extra-code setting taken from the IP config; Re-score for ED Facility, SDS, Surgery, Ancillary and ED Single Path.', '—', 'Preview / Apply.', 'Implement in .NET', 'Yes', 'CR-021-Dec'),
+    ('CR-021-Dec', 'Backend', 'backend/routers/practicelab_pkg/grading.py · services/excel_service.py', 'GET /practicelab/batches/{batch_id}/results/export', 'Modified', "Point headings use the batch specialty's weights; ED Single Path level columns; Ancillary Dx only.", 'IP or OP weights only.', 'Per specialty.', 'Implement in .NET', 'No', 'CR-021-Dec'),
+    ('CR-021-Dec', 'Frontend', 'ScoringConfigView · practicelabApi', 'OP and ED Single Path rules, Re-score panel', 'Modified', 'Extra-code and 70% rules stated; Re-score on OP and ED Single Path tabs.', '—', '—', 'Apply patch', 'No', 'CR-021-Dec'),
+    ('CR-021-Dec', 'Test', 'backend/tests/test_partial_credit_and_op_alignment.py', '29 tests', 'Added', 'Every rule anchored on its number.', '—', '—', 'None (reference)', 'No', 'CR-021-Dec'),
     ('CR-014-Dec', 'Test', 'backend/tests/test_ip_drg_scoring.py · test_session_view_window.py · test_em_scoring_rules.py · test_reports_dpo.py · test_auditor_reports_alignment.py · test_em_error_tables.py · test_assessment_reactivate.py', '71 tests', 'Added', 'One file per CR, 014 to 020 in that order.', '—', '—', 'None (reference)', 'No', 'CR-014-Dec to CR-020-Dec'),
     # ── CR-013-Dec ──
     ("CR-013-Dec", "Backend", "backend/routers/assessment_pkg/sessions.py", "DELETE /assessment/{assessment_id}/sessions", "Modified",

@@ -200,7 +200,7 @@ def _app_404(s, label, path, says):
 
 def _december_checks(s):
     """
-    CR-005-Dec to CR-020-Dec, mostly with no data needed: id 0 never exists. The
+    CR-005-Dec to CR-021-Dec, mostly with no data needed: id 0 never exists. The
     session-event and join reads query the two NEW tables, so a 500 here means
     session_events or join_windows was not created.
     """
@@ -269,17 +269,18 @@ def _december_checks(s):
     s.expect("CR-014-Dec inpatient extra-code setting",
              code == 200 and isinstance(ip, dict) and "extra_code_points" in ip and "extra_code_cap" in ip,
              "got %s %s" % (code, str(ip)[:160]))
-    for cr, scope in (("CR-014-Dec", "ip"), ("CR-016-Dec", "em")):
+    for cr, scope in (("CR-014-Dec", "ip"), ("CR-016-Dec", "em"), ("CR-021-Dec", "op")):
         code, body = call(s.base, "/practicelab/config/scoring/rescore-%s" % scope, method="POST",
                           body={"include_closed": False, "apply": False})
         s.expect("%s re-score preview (%s) writes nothing" % (cr, scope.upper()),
                  code == 200 and isinstance(body, dict) and body.get("applied") is False
                  and "batches" in body,
                  "got %s %s" % (code, str(body)[:160]))
-    code, body = call(s.base, "/practicelab/config/scoring/rescore-ip", method="POST",
-                      body={"include_closed": False, "apply": True, "passphrase": ""})
-    s.expect("CR-014-Dec applying a re-score needs the passphrase", code == 403,
-             "got %s %s" % (code, str(body)[:160]))
+    for cr, scope in (("CR-014-Dec", "ip"), ("CR-021-Dec", "op")):
+        code, body = call(s.base, "/practicelab/config/scoring/rescore-%s" % scope, method="POST",
+                          body={"include_closed": False, "apply": True, "passphrase": ""})
+        s.expect("%s applying a re-score (%s) needs the passphrase" % (cr, scope.upper()),
+                 code == 403, "got %s %s" % (code, str(body)[:160]))
 
     # CR-017-Dec: every batch carries the trainer DPO switch (batches.dpo_reports).
     code, body = call(s.base, "/practicelab/batches?limit=1")

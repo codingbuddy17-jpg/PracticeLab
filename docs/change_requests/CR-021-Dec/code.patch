@@ -1,0 +1,1348 @@
+From 037e72b24ea1e94eed85b71c69d46ec6a4eb21da Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 15:24:16 +0000
+Subject: [PATCH] CR-021-Dec: one partial-credit rule; OP and ED Single Path on
+ the IP rules
+
+- A right code with a wrong POA, modifier, Dx pointers or units keeps 70%
+  of its points (PARTIAL_CREDIT), once per line, in every specialty.
+- OP family and ED Single Path: an unused section's weight is shared across
+  the rest, extra codes cost the inpatient setting's points (capped per
+  section), totals round half-up. An ED Single Path level the key leaves
+  blank drops out.
+- Batch Excel headings use the batch specialty's own weights; ED Single
+  Path level columns.
+- POST /practicelab/config/scoring/rescore-op and a Re-score panel on the
+  OP and ED Single Path tabs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ .../routers/practicelab_pkg/chart_grading.py  |  27 +-
+ backend/routers/practicelab_pkg/config.py     |  24 ++
+ backend/routers/practicelab_pkg/em_grading.py |  20 +-
+ backend/routers/practicelab_pkg/grading.py    |  33 +-
+ backend/services/excel_service.py             |  26 +-
+ backend/services/grading_engine.py            | 309 ++++++++++--------
+ backend/services/practice_review.py           |   4 +-
+ backend/tests/test_cpt_units.py               |  12 +-
+ backend/tests/test_dx_pointers.py             |   4 +-
+ backend/tests/test_em_grading.py              |   6 +-
+ backend/tests/test_ip_drg_scoring.py          |   2 +-
+ backend/tests/test_ip_poa_feedback.py         |   5 +-
+ .../test_partial_credit_and_op_alignment.py   | 302 +++++++++++++++++
+ backend/tests/test_practicelab_scoring.py     |   4 +-
+ backend/tests/test_specialties.py             |  28 +-
+ frontend/src/api/practicelabApi.ts            |   7 +
+ .../pages/practicelab/ScoringConfigView.tsx   |  28 +-
+ 17 files changed, 641 insertions(+), 200 deletions(-)
+ create mode 100644 backend/tests/test_partial_credit_and_op_alignment.py
+
+diff --git a/backend/routers/practicelab_pkg/chart_grading.py b/backend/routers/practicelab_pkg/chart_grading.py
+index ab1e729..ed13eb8 100644
+--- a/backend/routers/practicelab_pkg/chart_grading.py
++++ b/backend/routers/practicelab_pkg/chart_grading.py
+@@ -8,6 +8,7 @@ practice_sessions.py depends on it for every submit and re-grade.
+ from dataclasses import replace
+ 
+ from services.grading_engine import (
++    _half_up,
+     grade_ip, grade_op, finalize_ip,
+     compute_dpo_ip, compute_dpo_op,
+     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
+@@ -59,6 +60,9 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None,
+             DEFAULT_EDSP_CFG,
+         )
+         edsp_cfg = edsp_cfg or DEFAULT_EDSP_CFG
++        # Extra codes cost what they cost on an inpatient chart: one rule.
++        edsp_cfg = replace(edsp_cfg, extra_code_points=ip_cfg.extra_code_points,
++                           extra_code_cap=ip_cfg.extra_code_cap)
+         ak = EDSinglePathAnswerKey(
+             pdx_code=ak_rec.pdx_code or "",
+             sdx=ak_rec.sdx or [],
+@@ -163,6 +167,9 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None,
+         # chart a free 50-point floor and make the pass threshold meaningless.
+         # Renormalise onto Dx alone instead.
+         dx_only = _is_dx_only(chart.specialty)
++        # Extra codes cost what they cost on an inpatient chart: one rule.
++        op_cfg = replace(op_cfg, extra_code_points=ip_cfg.extra_code_points,
++                         extra_code_cap=ip_cfg.extra_code_cap)
+         if dx_only:
+             op_cfg = replace(op_cfg, pdx_weight=50, sdx_weight=50, cpt_weight=0)
+ 
+@@ -170,7 +177,7 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None,
+         res = grade_op(ak, s, op_cfg, check_pointers=_uses_pointers(chart.specialty))
+         score = res.pdx_score + res.sdx_score + (res.cpt_score or 0)
+         total_possible = op_cfg.pdx_weight + op_cfg.sdx_weight + op_cfg.cpt_weight
+-        pct = round(score / total_possible * 100) if total_possible else 0
++        pct = _half_up(score / total_possible * 100) if total_possible else 0
+         passed = pct >= op_cfg.pass_threshold
+         for fb in res.feedback:
+             # `detail` carries what the codes alone cannot say: which POA
+@@ -536,6 +543,21 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
+     Summarised per batch, not per person — a batch of hundreds would otherwise
+     return hundreds of rows to a screen that only needs the totals.
+     """
++    return _regrade_coded(db, sorted(s.value for s in IP_SPECIALTIES), include_closed, apply)
++
++
++# The OP family and ED Single Path: every specialty scored by grade_op or
++# grade_ed_single_path on the shared rules (CR-021). ED Profee grades on the
++# E/M path, and Edits/Denials are not in this scope.
++OP_RESCORE_VALUES = ["Ancillary", "ED Facility", "ED Single Path", "SDS", "Surgery"]
++
++
++def regrade_all_op(db, include_closed: bool = False, apply: bool = False) -> dict:
++    """The OP-family and ED Single Path twin of regrade_all_ip."""
++    return _regrade_coded(db, OP_RESCORE_VALUES, include_closed, apply)
++
++
++def _regrade_coded(db, values: list, include_closed: bool, apply: bool) -> dict:
+     from sqlalchemy import text
+     from models import Chart, AnswerKey, Batch, BatchStatus, ScoringConfig
+     from services.grading_engine import (
+@@ -549,8 +571,7 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
+ 
+     # practice_results.specialty holds the enum VALUE ("IP-DRG"); charts hold
+     # the enum NAME, so a raw comparison against charts matches nothing.
+-    ip_values = sorted(s.value for s in IP_SPECIALTIES)
+-    params = {f"sp{i}": v for i, v in enumerate(ip_values)}
++    params = {f"sp{i}": v for i, v in enumerate(values)}
+     rows = db.execute(text(
+         "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id "
+         "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "
+diff --git a/backend/routers/practicelab_pkg/config.py b/backend/routers/practicelab_pkg/config.py
+index 201cb07..5e41286 100644
+--- a/backend/routers/practicelab_pkg/config.py
++++ b/backend/routers/practicelab_pkg/config.py
+@@ -252,6 +252,30 @@ def rescore_em_results(payload: IPRescorePayload, db: Session = Depends(get_db))
+     return report
+ 
+ 
++@router.post("/config/scoring/rescore-op")
++def rescore_op_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
++    """
++    The OP-family (ED Facility, SDS, Surgery, Ancillary) and ED Single Path
++    twin of rescore-ip: preview freely, apply with the passphrase, closed
++    batches only when asked, logged on each batch changed.
++    """
++    from .chart_grading import regrade_all_op
++    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
++        raise HTTPException(status_code=403, detail="Invalid passphrase")
++    report = regrade_all_op(db, include_closed=payload.include_closed, apply=payload.apply)
++    if payload.apply:
++        from services import session_events
++        for b in report["batches"]:
++            if b["changed"]:
++                session_events.record(
++                    db, "practicelab", b["batch_id"], "rescore",
++                    actor=payload.updated_by or "Trainer",
++                    details=f"Re-scored on current OP / ED Single Path rules: {b['changed']} of "
++                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
++        db.commit()
++    return report
++
++
+ # ── Answer keys ───────────────────────────────────────────────────────────────
+ 
+ @router.get("/answer-key/template")
+diff --git a/backend/routers/practicelab_pkg/em_grading.py b/backend/routers/practicelab_pkg/em_grading.py
+index dc60ce8..275ef2f 100644
+--- a/backend/routers/practicelab_pkg/em_grading.py
++++ b/backend/routers/practicelab_pkg/em_grading.py
+@@ -457,9 +457,11 @@ RISK_FIELDS = [
+ ]
+ 
+ 
+-# A right code with the wrong modifier keeps this share of its credit (user,
+-# 2026-12): the service was identified, the billing detail was not.
+-MODIFIER_CREDIT = 0.7
++# A right code with the wrong modifier, pointers or units keeps this share of
++# its credit (user, 2026-12): the service was identified, the billing detail
++# was not. The same number in every specialty.
++from services.grading_engine import PARTIAL_CREDIT
++MODIFIER_CREDIT = PARTIAL_CREDIT
+ 
+ 
+ def extra_code_deduction(extra: int, cfg: Optional[dict],
+@@ -864,9 +866,9 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+                 if (resolve_pointers(a["pointers"], ak_dx_ordered)
+                         != resolve_pointers(s["pointers"], sub_dx_ordered)):
+                     # A linkage error is a lesser mistake than a wrong code,
+-                    # so it costs half the line — same rule as OP/Surgery.
+-                    # One line, one cut: the larger of the two applies.
+-                    credit = min(credit, 0.5)
++                    # so the line keeps PARTIAL_CREDIT — same rule as
++                    # OP/Surgery. One line, one cut: errors never stack.
++                    credit = PARTIAL_CREDIT
+                     pointer_errors.append({
+                         "code": a["code"],
+                         "ak": ",".join(a["pointers"]),
+@@ -874,13 +876,13 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
+                     })
+ 
+             # Graded only where the key states units, so older keys are
+-            # unaffected. Half the line, and it does not stack with a
+-            # pointer error — one line, one half-credit.
++            # unaffected. PARTIAL_CREDIT, and it does not stack with a
++            # modifier or pointer error — one line, one cut.
+             if "units" in a:
+                 from services.grading_engine import norm_units
+                 ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
+                 if ak_u != sub_u:
+-                    credit = min(credit, 0.5)
++                    credit = PARTIAL_CREDIT
+                     unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
+             matched += credit
+         cpt_score = matched * per_cpt
+diff --git a/backend/routers/practicelab_pkg/grading.py b/backend/routers/practicelab_pkg/grading.py
+index c056303..1a8118a 100644
+--- a/backend/routers/practicelab_pkg/grading.py
++++ b/backend/routers/practicelab_pkg/grading.py
+@@ -392,11 +392,38 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
+     # Each component is labelled with the weight it is out of, from the same
+     # configuration the grader used; and the review sheet is the classified
+     # side-by-side the review screens show, built once per submitted session.
+-    from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG
+-    kind = "IP" if _is_ip(batch.specialty) else "OP"
++    from services.grading_engine import (cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG,
++                                         DEFAULT_EDSP_CFG)
++    from .shared import _is_single_path, _is_dx_only
++    kind = ("IP" if _is_ip(batch.specialty)
++            else "EDSP" if _is_single_path(batch.specialty) else "OP")
+     cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
+-    cfg = cfg_from_db(cfg_row) if cfg_row else (DEFAULT_IP_CFG if kind == "IP" else DEFAULT_OP_CFG)
++    cfg = cfg_from_db(cfg_row) if cfg_row else {
++        "IP": DEFAULT_IP_CFG, "EDSP": DEFAULT_EDSP_CFG, "OP": DEFAULT_OP_CFG}[kind]
+     weights = {k: getattr(cfg, f"{k}_weight", None) for k in ("pdx", "sdx", "pcs", "cpt", "drg")}
++    if kind == "EDSP":
++        weights["levels"] = cfg.facility_level_weight + cfg.profee_level_weight
++        # Each level: right, wrong, or not in the key — read off the key and
++        # the grader's own finding, so the sheet never re-grades.
++        from models import AnswerKey
++        keys = {k.chart_id: k for k in db.query(AnswerKey).filter(
++            AnswerKey.chart_id.in_({r.chart_id for r in results} or {0})).all()}
++        for r, row in zip(results, rows):
++            k = keys.get(r.chart_id)
++            missed = {f.detail for f in r.feedback if f.detail in (
++                "Facility ED level", "Professional ED level")}
++            for field, name in (("facility_level", "Facility ED level"),
++                                ("profee_level", "Professional ED level")):
++                if not (k and (getattr(k, field) or "").strip()):
++                    row[field] = "Not in key"
++                else:
++                    row[field] = "Wrong" if name in missed else "Right"
++            row["levels_score"] = (None if r.total_score is None else
++                                   r.total_score - sum(x or 0 for x in (
++                                       r.pdx_score, r.sdx_score, r.cpt_score)))
++    elif _is_dx_only(batch.specialty):
++        # Diagnoses only: the grader renormalises onto PDx and SDx.
++        weights.update(pdx=50, sdx=50, cpt=None)
+ 
+     from sqlalchemy import text as _text
+     from .practice_sessions import _build_coder_results
+diff --git a/backend/services/excel_service.py b/backend/services/excel_service.py
+index c7d7ce0..e32489f 100644
+--- a/backend/services/excel_service.py
++++ b/backend/services/excel_service.py
+@@ -731,8 +731,21 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
+     is_em = specialty in ("E/M", "ED Profee")
+     # Component points live on grading_results for IP and OP-family charts;
+     # an E/M chart's points (coding / reasoning) are not stored there.
+-    comps = [] if is_em else (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
+-    label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG"}
++    # Each specialty's own sections, headed with its own weights (CR-021):
++    # ED Single Path adds its two levels, Ancillary is diagnoses only.
++    is_edsp = specialty == "ED Single Path"
++    if is_em:
++        comps = []
++    elif is_ip:
++        comps = ["pdx", "sdx", "pcs", "drg"]
++    elif is_edsp:
++        comps = ["pdx", "sdx", "levels", "cpt"]
++    elif specialty == "Ancillary":
++        comps = ["pdx", "sdx"]
++    else:
++        comps = ["pdx", "sdx", "cpt"]
++    label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG",
++             "levels": "ED levels"}
+ 
+     def comp_head(k):
+         w = weights.get(k)
+@@ -794,18 +807,21 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
+         ["Coder", "Charts coded", "Average score %", "Result"] + dpo_heads, coder_rows)
+     _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=4)
+ 
++    level_heads = ["Facility level", "Professional level"] if is_edsp else []
+     chart_rows = [[r["coder_name"], r.get("chart_number", "")]
+                   + [na(r.get(f"{k}_score")) for k in comps]
++                  + ([r.get("facility_level") or "", r.get("profee_level") or ""] if is_edsp else [])
+                   + [na(r.get("total_score")), r.get("pass_fail") or "PENDING"]
+                   + (dpo_cells(r.get("dpo")) if batch_dpo else [])
+                   + [r.get("coder_notes") or ""] for r in results]
+     ws = standard_sheet(
+         wb, "Results by Chart", f"Results by chart: {batch_name}",
+-        "Component points are out of the weight in the heading." if comps else "",
+-        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result"]
++        ("Component points are out of the weight in the heading; a section the key "
++         "leaves out gives its weight to the others.") if comps else "",
++        ["Coder", "Chart"] + [comp_head(k) for k in comps] + level_heads + ["Score %", "Result"]
+         + dpo_heads + ["Coder notes / query text"], chart_rows)
+     _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT,
+-                    col=2 + len(comps) + 2)
++                    col=2 + len(comps) + len(level_heads) + 2)
+ 
+     # ── review: the same classified lines as the review screens
+     review_rows = []
+diff --git a/backend/services/grading_engine.py b/backend/services/grading_engine.py
+index 9878979..b1eff98 100644
+--- a/backend/services/grading_engine.py
++++ b/backend/services/grading_engine.py
+@@ -14,6 +14,11 @@ from typing import Optional
+ 
+ # ── Config dataclasses (populated from DB at grading time) ───────────────────
+ 
++# A right code with one detail wrong — POA, modifier, Dx pointers or units —
++# keeps this share of the code's points, in every specialty (user,
++# 2026-12-10). Once per line: two wrong details on one line still keep 70%.
++PARTIAL_CREDIT = 0.7
++
+ @dataclass
+ class IPScoringCfg:
+     pdx_weight: int = 20
+@@ -51,6 +56,10 @@ class OPScoringCfg:
+     cpt_weight: int = 50
+     pass_threshold: int = 90
+     overcoding_penalty: bool = True
++    # Extra codes use the INPATIENT setting — one rule everywhere. Filled
++    # from the IP config at grading time (chart_grading).
++    extra_code_points: float = 1.0
++    extra_code_cap: float = 2.0
+ 
+ 
+ @dataclass
+@@ -68,6 +77,8 @@ class EDSinglePathCfg:
+     cpt_weight: int = 20
+     pass_threshold: int = 90
+     overcoding_penalty: bool = True
++    extra_code_points: float = 1.0
++    extra_code_cap: float = 2.0
+ 
+ 
+ DEFAULT_IP_CFG = IPScoringCfg()
+@@ -445,6 +456,7 @@ def _match_sdx_ip(ak_sdx: list[dict], cdr_sdx: list[dict], penalty: bool,
+                 feedback.append(FeedbackRow("SDx", "Wrong_POA",
+                     ak.get("code", ""), cs.get("code", ""),
+                     f"POA: {ak.get('poa','')} vs {cs.get('poa','')}"))
++                matched += PARTIAL_CREDIT
+                 ak_used[ai] = True
+                 cdr_used[ci] = True
+                 break
+@@ -648,59 +660,51 @@ def _match_cpt(ak_cpt: list[dict], cdr_cpt: list[dict], penalty: bool,
+     matched = 0
+     feedback = []
+ 
+-    for ci, (c_code, c_mod) in enumerate(cdr_norm):
+-        if not c_code:
+-            continue
+-        for ai, (a_code, a_mod) in enumerate(ak_norm):
+-            if ak_used[ai]:
+-                continue
+-            if a_code == c_code and a_mod == c_mod:
+-                # Code + modifier correct. Two things can still be wrong on the
+-                # line, and both are lesser mistakes than picking the wrong
+-                # procedure — the coder found it and then described it wrongly —
+-                # so each costs half the line rather than all of it.
+-                #
+-                # They do not stack: a line with the wrong pointers AND the
+-                # wrong units is still one line, and zeroing it would price a
+-                # described-badly line the same as a missed one.
+-                credit = 1.0
+-                if check_pointers:
+-                    ak_ptr = resolve_pointers(ak_cpt[ai].get("pointers"), ak_dx or [])
+-                    cdr_ptr = resolve_pointers(cdr_cpt[ci].get("pointers"), cdr_dx or [])
+-                    if ak_ptr and ak_ptr != cdr_ptr:
+-                        credit = 0.5
+-                        feedback.append(FeedbackRow(
+-                            "CPT", "Wrong_Pointer",
+-                            ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
+-                            f"Dx pointers — key: {pointer_display(ak_cpt[ai].get('pointers'), ak_dx or [])}"
+-                            f"  |  coded: {pointer_display(cdr_cpt[ci].get('pointers'), cdr_dx or [])}"))
+-
+-                # Units are graded only where the key states them, so keys
+-                # written before units existed grade exactly as they did.
+-                if "units" in ak_cpt[ai]:
+-                    ak_u = norm_units(ak_cpt[ai].get("units"))
+-                    cdr_u = norm_units(cdr_cpt[ci].get("units"))
+-                    if ak_u != cdr_u:
+-                        credit = min(credit, 0.5)
+-                        feedback.append(FeedbackRow(
+-                            "CPT", "Wrong_Units",
+-                            ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
+-                            f"Units — key: {ak_u}  |  coded: {cdr_u}"))
+-                matched += credit
+-                ak_used[ai] = True
+-                cdr_used[ci] = True
+-                break
+-
+-    for ci, (c_code, c_mod) in enumerate(cdr_norm):
+-        if cdr_used[ci] or not c_code:
+-            continue
+-        for ai, (a_code, a_mod) in enumerate(ak_norm):
+-            if ak_used[ai]:
+-                continue
+-            if a_code == c_code:
+-                feedback.append(FeedbackRow("CPT", "Wrong_Modifier",
++    def _detail_errors(ai: int, ci: int) -> list:
++        """Pointer and units findings on a line whose code is right."""
++        rows = []
++        if check_pointers:
++            ak_ptr = resolve_pointers(ak_cpt[ai].get("pointers"), ak_dx or [])
++            cdr_ptr = resolve_pointers(cdr_cpt[ci].get("pointers"), cdr_dx or [])
++            if ak_ptr and ak_ptr != cdr_ptr:
++                rows.append(FeedbackRow(
++                    "CPT", "Wrong_Pointer",
++                    ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
++                    f"Dx pointers — key: {pointer_display(ak_cpt[ai].get('pointers'), ak_dx or [])}"
++                    f"  |  coded: {pointer_display(cdr_cpt[ci].get('pointers'), cdr_dx or [])}"))
++        # Units are graded only where the key states them, so keys written
++        # before units existed grade exactly as they did.
++        if "units" in ak_cpt[ai]:
++            ak_u = norm_units(ak_cpt[ai].get("units"))
++            cdr_u = norm_units(cdr_cpt[ci].get("units"))
++            if ak_u != cdr_u:
++                rows.append(FeedbackRow(
++                    "CPT", "Wrong_Units",
+                     ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
+-                    f"Modifier: {a_mod or '(none)'} vs {c_mod or '(none)'}"))
++                    f"Units — key: {ak_u}  |  coded: {cdr_u}"))
++        return rows
++
++    # Pass 1: code and modifier both right. Pass 2: code right, modifier
++    # wrong. A right code with any wrong detail — modifier, pointers, units —
++    # keeps PARTIAL_CREDIT of the line, once: details never stack, so a line
++    # described badly twice is still priced above a missed one.
++    for exact in (True, False):
++        for ci, (c_code, c_mod) in enumerate(cdr_norm):
++            if cdr_used[ci] or not c_code:
++                continue
++            for ai, (a_code, a_mod) in enumerate(ak_norm):
++                if ak_used[ai] or a_code != c_code:
++                    continue
++                if exact and a_mod != c_mod:
++                    continue
++                details = []
++                if not exact:
++                    details.append(FeedbackRow("CPT", "Wrong_Modifier",
++                        ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
++                        f"Modifier: {a_mod or '(none)'} vs {c_mod or '(none)'}"))
++                details.extend(_detail_errors(ai, ci))
++                feedback.extend(details)
++                matched += PARTIAL_CREDIT if details else 1.0
+                 ak_used[ai] = True
+                 cdr_used[ci] = True
+                 break
+@@ -780,22 +784,28 @@ def _apportion(values: list, target: int) -> list:
+     return [int(v) for v in floors]
+ 
+ 
+-def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
++def effective_weights(base: dict, applies: dict) -> dict:
+     """
+     Section weights for one chart once the sections its key does not use drop
+-    out: their weight is shared across the rest in proportion, DRG included,
+-    so the chart is still scored out of the configured total (100).
++    out: their weight is shared across the rest in proportion, so the chart
++    is still scored out of the configured total. The one rule for IP, the OP
++    family and ED Single Path.
+     """
+-    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
+-            "pcs": cfg.pcs_weight, "drg": cfg.drg_weight}
+-    applies = {"pdx": True, "sdx": sdx_applies, "pcs": pcs_applies, "drg": True}
+     full = float(sum(base.values()))
+-    live = float(sum(w for k, w in base.items() if applies[k]))
++    live = float(sum(w for k, w in base.items() if applies.get(k)))
+     scale = (full / live) if live else 0.0
+-    return {k: (base[k] * scale if applies[k] else 0.0) for k in base}
++    return {k: (base[k] * scale if applies.get(k) else 0.0) for k in base}
+ 
+ 
+-def _extra_deduction(extra: int, cfg: IPScoringCfg) -> float:
++def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
++    """IP section weights for one chart, DRG included in the redistribution."""
++    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
++            "pcs": cfg.pcs_weight, "drg": cfg.drg_weight}
++    return effective_weights(base, {"pdx": True, "sdx": sdx_applies,
++                                    "pcs": pcs_applies, "drg": True})
++
++
++def _extra_deduction(extra: int, cfg) -> float:
+     if not cfg.overcoding_penalty or extra <= 0:
+         return 0.0
+     pts = max(0.0, float(cfg.extra_code_points or 0))
+@@ -873,7 +883,9 @@ def grade_ip(ak: IPAnswerKey, sub: IPSubmission,
+     result.sdx_deduction = _extra_deduction(result.sdx_extra, cfg)
+     result.pcs_deduction = _extra_deduction(result.pcs_extra, cfg)
+ 
+-    result.pdx_exact = eff["pdx"] if pdx_ok else 0.0
++    # Right code, wrong POA keeps PARTIAL_CREDIT (user, 2026-12-10).
++    result.pdx_exact = eff["pdx"] if pdx_ok else (
++        eff["pdx"] * PARTIAL_CREDIT if pdx_code_ok else 0.0)
+     result.sdx_exact = ((sdx_matched / ak_sdx_cnt) * eff["sdx"] if result.sdx_applies else 0.0) \
+         - result.sdx_deduction
+     result.pcs_exact = ((pcs_matched / ak_pcs_cnt) * eff["pcs"] if result.pcs_applies else 0.0) \
+@@ -930,53 +942,81 @@ def finalize_ip(res: IPGradingResult, drg_decision: Optional[str] = None,
+     return out
+ 
+ 
++def _section_scores(parts: dict) -> tuple:
++    """(per-section whole points, total) on the IP rounding rule: the total
++    is half-up and floored at 0, and the sections add up to it."""
++    keys = list(parts)
++    vals = [parts[k] for k in keys]
++    total = max(0, _half_up(sum(vals)))
++    pts = _apportion(vals, total) if sum(vals) >= 0 else [_half_up(v) for v in vals]
++    return dict(zip(keys, pts)), total
++
++
++def _code_section(name: str, ak_rows: list, cdr_rows: list, norm, weight: float,
++                  cfg, match, feedback: list) -> float:
++    """
++    One code section's exact points: matched / key codes of its effective
++    weight, less the extra-code deduction. A section the key does not use
++    has weight 0 here (its share went to the others); an extra code there is
++    still an error and still costs points.
++    """
++    penalty = cfg.overcoding_penalty
++    ak_cnt = len([c for c in ak_rows if norm(c.get("code", ""))])
++    cdr_cnt = len([c for c in cdr_rows if norm(c.get("code", ""))])
++    if ak_cnt > 0:
++        matched, extra, fb = match()
++        feedback.extend(fb)
++        earned = (matched / ak_cnt) * weight
++    else:
++        extra = cdr_cnt if penalty else 0
++        earned = 0.0
++        if cdr_cnt:
++            feedback.append(FeedbackRow(name, "Over_coded",
++                                        detail=_none_expected_detail(cdr_rows, norm)))
++    return earned - _extra_deduction(extra, cfg)
++
++
+ def grade_op(ak: OPAnswerKey, sub: OPSubmission,
+              cfg: OPScoringCfg = DEFAULT_OP_CFG,
+              check_pointers: bool = False) -> OPGradingResult:
++    """
++    Score one OP-family chart (ED Facility, SDS, Surgery, Ancillary, ED
++    Profee) on the IP rules: an unused section's weight goes to the others,
++    an extra code costs cfg.extra_code_points (capped per section), and the
++    total rounds half-up. A section configured at 0 (Ancillary's CPT) is not
++    graded at all.
++    """
+     result = OPGradingResult()
+     feedback = []
+     penalty = cfg.overcoding_penalty
+ 
+     pdx_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
+-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
+     if not pdx_ok:
+         feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
+ 
+-    ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
+-    cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
+-    if ak_sdx_cnt > 0:
+-        sdx_matched, sdx_extra, sdx_fb = _match_sdx_op(ak.sdx, sub.sdx, penalty)
+-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
+-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
+-        feedback.extend(sdx_fb)
+-    elif cdr_sdx_cnt == 0:
+-        result.sdx_score = cfg.sdx_weight
+-    else:
+-        result.sdx_score = 0
+-        feedback.append(FeedbackRow("SDx", "Over_coded",
+-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
+-
+-    ak_cpt_cnt = len([c for c in ak.cpt if norm_cpt(c.get("code", ""))])
+-    cdr_cpt_cnt = len([c for c in sub.cpt if norm_cpt(c.get("code", ""))])
+-    if ak_cpt_cnt > 0:
+-        cpt_matched, cpt_extra, cpt_fb = _match_cpt(
+-            ak.cpt, sub.cpt, penalty,
+-            ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
+-            cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
+-            check_pointers=check_pointers,
+-        )
+-        cpt_per = cfg.cpt_weight / ak_cpt_cnt
+-        result.cpt_score = max(0, round((cpt_matched - cpt_extra) * cpt_per))
+-        feedback.extend(cpt_fb)
+-    elif cdr_cpt_cnt == 0:
+-        result.cpt_score = cfg.cpt_weight
++    has_sdx = any(norm_dx(s.get("code", "")) for s in ak.sdx)
++    has_cpt = any(norm_cpt(c.get("code", "")) for c in ak.cpt)
++    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight, "cpt": cfg.cpt_weight}
++    eff = effective_weights(base, {"pdx": True, "sdx": has_sdx, "cpt": has_cpt})
++
++    parts = {"pdx": eff["pdx"] if pdx_ok else 0.0}
++    parts["sdx"] = _code_section(
++        "SDx", ak.sdx, sub.sdx, norm_dx, eff["sdx"], cfg,
++        lambda: _match_sdx_op(ak.sdx, sub.sdx, penalty), feedback)
++    if cfg.cpt_weight:
++        parts["cpt"] = _code_section(
++            "CPT", ak.cpt, sub.cpt, norm_cpt, eff["cpt"], cfg,
++            lambda: _match_cpt(ak.cpt, sub.cpt, penalty,
++                               ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
++                               cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
++                               check_pointers=check_pointers), feedback)
+     else:
+-        result.cpt_score = 0
+-        feedback.append(FeedbackRow("CPT", "Over_coded",
+-                                    detail=_none_expected_detail(sub.cpt, norm_cpt)))
++        parts["cpt"] = 0.0
+ 
+-    result.total_score = result.pdx_score + result.sdx_score + result.cpt_score
+-    result.pass_fail = "PASS" if result.total_score >= cfg.pass_threshold else "FAIL"
++    pts, total = _section_scores(parts)
++    result.pdx_score, result.sdx_score, result.cpt_score = pts["pdx"], pts["sdx"], pts["cpt"]
++    result.total_score = total
++    result.pass_fail = "PASS" if total >= cfg.pass_threshold else "FAIL"
+     result.feedback = feedback
+     return result
+ 
+@@ -1273,64 +1313,55 @@ def grade_ed_single_path(ak, sub, cfg: EDSinglePathCfg = DEFAULT_EDSP_CFG) -> ED
+     feedback = []
+     penalty = cfg.overcoding_penalty
+ 
++    # A section the key leaves out — no secondaries, no additional CPT, or a
++    # level left blank — drops out and its weight goes to the rest, so a
++    # perfect chart scores 100. A level the key leaves blank is not judged.
++    fac_ak, fac_sub = norm_cpt(ak.facility_level), norm_cpt(sub.facility_level)
++    pro_ak, pro_sub = norm_cpt(ak.profee_level), norm_cpt(sub.profee_level)
++    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
++            "fac": cfg.facility_level_weight, "pro": cfg.profee_level_weight,
++            "cpt": cfg.cpt_weight}
++    eff = effective_weights(base, {
++        "pdx": True,
++        "sdx": any(norm_dx(s.get("code", "")) for s in ak.sdx),
++        "fac": bool(fac_ak), "pro": bool(pro_ak),
++        "cpt": any(norm_cpt(c.get("code", "")) for c in ak.cpt),
++    })
++
+     # ── Shared diagnoses ──
+     pdx_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
+-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
+     if not pdx_ok:
+         feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
+-
+-    ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
+-    cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
+-    if ak_sdx_cnt > 0:
+-        sdx_matched, sdx_extra, sdx_fb = _match_sdx_op(ak.sdx, sub.sdx, penalty)
+-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
+-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
+-        feedback.extend(sdx_fb)
+-    elif cdr_sdx_cnt == 0:
+-        result.sdx_score = cfg.sdx_weight
+-    else:
+-        result.sdx_score = 0
+-        feedback.append(FeedbackRow("SDx", "Over_coded",
+-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
++    parts = {"pdx": eff["pdx"] if pdx_ok else 0.0}
++    parts["sdx"] = _code_section(
++        "SDx", ak.sdx, sub.sdx, norm_dx, eff["sdx"], cfg,
++        lambda: _match_sdx_op(ak.sdx, sub.sdx, penalty), feedback)
+ 
+     # ── The two levels, scored independently ──
+-    fac_ak, fac_sub = norm_cpt(ak.facility_level), norm_cpt(sub.facility_level)
+     result.facility_level_ok = bool(fac_ak) and fac_ak == fac_sub
+-    result.facility_level_score = cfg.facility_level_weight if result.facility_level_ok else 0
++    parts["fac"] = eff["fac"] if result.facility_level_ok else 0.0
+     if fac_ak and not result.facility_level_ok:
+         feedback.append(FeedbackRow("CPT", "Wrong_Code", ak.facility_level or "",
+                                     sub.facility_level or "", "Facility ED level"))
+-
+-    pro_ak, pro_sub = norm_cpt(ak.profee_level), norm_cpt(sub.profee_level)
+     result.profee_level_ok = bool(pro_ak) and pro_ak == pro_sub
+-    result.profee_level_score = cfg.profee_level_weight if result.profee_level_ok else 0
++    parts["pro"] = eff["pro"] if result.profee_level_ok else 0.0
+     if pro_ak and not result.profee_level_ok:
+         feedback.append(FeedbackRow("CPT", "Wrong_Code", ak.profee_level or "",
+                                     sub.profee_level or "", "Professional ED level"))
+ 
+-    # ── Additional CPTs (professional side -> pointer-checked) ──
+-    ak_cpt_cnt = len([c for c in ak.cpt if norm_cpt(c.get("code", ""))])
+-    cdr_cpt_cnt = len([c for c in sub.cpt if norm_cpt(c.get("code", ""))])
+-    if ak_cpt_cnt > 0:
+-        cpt_matched, cpt_extra, cpt_fb = _match_cpt(
+-            ak.cpt, sub.cpt, penalty,
+-            ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
+-            cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
+-            check_pointers=False,
+-        )
+-        cpt_per = cfg.cpt_weight / ak_cpt_cnt
+-        result.cpt_score = max(0, round((cpt_matched - cpt_extra) * cpt_per))
+-        feedback.extend(cpt_fb)
+-    elif cdr_cpt_cnt == 0:
+-        result.cpt_score = cfg.cpt_weight
+-    else:
+-        result.cpt_score = 0
+-        feedback.append(FeedbackRow("CPT", "Over_coded",
+-                                    detail=_none_expected_detail(sub.cpt, norm_cpt)))
+-
+-    result.total_score = (result.pdx_score + result.sdx_score +
+-                          result.facility_level_score + result.profee_level_score +
+-                          result.cpt_score)
++    # ── Additional CPTs ──
++    parts["cpt"] = _code_section(
++        "CPT", ak.cpt, sub.cpt, norm_cpt, eff["cpt"], cfg,
++        lambda: _match_cpt(ak.cpt, sub.cpt, penalty,
++                           ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
++                           cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
++                           check_pointers=False), feedback)
++
++    pts, total = _section_scores(parts)
++    result.pdx_score, result.sdx_score = pts["pdx"], pts["sdx"]
++    result.facility_level_score, result.profee_level_score = pts["fac"], pts["pro"]
++    result.cpt_score = pts["cpt"]
++    result.total_score = total
+     result.pass_fail = "PASS" if result.total_score >= cfg.pass_threshold else "FAIL"
+     result.feedback = feedback
+     return result
+diff --git a/backend/services/practice_review.py b/backend/services/practice_review.py
+index 081d5b9..06fa60c 100644
+--- a/backend/services/practice_review.py
++++ b/backend/services/practice_review.py
+@@ -226,7 +226,7 @@ def _cpt_note(k, c) -> str:
+     if km != cm:
+         notes.append("Modifier: key %s, coded %s" % (km or "(none)", cm or "(none)"))
+     # Pointers are judged only where the key states them — the grader's rule
+-    # (grading_engine: `if ak_ptr and ak_ptr != cdr_ptr`, half credit).
++    # (grading_engine: `if ak_ptr and ak_ptr != cdr_ptr`, PARTIAL_CREDIT).
+     kp = [str(x) for x in (k.get("pointers") or [])]
+     cp = [str(x) for x in (c.get("pointers") or [])]
+     if kp and kp != cp:
+@@ -296,7 +296,7 @@ def _code_sections(r: dict) -> List[dict]:
+                 if code_family(pdx_k, "dx") == code_family(pdx_c, "dx"):
+                     note = _near_miss_detail(pdx_k, pdx_c, "dx")
+             elif st == "correct" and not kp:
+-                # Same code, wrong POA: the grader withheld the PDx points, so
++                # Same code, wrong POA: the grader kept only PARTIAL_CREDIT, so
+                 # the row must not read Correct. The stored lists carry no PDx
+                 # POA; the grader's own line does ("POA: Y vs N").
+                 fb = next((f for f in (r.get("feedback") or [])
+diff --git a/backend/tests/test_cpt_units.py b/backend/tests/test_cpt_units.py
+index cafcda6..ae300d4 100644
+--- a/backend/tests/test_cpt_units.py
++++ b/backend/tests/test_cpt_units.py
+@@ -61,9 +61,9 @@ def test_matching_units_score_the_whole_line():
+     assert _score([_line("11042", units=2)], [_line("11042", units=2)]) == 1.0
+ 
+ 
+-def test_a_units_mismatch_costs_half_the_line():
++def test_a_units_mismatch_keeps_partial_credit():
+     """The procedure was right; the quantity was not."""
+-    assert _score([_line("11042", units=2)], [_line("11042", units=1)]) == 0.5
++    assert _score([_line("11042", units=2)], [_line("11042", units=1)]) == 0.7
+ 
+ 
+ def test_a_key_without_units_grades_as_before(db):
+@@ -76,12 +76,12 @@ def test_a_key_without_units_grades_as_before(db):
+ 
+ def test_an_explicit_one_is_still_graded():
+     """Stating 1 is a claim about the line, not the same as saying nothing."""
+-    assert _score([_line("11042", units=1)], [_line("11042", units=3)]) == 0.5
++    assert _score([_line("11042", units=1)], [_line("11042", units=3)]) == 0.7
+ 
+ 
+ def test_a_missing_coder_unit_reads_as_one():
+     """The coder left it blank, which means one — and one is wrong here."""
+-    assert _score([_line("11042", units=2)], [_line("11042")]) == 0.5
++    assert _score([_line("11042", units=2)], [_line("11042")]) == 0.7
+ 
+ 
+ def test_the_wrong_code_still_costs_the_whole_line():
+@@ -91,14 +91,14 @@ def test_the_wrong_code_still_costs_the_whole_line():
+ 
+ def test_units_and_pointer_errors_do_not_stack(db):
+     """
+-    One line, one half-credit. Zeroing it would price a line that was found and
++    One line, one cut: 70% kept (CR-021-Dec). Zeroing it would price a line that was found and
+     described badly the same as one that was missed entirely.
+     """
+     ak = [_line("11042", pointers=["1"], units=2)]
+     cdr = [_line("11042", pointers=["2"], units=1)]
+     got = _score(ak, cdr, ak_dx=["L97.909", "E11.9"],
+                  cdr_dx=["L97.909", "E11.9"], check_pointers=True)
+-    assert got == 0.5
++    assert got == 0.7
+ 
+ 
+ def test_the_feedback_names_both_numbers():
+diff --git a/backend/tests/test_dx_pointers.py b/backend/tests/test_dx_pointers.py
+index 458bfe0..3bbb785 100644
+--- a/backend/tests/test_dx_pointers.py
++++ b/backend/tests/test_dx_pointers.py
+@@ -50,9 +50,9 @@ class TestPointerScoring:
+         assert res.cpt_score == 50
+         assert _pointer_errors(res) == []
+ 
+-    def test_wrong_pointer_costs_half_the_line(self):
++    def test_wrong_pointer_keeps_partial_credit(self):
+         res = _grade(["A"], ["B"])
+-        assert res.cpt_score == 25
++        assert res.cpt_score == 35          # 70% of 50 (CR-021-Dec)
+         assert len(_pointer_errors(res)) == 1
+ 
+     def test_pointer_order_within_a_line_is_irrelevant(self):
+diff --git a/backend/tests/test_em_grading.py b/backend/tests/test_em_grading.py
+index d003c0d..1cb7625 100644
+--- a/backend/tests/test_em_grading.py
++++ b/backend/tests/test_em_grading.py
+@@ -245,10 +245,10 @@ class TestEMProcedurePointers:
+         assert res["cpt_score"] > 23
+         assert res["pointer_errors"] == []
+ 
+-    def test_wrong_pointer_costs_half_the_line(self):
++    def test_wrong_pointer_keeps_partial_credit(self):
+         full = grade(self.AK, self._sub(["A"]))["cpt_score"]
+-        half = grade(self.AK, self._sub(["B"]))["cpt_score"]
+-        assert half == pytest.approx(full / 2, abs=0.01)
++        part = grade(self.AK, self._sub(["B"]))["cpt_score"]
++        assert part == pytest.approx(full * 0.7, abs=0.01)   # CR-021-Dec
+ 
+     def test_wrong_pointer_is_reported(self):
+         res = grade(self.AK, self._sub(["B"]))
+diff --git a/backend/tests/test_ip_drg_scoring.py b/backend/tests/test_ip_drg_scoring.py
+index 733fbc8..51443ac 100644
+--- a/backend/tests/test_ip_drg_scoring.py
++++ b/backend/tests/test_ip_drg_scoring.py
+@@ -132,7 +132,7 @@ def test_the_deduction_follows_the_settings():
+ def test_a_pdx_poa_only_difference_does_not_flag_the_drg():
+     res = grade_ip(KEY, _sub(pdx_poa="N"))
+     assert res.drg_flag is False
+-    assert finalize_ip(res, None)["total_score"] == 80      # PDx points still lost
++    assert finalize_ip(res, None)["total_score"] == 94      # 30% of PDx's 20 lost (CR-021-Dec)
+ 
+ 
+ # ── Through the app ──────────────────────────────────────────────────────────
+diff --git a/backend/tests/test_ip_poa_feedback.py b/backend/tests/test_ip_poa_feedback.py
+index a08837b..901c8f0 100644
+--- a/backend/tests/test_ip_poa_feedback.py
++++ b/backend/tests/test_ip_poa_feedback.py
+@@ -87,8 +87,9 @@ class TestExemptIsE:
+             assert norm_poa(v) == v
+         # Not a blanket alias — only the exempt indicator.
+         ak, sub = _key(("Z93.1", "Y")), _key(("Z93.1", "N"))
+-        matched, _e, _fb = _match_sdx_ip(ak, sub, penalty=True)
+-        assert matched == 0
++        matched, _e, fb = _match_sdx_ip(ak, sub, penalty=True)
++        # A POA miss, not a match: 70% kept (CR-021-Dec), reported Wrong_POA.
++        assert matched == 0.7 and [f.issue_type for f in fb] == ["Wrong_POA"]
+ 
+ 
+ def test_the_frontend_offers_E_not_1():
+diff --git a/backend/tests/test_partial_credit_and_op_alignment.py b/backend/tests/test_partial_credit_and_op_alignment.py
+new file mode 100644
+index 0000000..12cf445
+--- /dev/null
++++ b/backend/tests/test_partial_credit_and_op_alignment.py
+@@ -0,0 +1,302 @@
++"""
++CR-021-Dec: one partial-credit rule in every specialty, and the OP family and
++ED Single Path scored on the inpatient rules.
++
++* A right code with one wrong detail — POA, modifier, Dx pointers, units —
++  keeps PARTIAL_CREDIT (70%) of that code's points, once per line.
++* OP / ED Single Path: an unused section's weight goes to the others, an extra
++  code costs the IP setting's points (capped per section), totals round
++  half-up, and an ED Single Path level the key leaves blank drops out.
++"""
++from dataclasses import replace
++
++from services.grading_engine import (
++    DEFAULT_EDSP_CFG, DEFAULT_IP_CFG, DEFAULT_OP_CFG, PARTIAL_CREDIT,
++    EDSinglePathAnswerKey, EDSinglePathSubmission, IPAnswerKey, IPSubmission,
++    OPAnswerKey, OPSubmission, _match_cpt, finalize_ip, grade_ed_single_path,
++    grade_ip, grade_op,
++)
++
++CPT = [{"code": "25600", "modifier": "RT"}]
++
++
++def _op(sdx_k, cpt_k, sdx_c, cpt_c, cfg=DEFAULT_OP_CFG, ptr=False, pdx_c="S52.501A"):
++    return grade_op(OPAnswerKey(pdx_code="S52.501A", sdx=sdx_k, cpt=cpt_k),
++                    OPSubmission(pdx_code=pdx_c, sdx=sdx_c, cpt=cpt_c),
++                    cfg, check_pointers=ptr)
++
++
++def test_partial_credit_is_seventy_percent():
++    assert PARTIAL_CREDIT == 0.7
++
++
++# ── 70%: CPT line details ────────────────────────────────────────────────────
++
++def test_wrong_modifier_keeps_partial_credit():
++    m, _, fb = _match_cpt(CPT, [{"code": "25600", "modifier": "LT"}], True)
++    assert m == PARTIAL_CREDIT
++    assert [f.issue_type for f in fb] == ["Wrong_Modifier"]
++
++
++def test_wrong_units_keeps_partial_credit():
++    key = [{"code": "25600", "modifier": "RT", "units": "2"}]
++    m, _, fb = _match_cpt(key, [{"code": "25600", "modifier": "RT", "units": "1"}], True)
++    assert m == PARTIAL_CREDIT
++    assert [f.issue_type for f in fb] == ["Wrong_Units"]
++
++
++def test_wrong_pointers_keep_partial_credit():
++    key = [{"code": "25600", "modifier": "RT", "pointers": ["1"]}]
++    m, _, fb = _match_cpt(key, [{"code": "25600", "modifier": "RT", "pointers": ["2"]}], True,
++                          ak_dx=["S52.501A", "W19.XXXA"], cdr_dx=["S52.501A", "W19.XXXA"],
++                          check_pointers=True)
++    assert m == PARTIAL_CREDIT
++    assert [f.issue_type for f in fb] == ["Wrong_Pointer"]
++
++
++def test_details_never_stack():
++    key = [{"code": "25600", "modifier": "RT", "units": "2"}]
++    m, _, fb = _match_cpt(key, [{"code": "25600", "modifier": "LT", "units": "1"}], True)
++    assert m == PARTIAL_CREDIT
++    assert sorted(f.issue_type for f in fb) == ["Wrong_Modifier", "Wrong_Units"]
++
++
++def test_exact_modifier_pairs_first():
++    # Two lines of one code: the exact pair must not be spent on the wrong one.
++    key = [{"code": "11042", "modifier": "59"}, {"code": "11042", "modifier": ""}]
++    m, _, fb = _match_cpt(key, [{"code": "11042", "modifier": ""},
++                                {"code": "11042", "modifier": "59"}], True)
++    assert m == 2.0 and not fb
++
++
++def test_op_wrong_modifier_scores_seventy_percent_of_cpt():
++    r = _op([], CPT, [], [{"code": "25600", "modifier": "LT"}])
++    full = _op([], CPT, [], CPT)
++    assert full.total_score == 100
++    # CPT is 50 of 75 before redistribution -> 66.67; 30% of it is 20.
++    assert r.total_score == 80
++
++
++# ── 70%: POA on inpatient ────────────────────────────────────────────────────
++
++def _ip(pdx_poa, sdx):
++    ak = IPAnswerKey(pdx_code="J18.9", pdx_poa="Y",
++                     sdx=[{"code": "I10", "poa": "Y"}, {"code": "E11.9", "poa": "Y"}], pcs=[])
++    return finalize_ip(grade_ip(ak, IPSubmission(pdx_code="J18.9", pdx_poa=pdx_poa, sdx=sdx, pcs=[])),
++                       "correct")
++
++
++GOOD_SDX = [{"code": "I10", "poa": "Y"}, {"code": "E11.9", "poa": "Y"}]
++
++
++def test_ip_pdx_wrong_poa_keeps_partial_credit():
++    assert _ip("Y", GOOD_SDX)["total_score"] == 100
++    # PDx is 25 on this chart (no PCS): 30% of it is 7.5 -> 92.5 -> 93.
++    assert _ip("N", GOOD_SDX)["total_score"] == 93
++
++
++def test_ip_sdx_wrong_poa_keeps_partial_credit():
++    r = _ip("Y", [{"code": "I10", "poa": "N"}, {"code": "E11.9", "poa": "Y"}])
++    # One of two SDx at 70%: 25 * 0.85 = 21.25.
++    assert r["sdx_score"] == 21 and r["total_score"] == 96
++
++
++def test_ip_pdx_wrong_poa_does_not_flag_drg():
++    ak = IPAnswerKey(pdx_code="J18.9", pdx_poa="Y", sdx=[], pcs=[])
++    res = grade_ip(ak, IPSubmission(pdx_code="J18.9", pdx_poa="N", sdx=[], pcs=[]))
++    assert not res.drg_flag
++
++
++# ── OP family on the IP rules ────────────────────────────────────────────────
++
++def test_op_unused_section_redistributes():
++    r = _op([], CPT, [], CPT)
++    assert (r.pdx_score, r.sdx_score, r.cpt_score, r.total_score) == (33, 0, 67, 100)
++
++
++def test_op_extra_code_costs_ip_setting_not_section():
++    # Before: one extra SDx on a key with none cost all 25 points.
++    r = _op([], CPT, [{"code": "R51.9"}], CPT)
++    assert r.total_score == 99
++    r = _op([{"code": "I10"}], CPT, [{"code": "I10"}, {"code": "E78.5"}], CPT)
++    assert r.total_score == 99
++
++
++def test_op_extra_codes_capped_per_section():
++    extras = [{"code": c} for c in ("R51.9", "R50.9", "R11.0", "R10.9")]
++    assert _op([], CPT, extras, CPT).total_score == 98
++
++
++def test_op_extra_code_follows_configured_points():
++    cfg = replace(DEFAULT_OP_CFG, extra_code_points=0.0)
++    assert _op([], CPT, [{"code": "R51.9"}], CPT, cfg).total_score == 100
++    cfg = replace(DEFAULT_OP_CFG, extra_code_points=3.0, extra_code_cap=5.0)
++    assert _op([], CPT, [{"code": "R51.9"}], CPT, cfg).total_score == 97
++
++
++def test_op_penalty_off_costs_nothing():
++    cfg = replace(DEFAULT_OP_CFG, overcoding_penalty=False)
++    assert _op([], CPT, [{"code": "R51.9"}], CPT, cfg).total_score == 100
++
++
++def test_op_total_never_negative():
++    extras = [{"code": "R51.9"}, {"code": "R50.9"}]
++    r = _op([], CPT, extras, [], pdx_c="Z00.00")
++    assert r.total_score == 0
++
++
++def test_op_sections_add_up_to_total():
++    r = _op([{"code": "I10"}, {"code": "E11.9"}, {"code": "E78.5"}], CPT,
++            [{"code": "I10"}], CPT)
++    assert r.pdx_score + r.sdx_score + r.cpt_score == r.total_score
++
++
++def test_op_half_up_rounding():
++    # PDx wrong, 1 of 2 SDx on a 37/13/50 chart: 6.5 + 50 = 56.5 -> 57.
++    # round() is banker's and gave 56.
++    cfg = replace(DEFAULT_OP_CFG, pdx_weight=37, sdx_weight=13, cpt_weight=50)
++    r = _op([{"code": "I10"}, {"code": "E11.9"}], CPT, [{"code": "I10"}], CPT, cfg, pdx_c="Z00.00")
++    assert r.total_score == 57
++
++
++def test_ancillary_dx_only_scores_on_diagnoses():
++    cfg = replace(DEFAULT_OP_CFG, pdx_weight=50, sdx_weight=50, cpt_weight=0)
++    r = _op([], [], [], [], cfg)
++    assert r.total_score == 100 and r.cpt_score == 0
++    # CPT is not graded at all when it carries no weight.
++    r = _op([], [], [], CPT, cfg)
++    assert r.total_score == 100
++
++
++# ── ED Single Path ───────────────────────────────────────────────────────────
++
++def _edsp(fac_k, pro_k, fac_c, pro_c, cpt_k=(), cpt_c=(), sdx_c=()):
++    ak = EDSinglePathAnswerKey(pdx_code="S52.501A", sdx=[], cpt=list(cpt_k),
++                               facility_level=fac_k, profee_level=pro_k)
++    s = EDSinglePathSubmission(pdx_code="S52.501A", sdx=list(sdx_c), cpt=list(cpt_c),
++                               facility_level=fac_c, profee_level=pro_c)
++    return grade_ed_single_path(ak, s, DEFAULT_EDSP_CFG)
++
++
++def test_edsp_blank_level_drops_out():
++    # Before: 80 for a perfect chart whose key left the profee level blank.
++    r = _edsp("99284", "", "99284", "")
++    assert r.total_score == 100 and r.profee_level_score == 0
++
++
++def test_edsp_blank_level_coded_costs_nothing():
++    assert _edsp("99284", "", "99284", "99284").total_score == 100
++
++
++def test_edsp_wrong_level_costs_its_share():
++    r = _edsp("99284", "99284", "99284", "99283", CPT, CPT)
++    assert r.total_score == 75 and not r.profee_level_ok
++
++
++def test_edsp_extra_code_costs_ip_setting():
++    r = _edsp("99284", "99284", "99284", "99284", CPT, CPT, sdx_c=[{"code": "R51.9"}])
++    assert r.total_score == 99
++
++
++def test_edsp_wrong_modifier_keeps_partial_credit():
++    r = _edsp("99284", "99284", "99284", "99284", CPT, [{"code": "25600", "modifier": "LT"}])
++    # CPT is 25 of 100 here: 30% of it is 7.5 -> 92.5 -> 93.
++    assert r.total_score == 93
++
++
++# ── Chart grading takes the extra-code setting from the IP config ────────────
++
++def test_chart_grading_uses_ip_extra_code_setting():
++    from types import SimpleNamespace
++    from models import Specialty
++    from routers.practicelab_pkg.chart_grading import _grade_chart_for_sp
++    chart = SimpleNamespace(specialty=Specialty.ED_FACILITY)
++    key = SimpleNamespace(pdx_code="S52.501A", sdx=[], cpt=CPT, pcs=[], pdx_poa="")
++    sub = {"pdx_code": "S52.501A", "sdx": [{"code": "R51.9"}], "cpt": CPT}
++    res, _ = _grade_chart_for_sp(chart, key, sub, DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
++    assert res["weighted_score"] == 99
++    ip = replace(DEFAULT_IP_CFG, extra_code_points=0.0)
++    res, _ = _grade_chart_for_sp(chart, key, sub, ip, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
++    assert res["weighted_score"] == 100
++
++
++def test_em_pointer_and_units_credit_is_partial_credit():
++    import inspect
++    from routers.practicelab_pkg import em_grading
++    src = inspect.getsource(em_grading)
++    assert em_grading.MODIFIER_CREDIT == PARTIAL_CREDIT
++    assert "min(credit, 0.5)" not in src
++
++
++# ── Through the app: Re-score and the Excel headings ─────────────────────────
++
++def _op_setup(client, db, spec, tag, key, entry):
++    from conftest import make_chart
++    from models import AnswerKey
++    from test_practice_submission_phase3a import _coder_session
++    chart = make_chart(db, specialty=spec.value, chart_number=f"CR21{tag}")
++    db.add(AnswerKey(chart_id=chart.id, specialty=spec, entered_by="QA", **key))
++    db.commit()
++    s = _coder_session(client, spec, chart.id)
++    body = {"chart_id": chart.id, "pdx_code": "", "pdx_poa": "", "sdx": [], "pcs": [],
++            "cpt": [], "flagged": False, "coder_notes": ""}
++    body.update(entry)
++    r = client.post(f"/practicelab/practice-sessions/{s['session_id']}/submit",
++                    json={"entries": [body]})
++    assert r.status_code == 200, r.text
++    return chart, s
++
++
++def _stored_total(db, s):
++    from sqlalchemy import text
++    db.expire_all()
++    return db.execute(text("SELECT total_score FROM practice_results WHERE session_id=:s"),
++                      {"s": s["session_id"]}).scalar()
++
++
++def test_rescore_op_previews_then_applies(client, db):
++    from sqlalchemy import text
++    from models import Specialty
++    from routers.practicelab_pkg.shared import MASTER_PASSPHRASE
++    chart, s = _op_setup(client, db, Specialty.ED_FACILITY, "A",
++                         {"pdx_code": "S52.501A", "sdx": [], "cpt": CPT},
++                         {"pdx_code": "S52.501A", "sdx": [{"code": "R51.9"}], "cpt": CPT})
++    assert _stored_total(db, s) == 99
++    # Stored under the old rules: an extra SDx on a key with none cost 25.
++    db.execute(text("UPDATE practice_results SET total_score=75 WHERE session_id=:s"),
++               {"s": s["session_id"]})
++    db.commit()
++    prev = client.post("/practicelab/config/scoring/rescore-op", json={"apply": False}).json()
++    assert prev["applied"] is False and prev["changed"] >= 1
++    assert _stored_total(db, s) == 75
++    assert client.post("/practicelab/config/scoring/rescore-op",
++                       json={"apply": True, "passphrase": "nope"}).status_code == 403
++    done = client.post("/practicelab/config/scoring/rescore-op",
++                       json={"apply": True, "passphrase": MASTER_PASSPHRASE,
++                             "updated_by": "T"}).json()
++    assert done["applied"] is True and _stored_total(db, s) == 99
++
++
++def test_rescore_op_leaves_inpatient_alone(client, db):
++    from routers.practicelab_pkg.chart_grading import OP_RESCORE_VALUES
++    assert "IP-DRG" not in OP_RESCORE_VALUES and "E/M" not in OP_RESCORE_VALUES
++    assert "ED Profee" not in OP_RESCORE_VALUES
++
++
++def test_excel_heads_use_the_specialtys_own_weights(client, db):
++    import io
++    from openpyxl import load_workbook
++    from models import Specialty
++    chart, s = _op_setup(client, db, Specialty.ED_SINGLE_PATH, "B",
++                         {"pdx_code": "S52.501A", "sdx": [], "cpt": [],
++                          "facility_level": "99284", "profee_level": ""},
++                         {"pdx_code": "S52.501A", "facility_level": "99284"})
++    assert _stored_total(db, s) == 100
++    r = client.get(f"/practicelab/batches/{s['batch_id']}/results/export")
++    assert r.status_code == 200
++    ws = load_workbook(io.BytesIO(r.content))["Results by Chart"]
++    heads = [c.value for row in ws.iter_rows(max_row=6) for c in row if c.value]
++    assert "PDx points (of 20)" in heads and "ED levels points (of 40)" in heads
++    assert "Facility level" in heads and "Professional level" in heads
++    vals = [c.value for row in ws.iter_rows() for c in row]
++    assert "Right" in vals and "Not in key" in vals
+diff --git a/backend/tests/test_practicelab_scoring.py b/backend/tests/test_practicelab_scoring.py
+index 487b265..adf831a 100644
+--- a/backend/tests/test_practicelab_scoring.py
++++ b/backend/tests/test_practicelab_scoring.py
+@@ -300,13 +300,13 @@ class TestDRGReviewTriggers:
+ 
+     def test_pdx_poa_only_error_does_not_flag(self):
+         # POA on the principal diagnosis does not move the DRG, so a POA-only
+-        # mismatch needs no trainer decision (it still costs the PDx points).
++        # mismatch needs no trainer decision (it still costs 30% of PDx).
+         sub = IPSubmission(pdx_code="J18.9", pdx_poa="N",
+                            sdx=[{"code": "E11.65", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
+                            pcs=[{"code": "0BHN3BZ"}])
+         res = grade_ip(self.AK, sub)
+         assert res.drg_flag is False
+-        assert res.pdx_exact == 0
++        assert 0 < res.pdx_exact < 20                 # 70% kept (CR-021-Dec)
+ 
+     def test_missing_ccmcc_secondary_flags(self):
+         sub = IPSubmission(pdx_code="J18.9", pdx_poa="Y",
+diff --git a/backend/tests/test_specialties.py b/backend/tests/test_specialties.py
+index f856349..37217ef 100644
+--- a/backend/tests/test_specialties.py
++++ b/backend/tests/test_specialties.py
+@@ -263,9 +263,11 @@ class TestAncillaryDxOnly:
+     AK = OPAnswerKey(pdx_code="R51", sdx=[{"code": "G43.909"}], cpt=[])
+     DX_ONLY_CFG = dc_replace(DEFAULT_OP_CFG, pdx_weight=50, sdx_weight=50, cpt_weight=0)
+ 
+-    def test_op_config_gives_a_free_floor(self):
++    def test_op_config_no_longer_gives_a_free_floor(self):
++        # CR-021-Dec: a section the key leaves out shares its weight with the
++        # rest, so an empty CPT block is no longer 50 free points.
+         wrong = OPSubmission(pdx_code="WRONG", sdx=[{"code": "WRONG"}], cpt=[])
+-        assert grade_op(self.AK, wrong, DEFAULT_OP_CFG).total_score == 50
++        assert grade_op(self.AK, wrong, DEFAULT_OP_CFG).total_score == 0
+ 
+     def test_dx_only_config_can_score_zero(self):
+         wrong = OPSubmission(pdx_code="WRONG", sdx=[{"code": "WRONG"}], cpt=[])
+@@ -278,35 +280,31 @@ class TestAncillaryDxOnly:
+ 
+ class TestEDSinglePathNoCPTs:
+     """
+-    DELIBERATE, confirmed by the product owner: when the key lists no additional
+-    CPTs and the coder enters none, the CPT block scores full.
+-
+-    Reviewed and kept because it reads as "correctly recognised there was nothing
+-    to code". It is the same rule that distorted Ancillary — but there CPT was
+-    50 of 100 and created a floor nobody could fail through, whereas here it is
+-    20 of 100 and the two independently-scored levels still discriminate.
+-
+-    This test exists to stop the behaviour being "fixed" by a later reviewer.
++    When the key lists no additional CPTs, the CPT block drops out and its
++    weight is shared across the other sections (CR-021-Dec, the IP rule). A
++    perfect chart still scores 100 — the outcome the earlier "score the empty
++    block full" rule was kept for — without a free block that a coder who got
++    everything else wrong would also collect.
+     """
+ 
+-    def test_no_cpts_either_side_scores_the_block_full(self):
++    def test_no_cpts_either_side_still_scores_100(self):
+         ak = EDSinglePathAnswerKey(pdx_code="S61.401A", sdx=[], cpt=[],
+                                    facility_level="99283", profee_level="99284")
+         sub = EDSinglePathSubmission(pdx_code="S61.401A", sdx=[], cpt=[],
+                                      facility_level="99283", profee_level="99284")
+         res = grade_ed_single_path(ak, sub, DEFAULT_EDSP_CFG)
+-        assert res.cpt_score == DEFAULT_EDSP_CFG.cpt_weight
++        assert res.cpt_score == 0
+         assert res.total_score == 100
+ 
+     def test_but_inventing_cpts_still_costs(self):
+-        """Credit is for recognising there was nothing — not for coding anyway."""
++        """Coding a procedure that was not done costs the extra-code points."""
+         ak = EDSinglePathAnswerKey(pdx_code="S61.401A", sdx=[], cpt=[],
+                                    facility_level="99283", profee_level="99284")
+         sub = EDSinglePathSubmission(pdx_code="S61.401A", sdx=[],
+                                      cpt=[{"code": "12001", "modifier": ""}],
+                                      facility_level="99283", profee_level="99284")
+         res = grade_ed_single_path(ak, sub, DEFAULT_EDSP_CFG)
+-        assert res.cpt_score == 0
++        assert res.cpt_score < 0 and res.total_score == 99
+ 
+ 
+ class TestAnswerKeyTemplatePerSpecialty:
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 2a67e38..9b6de88 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -115,6 +115,13 @@ export async function rescoreEmResults(payload: {
+   return data
+ }
+ 
++export async function rescoreOpResults(payload: {
++  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
++}) {
++  const { data } = await api.post('/practicelab/config/scoring/rescore-op', payload)
++  return data
++}
++
+ export async function updateScoringConfig(payload: {
+   specialty_type: string; pdx_weight: number; sdx_weight: number;
+   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
+diff --git a/frontend/src/pages/practicelab/ScoringConfigView.tsx b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+index f60e035..c0df42e 100644
+--- a/frontend/src/pages/practicelab/ScoringConfigView.tsx
++++ b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
+ import { Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
+-import { rescoreInpatientResults, rescoreEmResults } from '../../api/practicelabApi'
++import { rescoreInpatientResults, rescoreEmResults, rescoreOpResults } from '../../api/practicelabApi'
+ import { trainerName } from './shared'
+ import styles from './styles'
+ 
+@@ -145,7 +145,7 @@ export function ScoringConfigView() {
+       <div style={styles.sectionTitle}>Scoring Configuration</div>
+       <div style={styles.warnBox}>
+         ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
+-        {tab === 'IP' || tab === 'EM' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
++        {' unless you re-score them at the foot of this page'}. Requires master admin passphrase.
+       </div>
+ 
+       <div style={styles.chipRow}>
+@@ -241,7 +241,7 @@ export function ScoringConfigView() {
+           <div style={{ ...styles.hint, marginTop: 6 }}>
+             Uses the IP-DRG extra-code setting: {form.IP?.extra_code_points ?? 1} point{(form.IP?.extra_code_points ?? 1) === 1 ? '' : 's'} per
+             extra code, at most {form.IP?.extra_code_cap ?? 2} per part (Dx, CPT). Change it on the IP-DRG tab.
+-            A right code with the wrong modifier keeps 70% of its points. These settings apply to E/M and ED Profee alike.
++            A right code with a wrong modifier, Dx pointers or units keeps 70% of its points, once per line. These settings apply to E/M and ED Profee alike.
+           </div>
+         </div>
+ 
+@@ -317,15 +317,26 @@ export function ScoringConfigView() {
+                 aria-label="Most points one section can lose"
+                 value={f.extra_code_cap ?? 2}
+                 onChange={e => updateField(tab, 'extra_code_cap', Math.max(0, parseFloat(e.target.value) || 0))} />
+-              <span>point(s) per section (SDx, PCS)</span>
++              <span>point(s) per section</span>
+             </div>
+             <div style={{ ...styles.hint, marginTop: 6 }}>
+               {(f.extra_code_points ?? 1) === 0 || (f.extra_code_cap ?? 2) === 0
+                 ? 'No deduction: extra codes are reported to the coder but cost nothing.'
+-                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included.`}
++                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included. Outpatient and ED Single Path use this same setting.`}
+             </div>
+           </div>
+         )}
++        {(tab === 'OP' || tab === 'EDSP') && f.overcoding_penalty && (
++          <div style={{ ...styles.hint, marginTop: 8 }}>
++            {(form.IP?.extra_code_points ?? 1) === 0 || (form.IP?.extra_code_cap ?? 2) === 0
++              ? 'No deduction (set on the IP-DRG tab): extra codes are reported but cost nothing.'
++              : `Each extra code costs ${form.IP?.extra_code_points ?? 1} point(s), at most ${form.IP?.extra_code_cap ?? 2} per section — the IP-DRG tab's setting, one rule for every specialty.`}
++            {' '}A section the key does not use{tab === 'EDSP' ? ', including a level left blank,' : ''} shares its weight across the others.
++          </div>
++        )}
++        <div style={{ ...styles.hint, marginTop: 8 }}>
++          A right code with a wrong {tab === 'IP' ? 'POA' : tab === 'EDSP' ? 'modifier or units' : 'modifier, Dx pointers or units'} keeps 70% of its points, once per line.
++        </div>
+       </div>
+ 
+       {tab === 'IP' && (
+@@ -398,6 +409,7 @@ export function ScoringConfigView() {
+         )}
+       </div>
+       {tab === 'IP' && <RescorePanel scope="IP" passphrase={passphrase} />}
++      {(tab === 'OP' || tab === 'EDSP') && <RescorePanel scope="OP" passphrase={passphrase} />}
+       </>)}
+     </div>
+   )
+@@ -409,7 +421,7 @@ export function ScoringConfigView() {
+  * confirm, and closed batches only when asked for, because coders may have
+  * seen those scores.
+  */
+-function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' }) {
++function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' | 'OP' }) {
+   const [includeClosed, setIncludeClosed] = useState(false)
+   const [busy, setBusy] = useState(false)
+   const [report, setReport] = useState<any>(null)
+@@ -418,7 +430,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
+     if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
+     setBusy(true)
+     try {
+-      const send = scope === 'IP' ? rescoreInpatientResults : rescoreEmResults
++      const send = scope === 'IP' ? rescoreInpatientResults : scope === 'OP' ? rescoreOpResults : rescoreEmResults
+       const r = await send({ include_closed: includeClosed, apply,
+         passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
+       setReport(r)
+@@ -431,7 +443,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
+   return (
+     <div style={styles.configSection}>
+       <div style={styles.configSectionTitle}>
+-        Re-score Existing {scope === 'IP' ? 'Inpatient' : 'E/M and ED Profee'} Results
++        Re-score Existing {scope === 'IP' ? 'Inpatient' : scope === 'OP' ? 'Outpatient and ED Single Path' : 'E/M and ED Profee'} Results
+       </div>
+       <div style={{ ...styles.hint, marginBottom: 8 }}>
+         Saved settings apply to charts graded from now on. To put results already stored on the current
+-- 
+2.43.0
+

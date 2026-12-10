@@ -877,7 +877,7 @@ code set ("Procedure (PCS)") — `services/audit_export.procedure_label`.
 
 ## Where things stand (updated 2026-12-10)
 
-**Shipped to `main`, in apply order:** CR-001-Dec to CR-020-Dec. IT is sent a
+**Shipped to `main`, in apply order:** CR-001-Dec to CR-021-Dec. IT is sent a
 table of CR · Title · spec link · short commit link (`/commit/<7-char sha>`),
 plus the order and, per step, backend-first, schema change and score impact.
 The user wants exactly that format for every handover. CR-013-Dec deliberately
@@ -914,14 +914,18 @@ fix and the E/M key re-grade — although the second moves scores; the spec says
   built: the user is asking IT whether their SSO binds a session to the
   signed-in person. If it does, an employee-ID check or room PIN adds nothing;
   the test is Kate, signed in, opening John's code and being refused.
-- **Decided 2026-12-10, to build as CR-021-Dec:** one partial-credit rule in
-  every specialty — a right code with a wrong POA, modifier, Dx pointers or
-  units keeps 70% of that code's points, once per line (they never stack).
-  The OP family (ED Facility, SDS, Surgery, Ancillary) and ED Single Path get
-  the IP fixes: extra codes on the shared inpatient setting, an unused
-  section's weight redistributed, half-up rounding; an ED Single Path level
-  the key leaves blank drops out. Excel point headings use each specialty's
-  real weights; Re-score on the OP and ED Single Path tabs too.
+- **One partial-credit rule (CR-021-Dec):** a right code with a wrong POA,
+  modifier, Dx pointers or units keeps `PARTIAL_CREDIT` (0.7,
+  `grading_engine`) of that code's points, once per line — details never
+  stack. E/M's `MODIFIER_CREDIT` is the same constant. DPO is unchanged.
+- **OP family and ED Single Path score on the IP rules (CR-021-Dec):**
+  `effective_weights` redistributes a section the key leaves out, extras cost
+  the IP config's `extra_code_points`/`extra_code_cap` (copied in by
+  `_grade_chart_for_sp`, one setting), totals round half-up and sections add
+  up to them. An ED Single Path level the key leaves blank drops out and a
+  level coded there costs nothing; Ancillary's CPT (weight 0) is not graded.
+  Re-score for these is `rescore-op` (`OP_RESCORE_VALUES`; ED Profee re-scores
+  on the E/M tab). Batch Excel headings use the batch specialty's weights.
 
 **IT's environment (user, 2026-12-08):** IT built SSO and role-based access.
 Unconfirmed whether the API checks the ROLE on each request or only that the

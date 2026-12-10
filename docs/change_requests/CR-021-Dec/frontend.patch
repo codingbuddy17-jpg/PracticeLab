@@ -1,0 +1,140 @@
+From 037e72b24ea1e94eed85b71c69d46ec6a4eb21da Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 15:24:16 +0000
+Subject: [PATCH] CR-021-Dec: one partial-credit rule; OP and ED Single Path on
+ the IP rules
+
+- A right code with a wrong POA, modifier, Dx pointers or units keeps 70%
+  of its points (PARTIAL_CREDIT), once per line, in every specialty.
+- OP family and ED Single Path: an unused section's weight is shared across
+  the rest, extra codes cost the inpatient setting's points (capped per
+  section), totals round half-up. An ED Single Path level the key leaves
+  blank drops out.
+- Batch Excel headings use the batch specialty's own weights; ED Single
+  Path level columns.
+- POST /practicelab/config/scoring/rescore-op and a Re-score panel on the
+  OP and ED Single Path tabs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ frontend/src/api/practicelabApi.ts            |  7 +++++
+ .../pages/practicelab/ScoringConfigView.tsx   | 28 +++++++++++++------
+ 2 files changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 2a67e38..9b6de88 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -115,6 +115,13 @@ export async function rescoreEmResults(payload: {
+   return data
+ }
+ 
++export async function rescoreOpResults(payload: {
++  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
++}) {
++  const { data } = await api.post('/practicelab/config/scoring/rescore-op', payload)
++  return data
++}
++
+ export async function updateScoringConfig(payload: {
+   specialty_type: string; pdx_weight: number; sdx_weight: number;
+   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
+diff --git a/frontend/src/pages/practicelab/ScoringConfigView.tsx b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+index f60e035..c0df42e 100644
+--- a/frontend/src/pages/practicelab/ScoringConfigView.tsx
++++ b/frontend/src/pages/practicelab/ScoringConfigView.tsx
+@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
+ import { Loader } from 'lucide-react'
+ import toast from 'react-hot-toast'
+ import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
+-import { rescoreInpatientResults, rescoreEmResults } from '../../api/practicelabApi'
++import { rescoreInpatientResults, rescoreEmResults, rescoreOpResults } from '../../api/practicelabApi'
+ import { trainerName } from './shared'
+ import styles from './styles'
+ 
+@@ -145,7 +145,7 @@ export function ScoringConfigView() {
+       <div style={styles.sectionTitle}>Scoring Configuration</div>
+       <div style={styles.warnBox}>
+         ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
+-        {tab === 'IP' || tab === 'EM' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
++        {' unless you re-score them at the foot of this page'}. Requires master admin passphrase.
+       </div>
+ 
+       <div style={styles.chipRow}>
+@@ -241,7 +241,7 @@ export function ScoringConfigView() {
+           <div style={{ ...styles.hint, marginTop: 6 }}>
+             Uses the IP-DRG extra-code setting: {form.IP?.extra_code_points ?? 1} point{(form.IP?.extra_code_points ?? 1) === 1 ? '' : 's'} per
+             extra code, at most {form.IP?.extra_code_cap ?? 2} per part (Dx, CPT). Change it on the IP-DRG tab.
+-            A right code with the wrong modifier keeps 70% of its points. These settings apply to E/M and ED Profee alike.
++            A right code with a wrong modifier, Dx pointers or units keeps 70% of its points, once per line. These settings apply to E/M and ED Profee alike.
+           </div>
+         </div>
+ 
+@@ -317,15 +317,26 @@ export function ScoringConfigView() {
+                 aria-label="Most points one section can lose"
+                 value={f.extra_code_cap ?? 2}
+                 onChange={e => updateField(tab, 'extra_code_cap', Math.max(0, parseFloat(e.target.value) || 0))} />
+-              <span>point(s) per section (SDx, PCS)</span>
++              <span>point(s) per section</span>
+             </div>
+             <div style={{ ...styles.hint, marginTop: 6 }}>
+               {(f.extra_code_points ?? 1) === 0 || (f.extra_code_cap ?? 2) === 0
+                 ? 'No deduction: extra codes are reported to the coder but cost nothing.'
+-                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included.`}
++                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included. Outpatient and ED Single Path use this same setting.`}
+             </div>
+           </div>
+         )}
++        {(tab === 'OP' || tab === 'EDSP') && f.overcoding_penalty && (
++          <div style={{ ...styles.hint, marginTop: 8 }}>
++            {(form.IP?.extra_code_points ?? 1) === 0 || (form.IP?.extra_code_cap ?? 2) === 0
++              ? 'No deduction (set on the IP-DRG tab): extra codes are reported but cost nothing.'
++              : `Each extra code costs ${form.IP?.extra_code_points ?? 1} point(s), at most ${form.IP?.extra_code_cap ?? 2} per section — the IP-DRG tab's setting, one rule for every specialty.`}
++            {' '}A section the key does not use{tab === 'EDSP' ? ', including a level left blank,' : ''} shares its weight across the others.
++          </div>
++        )}
++        <div style={{ ...styles.hint, marginTop: 8 }}>
++          A right code with a wrong {tab === 'IP' ? 'POA' : tab === 'EDSP' ? 'modifier or units' : 'modifier, Dx pointers or units'} keeps 70% of its points, once per line.
++        </div>
+       </div>
+ 
+       {tab === 'IP' && (
+@@ -398,6 +409,7 @@ export function ScoringConfigView() {
+         )}
+       </div>
+       {tab === 'IP' && <RescorePanel scope="IP" passphrase={passphrase} />}
++      {(tab === 'OP' || tab === 'EDSP') && <RescorePanel scope="OP" passphrase={passphrase} />}
+       </>)}
+     </div>
+   )
+@@ -409,7 +421,7 @@ export function ScoringConfigView() {
+  * confirm, and closed batches only when asked for, because coders may have
+  * seen those scores.
+  */
+-function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' }) {
++function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' | 'OP' }) {
+   const [includeClosed, setIncludeClosed] = useState(false)
+   const [busy, setBusy] = useState(false)
+   const [report, setReport] = useState<any>(null)
+@@ -418,7 +430,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
+     if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
+     setBusy(true)
+     try {
+-      const send = scope === 'IP' ? rescoreInpatientResults : rescoreEmResults
++      const send = scope === 'IP' ? rescoreInpatientResults : scope === 'OP' ? rescoreOpResults : rescoreEmResults
+       const r = await send({ include_closed: includeClosed, apply,
+         passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
+       setReport(r)
+@@ -431,7 +443,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
+   return (
+     <div style={styles.configSection}>
+       <div style={styles.configSectionTitle}>
+-        Re-score Existing {scope === 'IP' ? 'Inpatient' : 'E/M and ED Profee'} Results
++        Re-score Existing {scope === 'IP' ? 'Inpatient' : scope === 'OP' ? 'Outpatient and ED Single Path' : 'E/M and ED Profee'} Results
+       </div>
+       <div style={{ ...styles.hint, marginBottom: 8 }}>
+         Saved settings apply to charts graded from now on. To put results already stored on the current
+-- 
+2.43.0
+
