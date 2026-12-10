@@ -774,7 +774,7 @@ class TestExports:
         assert "spreadsheetml" in r.headers["content-type"]
         assert "attachment" in r.headers["content-disposition"]
         wb = self._sheets(r.content)
-        assert set(wb.sheetnames) == {"Summary", "Chart Results", "Findings Detail"}
+        assert set(wb.sheetnames) == {"Summary", "Auditor Scores", "Chart Results", "Findings Detail"}
 
     def test_the_export_names_chart_types_because_it_is_for_the_trainer(
             self, client, db, library):

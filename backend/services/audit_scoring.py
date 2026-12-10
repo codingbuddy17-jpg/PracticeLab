@@ -493,6 +493,47 @@ def _attribute_scores(claim: dict, matched: list, over: list,
     return out
 
 
+def _is_em(code) -> bool:
+    from services.em_levels import CRITICAL_CARE, ladder_of
+    c = str(code or "").strip().upper()
+    return bool(c) and (ladder_of(c) is not None or c in CRITICAL_CARE)
+
+
+def _em_split(claim: dict, ground_truth: list, wrong: set) -> dict:
+    """
+    The CPT lines of an E/M chart split into "E/M" (the level) and "CPT"
+    (procedures), or {} when no line is an E/M code. A line is E/M by the code
+    the KEY expects there, so a level revised to the wrong code stays an E/M
+    line; a missing line is classed by the code that should have been added.
+    """
+    rows = list(claim.get("cpt") or [])
+    expected = {}
+    for p in ground_truth or []:
+        if p.get("section") == "CPT" and p.get("action") != "Add" \
+                and (p.get("field") or "code") == "code" and p.get("line") is not None:
+            expected[p.get("line")] = p.get("correct_value")
+    lines = []   # (key, is_em)
+    for i, r in enumerate(rows):
+        code = str((r or {}).get("code") or "").strip()
+        if not code:
+            continue
+        lines.append((("CPT", "line", i), _is_em(expected.get(i, code))))
+    for p in ground_truth or []:
+        if p.get("section") == "CPT" and p.get("action") == "Add":
+            lines.append((_line_key(p), _is_em(p.get("correct_value"))))
+    if not any(em for _k, em in lines):
+        return {}
+    out = {}
+    for name, want in (("E/M", True), ("CPT", False)):
+        mine = [k for k, em in lines if em == want]
+        if not mine:
+            continue
+        correct = sum(1 for k in mine if k not in wrong)
+        out[name] = {"total": len(mine), "correct": correct,
+                     "score": round(correct / len(mine) * 100, 2)}
+    return out
+
+
 def score_review(claim: dict, ground_truth: list, matched: list, over: list,
                  poa_applies: bool) -> dict:
     """
@@ -526,6 +567,7 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
     for section, _kind, _ref in list(wrong):
         if section in opp:
             defects[section] = defects.get(section, 0) + 1
+    em_split = _em_split(claim or {}, ground_truth, wrong)
 
     sections, total_opp, total_correct = {}, 0, 0
     for name in LINE_SECTIONS:
@@ -533,10 +575,15 @@ def score_review(claim: dict, ground_truth: list, matched: list, over: list,
         if not o:
             continue
         correct = max(0, o - defects.get(name, 0))
-        sections[name] = {"total": o, "correct": correct,
-                          "score": round(correct / o * 100, 2)}
         total_opp += o
         total_correct += correct
+        if name == "CPT" and em_split:
+            # Display only: the E/M level and the procedures beside it, as the
+            # coder's DPO shows them (user, 2026-12). Same lines, same totals.
+            sections.update(em_split)
+            continue
+        sections[name] = {"total": o, "correct": correct,
+                          "score": round(correct / o * 100, 2)}
     attributes = _attribute_scores(claim, matched, over, poa_applies)
     # Overall Accuracy (DPO) = code lines + POA judgements, pooled — the
     # coder's DPO overall is (Dx + POA + Proc) / opportunities. POA stays in

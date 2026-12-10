@@ -808,82 +808,79 @@ def _audit_headline(row: dict):
 
 def _audit_verdict(summary: dict, pass_threshold: int = 80):
     """
-    One auditor's verdict, on the coder module's scale (2026-12, the user's
-    choice): READY / ON TRACK / NEEDS COACHING / AT RISK, with the same bands
-    _coder_verdict uses, each sentence naming the pass mark it was judged on.
-    The figure judged is the Audit Score — detection and review blended —
-    falling back to detection for rows scored before review existed.
+    One auditor's verdict: PASS or FAIL on the Audit Score against the pass
+    mark — the plain verdict the coder report now gives (user, 2026-12); the
+    READY / ON TRACK / AT RISK scale is gone from both.
     """
     score = _audit_headline(summary)
     if score is None:
         return ("NO SCORED AUDITS YET", "There are no submitted audit charts in this scope.",
                 GRAY, GRAY_LIGHT, BORDER)
-    ready_at = pass_threshold + max(5, (100 - pass_threshold) // 2)
-    low_at = round(pass_threshold * 0.75)
-    if score >= ready_at:
-        return ("READY", f"Auditing at {score}% Audit Score — at or above the {ready_at}% production-ready standard.",
-                GREEN, GREEN_BG, GREEN_BORDER)
     if score >= pass_threshold:
-        return ("ON TRACK", f"{score}% Audit Score — meets the {pass_threshold}% pass mark.",
-                AMBER, AMBER_BG, AMBER_BORDER)
-    if score >= low_at:
-        return ("NEEDS COACHING", f"{score}% Audit Score is below the {pass_threshold}% pass mark — recommend a focused review session.",
-                AMBER, AMBER_BG, AMBER_BORDER)
-    return ("AT RISK", f"{score}% Audit Score is well below the {pass_threshold}% pass mark — recommend structured retraining before further audits.",
+        return ("PASS", f"Audit Score {score}% · pass mark {_mark(pass_threshold)}%",
+                GREEN, GREEN_BG, GREEN_BORDER)
+    return ("FAIL", f"Audit Score {score}% · pass mark {_mark(pass_threshold)}%",
             RED, RED_BG, RED_BORDER)
 
 
 def _audit_batch_verdict(summary: dict, auditors: list, pass_threshold: int = 80):
-    """
-    An audit batch's verdict on the PracticeLab BATCH scale — STRONG /
-    ACCEPTABLE / BELOW TARGET / CRITICAL — read from the share of auditors at
-    or above the pass mark, as a PracticeLab batch reads its pass rate.
-    """
+    """N of M auditors passed — each auditor once, on their Audit Score."""
     judged = [a for a in auditors or [] if _audit_headline(a) is not None]
     if not judged:
         return _audit_verdict(summary, pass_threshold)
     passed = sum(1 for a in judged if _audit_headline(a) >= pass_threshold)
-    pr = round(passed / len(judged) * 100, 1)
-    basis = f"{passed}/{len(judged)} auditors at or above the {pass_threshold}% pass mark"
-    floor = round(pass_threshold * 0.75)
-    if pr >= pass_threshold:
-        return ("STRONG", f"{pr}% pass rate ({basis}).", GREEN, GREEN_BG, GREEN_BORDER)
-    if pr >= floor:
-        return ("ACCEPTABLE", f"{pr}% pass rate ({basis}) — room to improve.", AMBER, AMBER_BG, AMBER_BORDER)
-    if pr >= 50:
-        return ("BELOW TARGET", f"{pr}% pass rate ({basis}) — recommend a retraining session before the next cycle.",
-                RED, RED_BG, RED_BORDER)
-    return ("CRITICAL", f"{pr}% pass rate ({basis}) — most auditors are below the pass mark.",
-            RED, RED_BG, RED_BORDER)
+    n = len(judged)
+    color = (GREEN, GREEN_BG, GREEN_BORDER) if passed == n else \
+        (AMBER, AMBER_BG, AMBER_BORDER) if passed * 2 >= n else (RED, RED_BG, RED_BORDER)
+    return (f"{passed} OF {n} AUDITORS PASSED",
+            f"Pass mark {_mark(pass_threshold)}% Audit Score", *color)
 
 
-def _audit_dpo_rows(summary: dict, pass_threshold: int) -> list:
-    """
-    The auditor's Accuracy (DPO) broken down as the coder report breaks down
-    its own: one row per section, then POA and Modifier, then Overall — each
-    with its pooled basis. Overall is code lines + POA (2026-12), the coder
-    DPO's definition; Modifier and the MDM elements are reported, not added.
-    """
-    labels = [("PDx", "Principal diagnosis"), ("SDx", "Secondary diagnoses"),
-              ("PCS", "Procedures (PCS)"), ("CPT", "Procedures (CPT)")]
+from services.audit_export import AUDIT_ELEMENTS as AUDIT_DPO_ELEMENTS, element_labels  # noqa: E402
+
+
+def _audit_boxes(cells):
+    if not cells:
+        return None
+    return _stat_row(cells, per_row=7, compact=True, value_color=AUDIT_PURPLE_DARK,
+                     card_bg=AUDIT_PANEL, card_border=AUDIT_BORDER)
+
+
+def _audit_dpo_boxes(summary: dict):
+    """Small boxes, one per Accuracy (DPO) element that applied — numbers only."""
     sections = summary.get("sections") or {}
     attrs = summary.get("attributes") or {}
-    rows = []
-    for key, label in labels:
-        body = sections.get(key)
-        if body and body.get("total"):
-            rows.append([Paragraph(label, NORMAL), _score_cell(body.get("score"), pass_threshold=pass_threshold),
-                         Paragraph(f"{body.get('correct', 0)}/{body['total']} pooled", NORMAL)])
-    for key, label in (("POA", "POA"), ("Modifier", "Modifier (reported, not in Overall)")):
-        body = attrs.get(key)
-        if body and body.get("total"):
-            rows.append([Paragraph(label, NORMAL), _score_cell(body.get("score"), pass_threshold=pass_threshold),
-                         Paragraph(f"{body.get('correct', 0)}/{body['total']} pooled", NORMAL)])
-    total = summary.get("review_total") or 0
-    rows.append([Paragraph("<b>Overall accuracy</b>", NORMAL),
-                 _score_cell(summary.get("review_score"), pass_threshold=pass_threshold),
-                 Paragraph(f"{summary.get('review_correct', 0)}/{total} pooled" if total else "NA", NORMAL)])
-    return rows
+    cells = []
+    present = [k for k, b in sections.items() if (b or {}).get("total")]
+    for kind, key, label in element_labels(present):
+        body = (sections if kind == "section" else attrs).get(key) or {}
+        if body.get("total"):
+            cells.append((_pct(body.get("score")), label))
+    return _audit_boxes(cells)
+
+
+def _audit_detail_boxes(summary: dict, counts: bool = True):
+    # Short labels: a long one shrinks its own card's text, and the row then
+    # reads at two sizes.
+    cells = [(_pct(summary.get("audit_accuracy")), "Detection Rate"),
+             (_pct(summary.get("clean_accuracy")), "Clean Charts"),
+             (_pct(summary.get("opportunity_accuracy")), "Opportunity Charts"),
+             (str(summary.get("over_calls", 0)), "Over-calls")]
+    if counts:
+        cells.append((str(summary.get("detected_not_corrected", 0)), "Corrected Wrongly"))
+    return _audit_boxes(cells)
+
+
+def _audit_add(elements, flowable):
+    if flowable is not None:
+        elements.append(Spacer(1, 6))
+        elements.append(flowable)
+
+
+def _verdict_word(score, pt) -> str:
+    if score is None:
+        return "—"
+    return "PASS" if score >= pt else "FAIL"
 
 
 def _audit_component_rows(summary: dict, pass_threshold: int) -> list:
@@ -929,30 +926,15 @@ def generate_audit_auditor_report_pdf(data: dict) -> bytes:
     headline, detail, color, bg, border = _audit_verdict(summary, pt)
     elements.append(_verdict_box(headline, detail, color, bg, border))
     elements.append(Spacer(1, 12))
+    # Three headline tiles, then the detail as small boxes (user, 2026-12):
+    # the same layout as the coder report, numbers without commentary.
     elements.append(_audit_stat_row([
         (str(summary.get("charts", 0)), "Charts Audited"),
         (_pct(_audit_headline(summary)), "Audit Score"),
-        (_pct(summary.get("audit_accuracy")), "Error Detection Rate"),
         (_pct(summary.get("review_score")), "Accuracy (DPO)"),
-        (_pct(summary.get("clean_accuracy")), "Clean Chart Score"),
-        (_pct(summary.get("opportunity_accuracy")), "Opportunity Chart Score"),
-        (str(summary.get("over_calls", 0)), "Over-calls"),
-        (str(summary.get("detected_not_corrected", 0)), "Found, Corrected Wrongly"),
     ]))
-
-    # Team benchmark, as the coder report carries one.
-    team = data.get("team") or {}
-    mine, theirs = _audit_headline(summary), _audit_headline(team)
-    if mine is not None and theirs is not None:
-        diff = round(mine - theirs, 1)
-        elements.append(Spacer(1, 6))
-        elements.append(Paragraph(
-            f"vs team average ({theirs}% Audit Score): <b>{'+' if diff >= 0 else ''}{diff} points</b>",
-            SMALL_GRAY))
-
-    _audit_section_heading(elements, "Accuracy (DPO) Breakdown")
-    elements.append(_audit_data_table(["Element", "Accuracy", "Basis"],
-                                      _audit_dpo_rows(summary, pt), [2, 1, 1.2]))
+    _audit_add(elements, _audit_detail_boxes(summary))
+    _audit_add(elements, _audit_dpo_boxes(summary))
 
     _audit_section_heading(elements, "Finding Detection")
     elements.append(_audit_data_table(["Component", "Detection Rate", "Basis"],
@@ -1051,19 +1033,18 @@ def generate_audit_batch_report_pdf(data: dict) -> bytes:
     headline, detail, color, bg, border = _audit_batch_verdict(summary, data.get("auditors") or [], pt)
     elements.append(_verdict_box(headline, detail, color, bg, border))
     elements.append(Spacer(1, 12))
+    judged = [a for a in (data.get("auditors") or []) if _audit_headline(a) is not None]
+    passed = sum(1 for a in judged if _audit_headline(a) >= pt)
     elements.append(_audit_stat_row([
         (str(summary.get("auditors", 0)), "Auditors"),
         (str(summary.get("charts", 0)), "Charts Audited"),
         (_pct(_audit_headline(summary)), "Audit Score"),
-        (_pct(summary.get("audit_accuracy")), "Error Detection Rate"),
+        (str(passed), "Passed"),
+        (str(len(judged) - passed), "Failed"),
         (_pct(summary.get("review_score")), "Accuracy (DPO)"),
-        (_pct(summary.get("clean_accuracy")), "Clean Chart Score"),
-        (_pct(summary.get("opportunity_accuracy")), "Opportunity Chart Score"),
     ]))
-
-    _audit_section_heading(elements, "Accuracy (DPO) Breakdown")
-    elements.append(_audit_data_table(["Element", "Accuracy", "Basis"],
-                                      _audit_dpo_rows(summary, pt), [2, 1, 1.2]))
+    _audit_add(elements, _audit_detail_boxes(summary, counts=False))
+    _audit_add(elements, _audit_dpo_boxes(summary))
 
     _audit_section_heading(elements, "Finding Detection")
     elements.append(_audit_data_table(["Component", "Detection Rate", "Basis"],
@@ -1076,11 +1057,21 @@ def generate_audit_batch_report_pdf(data: dict) -> bytes:
                  Paragraph(a.get("emp_id") or "—", NORMAL),
                  Paragraph(str(a.get("charts", 0)), NORMAL),
                  _score_cell(_audit_headline(a), pass_threshold=pt),
-                 _score_cell(a.get("opportunity_accuracy"), pass_threshold=pt),
-                 Paragraph(str(a.get("over_calls", 0)), NORMAL)]
+                 Paragraph(_pct(a.get("review_score")), NORMAL),
+                 Paragraph(_verdict_word(_audit_headline(a), pt), NORMAL)]
                 for a in auditors[:60]]
-        elements.append(_audit_data_table(["Auditor", "Emp ID", "Charts", "Audit", "Opportunity", "Over-calls"],
+        elements.append(_audit_data_table(["Auditor", "Emp ID", "Charts", "Audit Score",
+                                           "Accuracy (DPO)", "Result"],
                                           rows, [2, 1, 0.7, 0.9, 1, 0.8]))
+
+    codes = data.get("missed_codes") or []
+    if codes:
+        _audit_section_heading(elements, "Most Missed Codes (team-wide)")
+        rows = [[Paragraph(m["code"], NORMAL), Paragraph(m.get("description") or "", SMALL_GRAY),
+                 Paragraph(m.get("section") or "", NORMAL), Paragraph(f"{m['count']}×", NORMAL)]
+                for m in codes]
+        elements.append(_audit_data_table(["Code", "What it is", "Section", "Freq"], rows,
+                                          [1, 3.4, 0.8, 0.6]))
 
     detection = data.get("detection") or {}
     patterns = detection.get("by_kind") or []

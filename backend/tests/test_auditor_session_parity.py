@@ -124,7 +124,7 @@ def test_session_pdf_states_the_pass_mark_and_coder_scale(client, db, monkeypatc
     assert r.status_code == 200, r.text
     assert r.content[:4] == b"%PDF"
     assert "Pass mark: 90% Audit Score" in seen["subs"]
-    assert seen["verdict"][0] in ("READY", "ON TRACK", "NEEDS COACHING", "AT RISK")
+    assert seen["verdict"][0] in ("PASS", "FAIL")
 
 
 def test_batch_list_exports_every_matching_batch(client, db):

@@ -235,20 +235,20 @@ def _score_trend(base, cfg, weeks: int = 12) -> list:
 
 def _session_pass_rate(base, cfg) -> dict:
     """
-    Pass rate is a session-level score count, not a chart-level average.
+    Pass rate counts PEOPLE: each auditor once, on their Audit Score over the
+    charts in scope (user, 2026-12) — the rule PracticeLab uses for coders.
 
-    The Audit Score is recomputed from the stored detection and review pieces
-    for each submitted audit session. Short spot-checks count too: the overview
-    card answers "how many submitted attempts are currently passing?"
+    It counted sessions before, and an auditor has one session per cycle, so
+    in a three-cycle batch one person counted three times.
     """
     rows = (base.with_entities(
-        R.session_id,
+        _auditor_key_expr(),
         func.avg(R.audit_accuracy),
         func.sum(func.coalesce(R.review_correct, 0)),
         func.sum(func.coalesce(R.review_total, 0)),
-    ).group_by(R.session_id).all())
+    ).group_by(_auditor_key_expr()).all())
     passed = eligible = 0
-    for _session_id, detection_avg, review_correct, review_total in rows:
+    for _who, detection_avg, review_correct, review_total in rows:
         review_total = int(review_total or 0)
         detection = round(float(detection_avg), 2) if detection_avg is not None else None
         review = round(int(review_correct or 0) / review_total * 100, 2) if review_total else None

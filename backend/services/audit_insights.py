@@ -29,7 +29,10 @@ def missed_codes(db, results, top: int = 5) -> List[dict]:
     except Exception:  # noqa: BLE001 — a description is an aid, never a failure
         described = {}
     return [{"code": c, "count": counts[c], "section": section.get(c),
-             "description": ((lookup(described, section.get(c), c) or {}).get("description") or "")}
+             # The short description: these land in narrow report columns,
+             # which is what CMS's short form is for (as the coder reports).
+             "description": ((lookup(described, section.get(c), c) or {}).get("short_description")
+                             or (lookup(described, section.get(c), c) or {}).get("description") or "")}
             for c in codes]
 
 
@@ -37,9 +40,13 @@ def areas(summary: dict) -> List[dict]:
     """Every scored area of an auditor's work, with its basis — DPO sections,
     POA, and detection by kind of error."""
     out = []
-    labels = {"PDx": "Principal diagnosis", "SDx": "Secondary diagnoses",
-              "PCS": "Procedures (PCS)", "CPT": "Procedures (CPT)"}
-    for key, body in (summary.get("sections") or {}).items():
+    from services.audit_export import procedure_label
+    secs = summary.get("sections") or {}
+    present = [k for k, b in secs.items() if (b or {}).get("total")]
+    labels = {"PDx": "Principal diagnosis", "SDx": "Secondary diagnoses", "E/M": "E/M code",
+              "PCS": procedure_label("PCS", present, "Procedures"),
+              "CPT": procedure_label("CPT", present, "Procedures")}
+    for key, body in secs.items():
         if body.get("total"):
             out.append({"label": labels.get(key, key), "key": key, "score": body.get("score"),
                         "basis": f"{body.get('correct', 0)}/{body['total']}"})

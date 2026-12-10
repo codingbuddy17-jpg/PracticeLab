@@ -573,7 +573,7 @@ class TestPdfReports:
         assert _audit_headline(summary) == 94.0, "must read the blend"
 
         headline, detail, *_ = _audit_verdict(summary, pass_threshold=90)
-        assert headline == "ON TRACK"  # coder-module scale since 2026-12
+        assert headline == "PASS"  # plain PASS/FAIL, as the coder report (2026-12)
         assert "94.0" in detail and "61.0" not in detail
         assert "audit accuracy" not in detail.lower()
         assert "Audit Score" in detail
@@ -585,7 +585,7 @@ class TestPdfReports:
                    "verdict_withheld_reason": "legacy sample-size reason"}
         headline, detail, *_ = _audit_verdict(summary, pass_threshold=90)
 
-        assert headline == "ON TRACK"  # coder-module scale since 2026-12
+        assert headline == "PASS"  # plain PASS/FAIL, as the coder report (2026-12)
         assert "9/50" not in detail
         assert "review lines" not in detail
         assert "INDICATIVE" not in headline

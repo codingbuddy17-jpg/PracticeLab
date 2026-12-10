@@ -745,10 +745,7 @@ def export_batch(batch_id: int, db: Session = Depends(get_db)):
     import io
     from fastapi.responses import StreamingResponse
     from services.audit_export import export_batch_results
-    from services.audit_scoring import score_session
     from services.download_headers import content_disposition
-    from routers.auditor_pkg.sessions import _score_from_row, _session_summary
-    from .shared import scoring_config
 
     batch = get_batch_or_404(db, batch_id)
     rows = (db.query(AuditResult, Chart)
@@ -784,9 +781,12 @@ def export_batch(batch_id: int, db: Session = Depends(get_db)):
         if (r.session_id, r.chart_id) in drafts else "",
     } for r, c in rows]
 
-    summary = _session_summary(score_session(
-        [_score_from_row(r) for r, _c in rows], scoring_config(db)))
-    data = export_batch_results(batch.name, charts, summary)
+    from routers.auditor_pkg.analytics import by_auditor, overview
+    summary = overview(batch_id=batch_id, db=db) if rows else None
+    listing = by_auditor(batch_id=batch_id, limit=500, db=db)
+    data = export_batch_results(batch.name, charts, summary,
+                                auditors=listing["auditors"],
+                                pass_threshold=listing["pass_threshold"])
     return StreamingResponse(
         io.BytesIO(data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -820,6 +820,11 @@ def batch_report_pdf(batch_id: int, db: Session = Depends(get_db)):
         "auditors": by_auditor(batch_id=batch_id, limit=500, db=db)["auditors"],
         "detection": detection_patterns(batch_id=batch_id, scan_limit=20000, db=db),
     }
+    # The codes behind what the batch missed, described — as the coder batch
+    # report carries them.
+    from services.audit_insights import missed_codes
+    data["missed_codes"] = missed_codes(
+        db, db.query(AuditResult).filter(AuditResult.batch_id == batch_id).all())
     pdf_bytes = generate_audit_batch_report_pdf(data)
     return StreamingResponse(
         io.BytesIO(pdf_bytes),

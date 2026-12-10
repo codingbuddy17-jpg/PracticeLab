@@ -59,48 +59,85 @@ def _finish(wb: Workbook) -> bytes:
 
 # ── batch results ────────────────────────────────────────────────────────────
 
-def export_batch_results(batch_name: str, charts: list[dict],
-                         summary: Optional[dict] = None) -> bytes:
-    """
-    One row per audited chart, plus the findings behind them.
+AUDIT_ELEMENTS = [("section", "PDx", "PDx"), ("section", "SDx", "SDx"),
+                  ("attr", "POA", "POA"), ("section", "PCS", "Procedure"),
+                  ("section", "E/M", "E/M code"), ("section", "CPT", "Procedure"),
+                  ("attr", "Modifier", "Modifier")]
 
-    Chart type is included because this is a trainer's export — the auditor
-    never sees it, but whoever reads this needs to know which charts had
-    nothing to find.
+
+def procedure_label(key: str, present, base: str = "Procedure") -> str:
+    """
+    PCS and CPT both read "Procedure" (user, 2026-12). Only a view holding
+    both — inpatient and outpatient work together — names the code set, or
+    two figures would carry one label.
+    """
+    if key in ("PCS", "CPT") and {"PCS", "CPT"} <= set(present):
+        return f"{base} ({key})"
+    return base
+
+
+def element_labels(present) -> list:
+    """AUDIT_ELEMENTS with the procedure label settled for these sections."""
+    return [(k, key, procedure_label(key, present, label) if key in ("PCS", "CPT") else label)
+            for k, key, label in AUDIT_ELEMENTS]
+
+
+def _element(row: dict, kind: str, key: str):
+    body = (row.get("sections" if kind == "section" else "attributes") or {}).get(key) or {}
+    return body if body.get("total") else None
+
+
+def export_batch_results(batch_name: str, charts: list[dict],
+                         summary: Optional[dict] = None,
+                         auditors: Optional[list] = None,
+                         pass_threshold: Optional[float] = None) -> bytes:
+    """
+    The batch's figures as the reports show them (user, 2026-12): a Summary
+    of the same tiles, one row per auditor in Auditor Scores — each auditor
+    once, PASS or FAIL on their Audit Score — then one row per chart and the
+    findings behind them.
     """
     wb = Workbook()
+    auditors = auditors or []
+    pt = pass_threshold
+    judged = [a for a in auditors if _audit_headline(a) is not None]
+    passed = sum(1 for a in judged if pt is not None and _audit_headline(a) >= pt)
+    # Element columns are those the batch actually had.
+    present = [(k, key, label) for k, key, label in element_labels(
+                   [key for k, key, _l in AUDIT_ELEMENTS if summary and _element(summary, k, key)])
+               if summary and _element(summary, k, key)]
 
     if summary:
-        _sheet(wb, "Summary",
-               ["Measure", "Value", "Basis"],
-               [
-                   ["Audit Score", _na(_audit_headline(summary)),
-                    "weighted score used for verdict"],
-                   ["Error Detection Rate", _na(summary.get("audit_accuracy")),
-                    "introduced errors caught"],
-                   ["Clean charts", summary.get("clean_charts", 0), "no errors introduced"],
-                   ["Clean Chart Score", _na(summary.get("clean_accuracy")), "restraint"],
-                   ["Opportunity charts", summary.get("opportunity_charts", 0), ""],
-                   ["Opportunity Chart Score", _na(summary.get("opportunity_accuracy")),
-                    "detection"],
-                   ["Add Detection Rate", _na(summary.get("add_accuracy")),
-                    f"{summary.get('add_found', 0)}/{summary.get('add_planted', 0)} pooled"],
-                   ["Revise Detection Rate", _na(summary.get("revise_accuracy")),
-                    f"{summary.get('revise_found', 0)}/{summary.get('revise_planted', 0)} pooled"],
-                   ["Delete Detection Rate", _na(summary.get("delete_accuracy")),
-                    f"{summary.get('delete_found', 0)}/{summary.get('delete_planted', 0)} pooled"],
-                   ["DRG-impacting Detection Rate", _na(summary.get("drg_accuracy")),
-                    f"{summary.get('drg_found', 0)}/{summary.get('drg_planted', 0)} pooled"],
-                   ["Query Detection Rate", _na(summary.get("query_accuracy")),
-                    f"{summary.get('query_correct', 0)}/{summary.get('query_charts', 0)} charts"],
-                   ["Findings on correct items", summary.get("over_calls", 0), ""],
-                   ["Found but corrected wrongly", summary.get("detected_not_corrected", 0),
-                    "reported, not scored"],
-                   ["Opportunities", summary.get("opportunities", 0), ""],
-                   ["Verdict", summary.get("pass_fail") or "not scored",
-                    "Audit Score threshold"],
-               ],
-               note=f"Audit batch: {batch_name}")
+        rows = [
+            ["Auditors", len(auditors)],
+            ["Charts audited", summary.get("charts", 0)],
+            ["Audit Score %", _na(_audit_headline(summary))],
+            ["Passed", passed],
+            ["Failed", len(judged) - passed],
+            ["Pass mark %", _na(pt)],
+            ["Accuracy (DPO) %", _na(summary.get("review_score"))],
+            ["Detection rate %", _na(summary.get("audit_accuracy"))],
+            ["Clean chart score %", _na(summary.get("clean_accuracy"))],
+            ["Opportunity chart score %", _na(summary.get("opportunity_accuracy"))],
+            ["Over-calls", summary.get("over_calls", 0)],
+        ]
+        for k, key, label in present:
+            rows.append([f"{label} %", _na(_element(summary, k, key).get("score"))])
+        _sheet(wb, "Summary", ["Measure", "Value"], rows,
+               note=f"Audit batch: {batch_name}. An auditor passes when their Audit Score "
+                    "reaches the pass mark. NA = nothing to measure.")
+
+    _sheet(wb, "Auditor Scores",
+           ["Auditor", "Emp ID", "Charts audited", "Audit Score %", "Result",
+            "Accuracy (DPO) %", "Detection rate %"] + [f"{label} %" for _k, _key, label in present],
+           [[a.get("auditor_name"), a.get("emp_id") or "", a.get("charts", 0),
+             _na(_audit_headline(a)),
+             ("PASS" if _audit_headline(a) >= pt else "FAIL")
+             if (_audit_headline(a) is not None and pt is not None) else "NA",
+             _na(a.get("review_score")), _na(a.get("audit_accuracy"))]
+            + [_na((_element(a, k, key) or {}).get("score")) for k, key, _label in present]
+            for a in auditors],
+           note="One row per auditor, ready to copy.")
 
     _sheet(wb, "Chart_Results",
            ["Auditor", "Emp ID", "Chart", "Chart type", "Error Detection Rate %",
