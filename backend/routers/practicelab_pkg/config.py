@@ -252,6 +252,30 @@ def rescore_em_results(payload: IPRescorePayload, db: Session = Depends(get_db))
     return report
 
 
+@router.post("/config/scoring/rescore-op")
+def rescore_op_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
+    """
+    The OP-family (ED Facility, SDS, Surgery, Ancillary) and ED Single Path
+    twin of rescore-ip: preview freely, apply with the passphrase, closed
+    batches only when asked, logged on each batch changed.
+    """
+    from .chart_grading import regrade_all_op
+    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
+        raise HTTPException(status_code=403, detail="Invalid passphrase")
+    report = regrade_all_op(db, include_closed=payload.include_closed, apply=payload.apply)
+    if payload.apply:
+        from services import session_events
+        for b in report["batches"]:
+            if b["changed"]:
+                session_events.record(
+                    db, "practicelab", b["batch_id"], "rescore",
+                    actor=payload.updated_by or "Trainer",
+                    details=f"Re-scored on current OP / ED Single Path rules: {b['changed']} of "
+                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
+        db.commit()
+    return report
+
+
 # ── Answer keys ───────────────────────────────────────────────────────────────
 
 @router.get("/answer-key/template")

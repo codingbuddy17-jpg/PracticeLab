@@ -8,6 +8,7 @@ practice_sessions.py depends on it for every submit and re-grade.
 from dataclasses import replace
 
 from services.grading_engine import (
+    _half_up,
     grade_ip, grade_op, finalize_ip,
     compute_dpo_ip, compute_dpo_op,
     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
@@ -59,6 +60,9 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, 
             DEFAULT_EDSP_CFG,
         )
         edsp_cfg = edsp_cfg or DEFAULT_EDSP_CFG
+        # Extra codes cost what they cost on an inpatient chart: one rule.
+        edsp_cfg = replace(edsp_cfg, extra_code_points=ip_cfg.extra_code_points,
+                           extra_code_cap=ip_cfg.extra_code_cap)
         ak = EDSinglePathAnswerKey(
             pdx_code=ak_rec.pdx_code or "",
             sdx=ak_rec.sdx or [],
@@ -163,6 +167,9 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, 
         # chart a free 50-point floor and make the pass threshold meaningless.
         # Renormalise onto Dx alone instead.
         dx_only = _is_dx_only(chart.specialty)
+        # Extra codes cost what they cost on an inpatient chart: one rule.
+        op_cfg = replace(op_cfg, extra_code_points=ip_cfg.extra_code_points,
+                         extra_code_cap=ip_cfg.extra_code_cap)
         if dx_only:
             op_cfg = replace(op_cfg, pdx_weight=50, sdx_weight=50, cpt_weight=0)
 
@@ -170,7 +177,7 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, 
         res = grade_op(ak, s, op_cfg, check_pointers=_uses_pointers(chart.specialty))
         score = res.pdx_score + res.sdx_score + (res.cpt_score or 0)
         total_possible = op_cfg.pdx_weight + op_cfg.sdx_weight + op_cfg.cpt_weight
-        pct = round(score / total_possible * 100) if total_possible else 0
+        pct = _half_up(score / total_possible * 100) if total_possible else 0
         passed = pct >= op_cfg.pass_threshold
         for fb in res.feedback:
             # `detail` carries what the codes alone cannot say: which POA
@@ -536,6 +543,21 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
     Summarised per batch, not per person — a batch of hundreds would otherwise
     return hundreds of rows to a screen that only needs the totals.
     """
+    return _regrade_coded(db, sorted(s.value for s in IP_SPECIALTIES), include_closed, apply)
+
+
+# The OP family and ED Single Path: every specialty scored by grade_op or
+# grade_ed_single_path on the shared rules (CR-021). ED Profee grades on the
+# E/M path, and Edits/Denials are not in this scope.
+OP_RESCORE_VALUES = ["Ancillary", "ED Facility", "ED Single Path", "SDS", "Surgery"]
+
+
+def regrade_all_op(db, include_closed: bool = False, apply: bool = False) -> dict:
+    """The OP-family and ED Single Path twin of regrade_all_ip."""
+    return _regrade_coded(db, OP_RESCORE_VALUES, include_closed, apply)
+
+
+def _regrade_coded(db, values: list, include_closed: bool, apply: bool) -> dict:
     from sqlalchemy import text
     from models import Chart, AnswerKey, Batch, BatchStatus, ScoringConfig
     from services.grading_engine import (
@@ -549,8 +571,7 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
 
     # practice_results.specialty holds the enum VALUE ("IP-DRG"); charts hold
     # the enum NAME, so a raw comparison against charts matches nothing.
-    ip_values = sorted(s.value for s in IP_SPECIALTIES)
-    params = {f"sp{i}": v for i, v in enumerate(ip_values)}
+    params = {f"sp{i}": v for i, v in enumerate(values)}
     rows = db.execute(text(
         "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id "
         "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "

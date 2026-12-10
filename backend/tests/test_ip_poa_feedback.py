@@ -87,8 +87,9 @@ class TestExemptIsE:
             assert norm_poa(v) == v
         # Not a blanket alias — only the exempt indicator.
         ak, sub = _key(("Z93.1", "Y")), _key(("Z93.1", "N"))
-        matched, _e, _fb = _match_sdx_ip(ak, sub, penalty=True)
-        assert matched == 0
+        matched, _e, fb = _match_sdx_ip(ak, sub, penalty=True)
+        # A POA miss, not a match: 70% kept (CR-021-Dec), reported Wrong_POA.
+        assert matched == 0.7 and [f.issue_type for f in fb] == ["Wrong_POA"]
 
 
 def test_the_frontend_offers_E_not_1():

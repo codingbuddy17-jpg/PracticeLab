@@ -61,9 +61,9 @@ def test_matching_units_score_the_whole_line():
     assert _score([_line("11042", units=2)], [_line("11042", units=2)]) == 1.0
 
 
-def test_a_units_mismatch_costs_half_the_line():
+def test_a_units_mismatch_keeps_partial_credit():
     """The procedure was right; the quantity was not."""
-    assert _score([_line("11042", units=2)], [_line("11042", units=1)]) == 0.5
+    assert _score([_line("11042", units=2)], [_line("11042", units=1)]) == 0.7
 
 
 def test_a_key_without_units_grades_as_before(db):
@@ -76,12 +76,12 @@ def test_a_key_without_units_grades_as_before(db):
 
 def test_an_explicit_one_is_still_graded():
     """Stating 1 is a claim about the line, not the same as saying nothing."""
-    assert _score([_line("11042", units=1)], [_line("11042", units=3)]) == 0.5
+    assert _score([_line("11042", units=1)], [_line("11042", units=3)]) == 0.7
 
 
 def test_a_missing_coder_unit_reads_as_one():
     """The coder left it blank, which means one — and one is wrong here."""
-    assert _score([_line("11042", units=2)], [_line("11042")]) == 0.5
+    assert _score([_line("11042", units=2)], [_line("11042")]) == 0.7
 
 
 def test_the_wrong_code_still_costs_the_whole_line():
@@ -91,14 +91,14 @@ def test_the_wrong_code_still_costs_the_whole_line():
 
 def test_units_and_pointer_errors_do_not_stack(db):
     """
-    One line, one half-credit. Zeroing it would price a line that was found and
+    One line, one cut: 70% kept (CR-021-Dec). Zeroing it would price a line that was found and
     described badly the same as one that was missed entirely.
     """
     ak = [_line("11042", pointers=["1"], units=2)]
     cdr = [_line("11042", pointers=["2"], units=1)]
     got = _score(ak, cdr, ak_dx=["L97.909", "E11.9"],
                  cdr_dx=["L97.909", "E11.9"], check_pointers=True)
-    assert got == 0.5
+    assert got == 0.7
 
 
 def test_the_feedback_names_both_numbers():

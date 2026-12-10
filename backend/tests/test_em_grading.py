@@ -245,10 +245,10 @@ class TestEMProcedurePointers:
         assert res["cpt_score"] > 23
         assert res["pointer_errors"] == []
 
-    def test_wrong_pointer_costs_half_the_line(self):
+    def test_wrong_pointer_keeps_partial_credit(self):
         full = grade(self.AK, self._sub(["A"]))["cpt_score"]
-        half = grade(self.AK, self._sub(["B"]))["cpt_score"]
-        assert half == pytest.approx(full / 2, abs=0.01)
+        part = grade(self.AK, self._sub(["B"]))["cpt_score"]
+        assert part == pytest.approx(full * 0.7, abs=0.01)   # CR-021-Dec
 
     def test_wrong_pointer_is_reported(self):
         res = grade(self.AK, self._sub(["B"]))

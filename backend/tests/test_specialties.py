@@ -263,9 +263,11 @@ class TestAncillaryDxOnly:
     AK = OPAnswerKey(pdx_code="R51", sdx=[{"code": "G43.909"}], cpt=[])
     DX_ONLY_CFG = dc_replace(DEFAULT_OP_CFG, pdx_weight=50, sdx_weight=50, cpt_weight=0)
 
-    def test_op_config_gives_a_free_floor(self):
+    def test_op_config_no_longer_gives_a_free_floor(self):
+        # CR-021-Dec: a section the key leaves out shares its weight with the
+        # rest, so an empty CPT block is no longer 50 free points.
         wrong = OPSubmission(pdx_code="WRONG", sdx=[{"code": "WRONG"}], cpt=[])
-        assert grade_op(self.AK, wrong, DEFAULT_OP_CFG).total_score == 50
+        assert grade_op(self.AK, wrong, DEFAULT_OP_CFG).total_score == 0
 
     def test_dx_only_config_can_score_zero(self):
         wrong = OPSubmission(pdx_code="WRONG", sdx=[{"code": "WRONG"}], cpt=[])
@@ -278,35 +280,31 @@ class TestAncillaryDxOnly:
 
 class TestEDSinglePathNoCPTs:
     """
-    DELIBERATE, confirmed by the product owner: when the key lists no additional
-    CPTs and the coder enters none, the CPT block scores full.
-
-    Reviewed and kept because it reads as "correctly recognised there was nothing
-    to code". It is the same rule that distorted Ancillary — but there CPT was
-    50 of 100 and created a floor nobody could fail through, whereas here it is
-    20 of 100 and the two independently-scored levels still discriminate.
-
-    This test exists to stop the behaviour being "fixed" by a later reviewer.
+    When the key lists no additional CPTs, the CPT block drops out and its
+    weight is shared across the other sections (CR-021-Dec, the IP rule). A
+    perfect chart still scores 100 — the outcome the earlier "score the empty
+    block full" rule was kept for — without a free block that a coder who got
+    everything else wrong would also collect.
     """
 
-    def test_no_cpts_either_side_scores_the_block_full(self):
+    def test_no_cpts_either_side_still_scores_100(self):
         ak = EDSinglePathAnswerKey(pdx_code="S61.401A", sdx=[], cpt=[],
                                    facility_level="99283", profee_level="99284")
         sub = EDSinglePathSubmission(pdx_code="S61.401A", sdx=[], cpt=[],
                                      facility_level="99283", profee_level="99284")
         res = grade_ed_single_path(ak, sub, DEFAULT_EDSP_CFG)
-        assert res.cpt_score == DEFAULT_EDSP_CFG.cpt_weight
+        assert res.cpt_score == 0
         assert res.total_score == 100
 
     def test_but_inventing_cpts_still_costs(self):
-        """Credit is for recognising there was nothing — not for coding anyway."""
+        """Coding a procedure that was not done costs the extra-code points."""
         ak = EDSinglePathAnswerKey(pdx_code="S61.401A", sdx=[], cpt=[],
                                    facility_level="99283", profee_level="99284")
         sub = EDSinglePathSubmission(pdx_code="S61.401A", sdx=[],
                                      cpt=[{"code": "12001", "modifier": ""}],
                                      facility_level="99283", profee_level="99284")
         res = grade_ed_single_path(ak, sub, DEFAULT_EDSP_CFG)
-        assert res.cpt_score == 0
+        assert res.cpt_score < 0 and res.total_score == 99
 
 
 class TestAnswerKeyTemplatePerSpecialty:

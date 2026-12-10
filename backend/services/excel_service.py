@@ -731,8 +731,21 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
     is_em = specialty in ("E/M", "ED Profee")
     # Component points live on grading_results for IP and OP-family charts;
     # an E/M chart's points (coding / reasoning) are not stored there.
-    comps = [] if is_em else (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
-    label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG"}
+    # Each specialty's own sections, headed with its own weights (CR-021):
+    # ED Single Path adds its two levels, Ancillary is diagnoses only.
+    is_edsp = specialty == "ED Single Path"
+    if is_em:
+        comps = []
+    elif is_ip:
+        comps = ["pdx", "sdx", "pcs", "drg"]
+    elif is_edsp:
+        comps = ["pdx", "sdx", "levels", "cpt"]
+    elif specialty == "Ancillary":
+        comps = ["pdx", "sdx"]
+    else:
+        comps = ["pdx", "sdx", "cpt"]
+    label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG",
+             "levels": "ED levels"}
 
     def comp_head(k):
         w = weights.get(k)
@@ -794,18 +807,21 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
         ["Coder", "Charts coded", "Average score %", "Result"] + dpo_heads, coder_rows)
     _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=4)
 
+    level_heads = ["Facility level", "Professional level"] if is_edsp else []
     chart_rows = [[r["coder_name"], r.get("chart_number", "")]
                   + [na(r.get(f"{k}_score")) for k in comps]
+                  + ([r.get("facility_level") or "", r.get("profee_level") or ""] if is_edsp else [])
                   + [na(r.get("total_score")), r.get("pass_fail") or "PENDING"]
                   + (dpo_cells(r.get("dpo")) if batch_dpo else [])
                   + [r.get("coder_notes") or ""] for r in results]
     ws = standard_sheet(
         wb, "Results by Chart", f"Results by chart: {batch_name}",
-        "Component points are out of the weight in the heading." if comps else "",
-        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result"]
+        ("Component points are out of the weight in the heading; a section the key "
+         "leaves out gives its weight to the others.") if comps else "",
+        ["Coder", "Chart"] + [comp_head(k) for k in comps] + level_heads + ["Score %", "Result"]
         + dpo_heads + ["Coder notes / query text"], chart_rows)
     _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT,
-                    col=2 + len(comps) + 2)
+                    col=2 + len(comps) + len(level_heads) + 2)
 
     # ── review: the same classified lines as the review screens
     review_rows = []

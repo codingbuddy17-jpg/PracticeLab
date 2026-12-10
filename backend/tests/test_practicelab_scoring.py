@@ -300,13 +300,13 @@ class TestDRGReviewTriggers:
 
     def test_pdx_poa_only_error_does_not_flag(self):
         # POA on the principal diagnosis does not move the DRG, so a POA-only
-        # mismatch needs no trainer decision (it still costs the PDx points).
+        # mismatch needs no trainer decision (it still costs 30% of PDx).
         sub = IPSubmission(pdx_code="J18.9", pdx_poa="N",
                            sdx=[{"code": "E11.65", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
                            pcs=[{"code": "0BHN3BZ"}])
         res = grade_ip(self.AK, sub)
         assert res.drg_flag is False
-        assert res.pdx_exact == 0
+        assert 0 < res.pdx_exact < 20                 # 70% kept (CR-021-Dec)
 
     def test_missing_ccmcc_secondary_flags(self):
         sub = IPSubmission(pdx_code="J18.9", pdx_poa="Y",

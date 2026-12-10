@@ -50,9 +50,9 @@ class TestPointerScoring:
         assert res.cpt_score == 50
         assert _pointer_errors(res) == []
 
-    def test_wrong_pointer_costs_half_the_line(self):
+    def test_wrong_pointer_keeps_partial_credit(self):
         res = _grade(["A"], ["B"])
-        assert res.cpt_score == 25
+        assert res.cpt_score == 35          # 70% of 50 (CR-021-Dec)
         assert len(_pointer_errors(res)) == 1
 
     def test_pointer_order_within_a_line_is_irrelevant(self):

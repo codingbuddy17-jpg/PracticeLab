@@ -226,7 +226,7 @@ def _cpt_note(k, c) -> str:
     if km != cm:
         notes.append("Modifier: key %s, coded %s" % (km or "(none)", cm or "(none)"))
     # Pointers are judged only where the key states them — the grader's rule
-    # (grading_engine: `if ak_ptr and ak_ptr != cdr_ptr`, half credit).
+    # (grading_engine: `if ak_ptr and ak_ptr != cdr_ptr`, PARTIAL_CREDIT).
     kp = [str(x) for x in (k.get("pointers") or [])]
     cp = [str(x) for x in (c.get("pointers") or [])]
     if kp and kp != cp:
@@ -296,7 +296,7 @@ def _code_sections(r: dict) -> List[dict]:
                 if code_family(pdx_k, "dx") == code_family(pdx_c, "dx"):
                     note = _near_miss_detail(pdx_k, pdx_c, "dx")
             elif st == "correct" and not kp:
-                # Same code, wrong POA: the grader withheld the PDx points, so
+                # Same code, wrong POA: the grader kept only PARTIAL_CREDIT, so
                 # the row must not read Correct. The stored lists carry no PDx
                 # POA; the grader's own line does ("POA: Y vs N").
                 fb = next((f for f in (r.get("feedback") or [])

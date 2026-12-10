@@ -14,6 +14,11 @@ from typing import Optional
 
 # ── Config dataclasses (populated from DB at grading time) ───────────────────
 
+# A right code with one detail wrong — POA, modifier, Dx pointers or units —
+# keeps this share of the code's points, in every specialty (user,
+# 2026-12-10). Once per line: two wrong details on one line still keep 70%.
+PARTIAL_CREDIT = 0.7
+
 @dataclass
 class IPScoringCfg:
     pdx_weight: int = 20
@@ -51,6 +56,10 @@ class OPScoringCfg:
     cpt_weight: int = 50
     pass_threshold: int = 90
     overcoding_penalty: bool = True
+    # Extra codes use the INPATIENT setting — one rule everywhere. Filled
+    # from the IP config at grading time (chart_grading).
+    extra_code_points: float = 1.0
+    extra_code_cap: float = 2.0
 
 
 @dataclass
@@ -68,6 +77,8 @@ class EDSinglePathCfg:
     cpt_weight: int = 20
     pass_threshold: int = 90
     overcoding_penalty: bool = True
+    extra_code_points: float = 1.0
+    extra_code_cap: float = 2.0
 
 
 DEFAULT_IP_CFG = IPScoringCfg()
@@ -445,6 +456,7 @@ def _match_sdx_ip(ak_sdx: list[dict], cdr_sdx: list[dict], penalty: bool,
                 feedback.append(FeedbackRow("SDx", "Wrong_POA",
                     ak.get("code", ""), cs.get("code", ""),
                     f"POA: {ak.get('poa','')} vs {cs.get('poa','')}"))
+                matched += PARTIAL_CREDIT
                 ak_used[ai] = True
                 cdr_used[ci] = True
                 break
@@ -648,59 +660,51 @@ def _match_cpt(ak_cpt: list[dict], cdr_cpt: list[dict], penalty: bool,
     matched = 0
     feedback = []
 
-    for ci, (c_code, c_mod) in enumerate(cdr_norm):
-        if not c_code:
-            continue
-        for ai, (a_code, a_mod) in enumerate(ak_norm):
-            if ak_used[ai]:
-                continue
-            if a_code == c_code and a_mod == c_mod:
-                # Code + modifier correct. Two things can still be wrong on the
-                # line, and both are lesser mistakes than picking the wrong
-                # procedure — the coder found it and then described it wrongly —
-                # so each costs half the line rather than all of it.
-                #
-                # They do not stack: a line with the wrong pointers AND the
-                # wrong units is still one line, and zeroing it would price a
-                # described-badly line the same as a missed one.
-                credit = 1.0
-                if check_pointers:
-                    ak_ptr = resolve_pointers(ak_cpt[ai].get("pointers"), ak_dx or [])
-                    cdr_ptr = resolve_pointers(cdr_cpt[ci].get("pointers"), cdr_dx or [])
-                    if ak_ptr and ak_ptr != cdr_ptr:
-                        credit = 0.5
-                        feedback.append(FeedbackRow(
-                            "CPT", "Wrong_Pointer",
-                            ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
-                            f"Dx pointers — key: {pointer_display(ak_cpt[ai].get('pointers'), ak_dx or [])}"
-                            f"  |  coded: {pointer_display(cdr_cpt[ci].get('pointers'), cdr_dx or [])}"))
-
-                # Units are graded only where the key states them, so keys
-                # written before units existed grade exactly as they did.
-                if "units" in ak_cpt[ai]:
-                    ak_u = norm_units(ak_cpt[ai].get("units"))
-                    cdr_u = norm_units(cdr_cpt[ci].get("units"))
-                    if ak_u != cdr_u:
-                        credit = min(credit, 0.5)
-                        feedback.append(FeedbackRow(
-                            "CPT", "Wrong_Units",
-                            ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
-                            f"Units — key: {ak_u}  |  coded: {cdr_u}"))
-                matched += credit
-                ak_used[ai] = True
-                cdr_used[ci] = True
-                break
-
-    for ci, (c_code, c_mod) in enumerate(cdr_norm):
-        if cdr_used[ci] or not c_code:
-            continue
-        for ai, (a_code, a_mod) in enumerate(ak_norm):
-            if ak_used[ai]:
-                continue
-            if a_code == c_code:
-                feedback.append(FeedbackRow("CPT", "Wrong_Modifier",
+    def _detail_errors(ai: int, ci: int) -> list:
+        """Pointer and units findings on a line whose code is right."""
+        rows = []
+        if check_pointers:
+            ak_ptr = resolve_pointers(ak_cpt[ai].get("pointers"), ak_dx or [])
+            cdr_ptr = resolve_pointers(cdr_cpt[ci].get("pointers"), cdr_dx or [])
+            if ak_ptr and ak_ptr != cdr_ptr:
+                rows.append(FeedbackRow(
+                    "CPT", "Wrong_Pointer",
                     ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
-                    f"Modifier: {a_mod or '(none)'} vs {c_mod or '(none)'}"))
+                    f"Dx pointers — key: {pointer_display(ak_cpt[ai].get('pointers'), ak_dx or [])}"
+                    f"  |  coded: {pointer_display(cdr_cpt[ci].get('pointers'), cdr_dx or [])}"))
+        # Units are graded only where the key states them, so keys written
+        # before units existed grade exactly as they did.
+        if "units" in ak_cpt[ai]:
+            ak_u = norm_units(ak_cpt[ai].get("units"))
+            cdr_u = norm_units(cdr_cpt[ci].get("units"))
+            if ak_u != cdr_u:
+                rows.append(FeedbackRow(
+                    "CPT", "Wrong_Units",
+                    ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
+                    f"Units — key: {ak_u}  |  coded: {cdr_u}"))
+        return rows
+
+    # Pass 1: code and modifier both right. Pass 2: code right, modifier
+    # wrong. A right code with any wrong detail — modifier, pointers, units —
+    # keeps PARTIAL_CREDIT of the line, once: details never stack, so a line
+    # described badly twice is still priced above a missed one.
+    for exact in (True, False):
+        for ci, (c_code, c_mod) in enumerate(cdr_norm):
+            if cdr_used[ci] or not c_code:
+                continue
+            for ai, (a_code, a_mod) in enumerate(ak_norm):
+                if ak_used[ai] or a_code != c_code:
+                    continue
+                if exact and a_mod != c_mod:
+                    continue
+                details = []
+                if not exact:
+                    details.append(FeedbackRow("CPT", "Wrong_Modifier",
+                        ak_cpt[ai].get("code", ""), cdr_cpt[ci].get("code", ""),
+                        f"Modifier: {a_mod or '(none)'} vs {c_mod or '(none)'}"))
+                details.extend(_detail_errors(ai, ci))
+                feedback.extend(details)
+                matched += PARTIAL_CREDIT if details else 1.0
                 ak_used[ai] = True
                 cdr_used[ci] = True
                 break
@@ -780,22 +784,28 @@ def _apportion(values: list, target: int) -> list:
     return [int(v) for v in floors]
 
 
-def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
+def effective_weights(base: dict, applies: dict) -> dict:
     """
     Section weights for one chart once the sections its key does not use drop
-    out: their weight is shared across the rest in proportion, DRG included,
-    so the chart is still scored out of the configured total (100).
+    out: their weight is shared across the rest in proportion, so the chart
+    is still scored out of the configured total. The one rule for IP, the OP
+    family and ED Single Path.
     """
+    full = float(sum(base.values()))
+    live = float(sum(w for k, w in base.items() if applies.get(k)))
+    scale = (full / live) if live else 0.0
+    return {k: (base[k] * scale if applies.get(k) else 0.0) for k in base}
+
+
+def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
+    """IP section weights for one chart, DRG included in the redistribution."""
     base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
             "pcs": cfg.pcs_weight, "drg": cfg.drg_weight}
-    applies = {"pdx": True, "sdx": sdx_applies, "pcs": pcs_applies, "drg": True}
-    full = float(sum(base.values()))
-    live = float(sum(w for k, w in base.items() if applies[k]))
-    scale = (full / live) if live else 0.0
-    return {k: (base[k] * scale if applies[k] else 0.0) for k in base}
+    return effective_weights(base, {"pdx": True, "sdx": sdx_applies,
+                                    "pcs": pcs_applies, "drg": True})
 
 
-def _extra_deduction(extra: int, cfg: IPScoringCfg) -> float:
+def _extra_deduction(extra: int, cfg) -> float:
     if not cfg.overcoding_penalty or extra <= 0:
         return 0.0
     pts = max(0.0, float(cfg.extra_code_points or 0))
@@ -873,7 +883,9 @@ def grade_ip(ak: IPAnswerKey, sub: IPSubmission,
     result.sdx_deduction = _extra_deduction(result.sdx_extra, cfg)
     result.pcs_deduction = _extra_deduction(result.pcs_extra, cfg)
 
-    result.pdx_exact = eff["pdx"] if pdx_ok else 0.0
+    # Right code, wrong POA keeps PARTIAL_CREDIT (user, 2026-12-10).
+    result.pdx_exact = eff["pdx"] if pdx_ok else (
+        eff["pdx"] * PARTIAL_CREDIT if pdx_code_ok else 0.0)
     result.sdx_exact = ((sdx_matched / ak_sdx_cnt) * eff["sdx"] if result.sdx_applies else 0.0) \
         - result.sdx_deduction
     result.pcs_exact = ((pcs_matched / ak_pcs_cnt) * eff["pcs"] if result.pcs_applies else 0.0) \
@@ -930,53 +942,81 @@ def finalize_ip(res: IPGradingResult, drg_decision: Optional[str] = None,
     return out
 
 
+def _section_scores(parts: dict) -> tuple:
+    """(per-section whole points, total) on the IP rounding rule: the total
+    is half-up and floored at 0, and the sections add up to it."""
+    keys = list(parts)
+    vals = [parts[k] for k in keys]
+    total = max(0, _half_up(sum(vals)))
+    pts = _apportion(vals, total) if sum(vals) >= 0 else [_half_up(v) for v in vals]
+    return dict(zip(keys, pts)), total
+
+
+def _code_section(name: str, ak_rows: list, cdr_rows: list, norm, weight: float,
+                  cfg, match, feedback: list) -> float:
+    """
+    One code section's exact points: matched / key codes of its effective
+    weight, less the extra-code deduction. A section the key does not use
+    has weight 0 here (its share went to the others); an extra code there is
+    still an error and still costs points.
+    """
+    penalty = cfg.overcoding_penalty
+    ak_cnt = len([c for c in ak_rows if norm(c.get("code", ""))])
+    cdr_cnt = len([c for c in cdr_rows if norm(c.get("code", ""))])
+    if ak_cnt > 0:
+        matched, extra, fb = match()
+        feedback.extend(fb)
+        earned = (matched / ak_cnt) * weight
+    else:
+        extra = cdr_cnt if penalty else 0
+        earned = 0.0
+        if cdr_cnt:
+            feedback.append(FeedbackRow(name, "Over_coded",
+                                        detail=_none_expected_detail(cdr_rows, norm)))
+    return earned - _extra_deduction(extra, cfg)
+
+
 def grade_op(ak: OPAnswerKey, sub: OPSubmission,
              cfg: OPScoringCfg = DEFAULT_OP_CFG,
              check_pointers: bool = False) -> OPGradingResult:
+    """
+    Score one OP-family chart (ED Facility, SDS, Surgery, Ancillary, ED
+    Profee) on the IP rules: an unused section's weight goes to the others,
+    an extra code costs cfg.extra_code_points (capped per section), and the
+    total rounds half-up. A section configured at 0 (Ancillary's CPT) is not
+    graded at all.
+    """
     result = OPGradingResult()
     feedback = []
     penalty = cfg.overcoding_penalty
 
     pdx_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
     if not pdx_ok:
         feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
 
-    ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
-    cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
-    if ak_sdx_cnt > 0:
-        sdx_matched, sdx_extra, sdx_fb = _match_sdx_op(ak.sdx, sub.sdx, penalty)
-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
-        feedback.extend(sdx_fb)
-    elif cdr_sdx_cnt == 0:
-        result.sdx_score = cfg.sdx_weight
-    else:
-        result.sdx_score = 0
-        feedback.append(FeedbackRow("SDx", "Over_coded",
-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
+    has_sdx = any(norm_dx(s.get("code", "")) for s in ak.sdx)
+    has_cpt = any(norm_cpt(c.get("code", "")) for c in ak.cpt)
+    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight, "cpt": cfg.cpt_weight}
+    eff = effective_weights(base, {"pdx": True, "sdx": has_sdx, "cpt": has_cpt})
 
-    ak_cpt_cnt = len([c for c in ak.cpt if norm_cpt(c.get("code", ""))])
-    cdr_cpt_cnt = len([c for c in sub.cpt if norm_cpt(c.get("code", ""))])
-    if ak_cpt_cnt > 0:
-        cpt_matched, cpt_extra, cpt_fb = _match_cpt(
-            ak.cpt, sub.cpt, penalty,
-            ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
-            cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
-            check_pointers=check_pointers,
-        )
-        cpt_per = cfg.cpt_weight / ak_cpt_cnt
-        result.cpt_score = max(0, round((cpt_matched - cpt_extra) * cpt_per))
-        feedback.extend(cpt_fb)
-    elif cdr_cpt_cnt == 0:
-        result.cpt_score = cfg.cpt_weight
+    parts = {"pdx": eff["pdx"] if pdx_ok else 0.0}
+    parts["sdx"] = _code_section(
+        "SDx", ak.sdx, sub.sdx, norm_dx, eff["sdx"], cfg,
+        lambda: _match_sdx_op(ak.sdx, sub.sdx, penalty), feedback)
+    if cfg.cpt_weight:
+        parts["cpt"] = _code_section(
+            "CPT", ak.cpt, sub.cpt, norm_cpt, eff["cpt"], cfg,
+            lambda: _match_cpt(ak.cpt, sub.cpt, penalty,
+                               ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
+                               cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
+                               check_pointers=check_pointers), feedback)
     else:
-        result.cpt_score = 0
-        feedback.append(FeedbackRow("CPT", "Over_coded",
-                                    detail=_none_expected_detail(sub.cpt, norm_cpt)))
+        parts["cpt"] = 0.0
 
-    result.total_score = result.pdx_score + result.sdx_score + result.cpt_score
-    result.pass_fail = "PASS" if result.total_score >= cfg.pass_threshold else "FAIL"
+    pts, total = _section_scores(parts)
+    result.pdx_score, result.sdx_score, result.cpt_score = pts["pdx"], pts["sdx"], pts["cpt"]
+    result.total_score = total
+    result.pass_fail = "PASS" if total >= cfg.pass_threshold else "FAIL"
     result.feedback = feedback
     return result
 
@@ -1273,64 +1313,55 @@ def grade_ed_single_path(ak, sub, cfg: EDSinglePathCfg = DEFAULT_EDSP_CFG) -> ED
     feedback = []
     penalty = cfg.overcoding_penalty
 
+    # A section the key leaves out — no secondaries, no additional CPT, or a
+    # level left blank — drops out and its weight goes to the rest, so a
+    # perfect chart scores 100. A level the key leaves blank is not judged.
+    fac_ak, fac_sub = norm_cpt(ak.facility_level), norm_cpt(sub.facility_level)
+    pro_ak, pro_sub = norm_cpt(ak.profee_level), norm_cpt(sub.profee_level)
+    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
+            "fac": cfg.facility_level_weight, "pro": cfg.profee_level_weight,
+            "cpt": cfg.cpt_weight}
+    eff = effective_weights(base, {
+        "pdx": True,
+        "sdx": any(norm_dx(s.get("code", "")) for s in ak.sdx),
+        "fac": bool(fac_ak), "pro": bool(pro_ak),
+        "cpt": any(norm_cpt(c.get("code", "")) for c in ak.cpt),
+    })
+
     # ── Shared diagnoses ──
     pdx_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
     if not pdx_ok:
         feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
-
-    ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
-    cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
-    if ak_sdx_cnt > 0:
-        sdx_matched, sdx_extra, sdx_fb = _match_sdx_op(ak.sdx, sub.sdx, penalty)
-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
-        feedback.extend(sdx_fb)
-    elif cdr_sdx_cnt == 0:
-        result.sdx_score = cfg.sdx_weight
-    else:
-        result.sdx_score = 0
-        feedback.append(FeedbackRow("SDx", "Over_coded",
-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
+    parts = {"pdx": eff["pdx"] if pdx_ok else 0.0}
+    parts["sdx"] = _code_section(
+        "SDx", ak.sdx, sub.sdx, norm_dx, eff["sdx"], cfg,
+        lambda: _match_sdx_op(ak.sdx, sub.sdx, penalty), feedback)
 
     # ── The two levels, scored independently ──
-    fac_ak, fac_sub = norm_cpt(ak.facility_level), norm_cpt(sub.facility_level)
     result.facility_level_ok = bool(fac_ak) and fac_ak == fac_sub
-    result.facility_level_score = cfg.facility_level_weight if result.facility_level_ok else 0
+    parts["fac"] = eff["fac"] if result.facility_level_ok else 0.0
     if fac_ak and not result.facility_level_ok:
         feedback.append(FeedbackRow("CPT", "Wrong_Code", ak.facility_level or "",
                                     sub.facility_level or "", "Facility ED level"))
-
-    pro_ak, pro_sub = norm_cpt(ak.profee_level), norm_cpt(sub.profee_level)
     result.profee_level_ok = bool(pro_ak) and pro_ak == pro_sub
-    result.profee_level_score = cfg.profee_level_weight if result.profee_level_ok else 0
+    parts["pro"] = eff["pro"] if result.profee_level_ok else 0.0
     if pro_ak and not result.profee_level_ok:
         feedback.append(FeedbackRow("CPT", "Wrong_Code", ak.profee_level or "",
                                     sub.profee_level or "", "Professional ED level"))
 
-    # ── Additional CPTs (professional side -> pointer-checked) ──
-    ak_cpt_cnt = len([c for c in ak.cpt if norm_cpt(c.get("code", ""))])
-    cdr_cpt_cnt = len([c for c in sub.cpt if norm_cpt(c.get("code", ""))])
-    if ak_cpt_cnt > 0:
-        cpt_matched, cpt_extra, cpt_fb = _match_cpt(
-            ak.cpt, sub.cpt, penalty,
-            ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
-            cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
-            check_pointers=False,
-        )
-        cpt_per = cfg.cpt_weight / ak_cpt_cnt
-        result.cpt_score = max(0, round((cpt_matched - cpt_extra) * cpt_per))
-        feedback.extend(cpt_fb)
-    elif cdr_cpt_cnt == 0:
-        result.cpt_score = cfg.cpt_weight
-    else:
-        result.cpt_score = 0
-        feedback.append(FeedbackRow("CPT", "Over_coded",
-                                    detail=_none_expected_detail(sub.cpt, norm_cpt)))
+    # ── Additional CPTs ──
+    parts["cpt"] = _code_section(
+        "CPT", ak.cpt, sub.cpt, norm_cpt, eff["cpt"], cfg,
+        lambda: _match_cpt(ak.cpt, sub.cpt, penalty,
+                           ak_dx=claim_dx_list(ak.pdx_code, ak.sdx),
+                           cdr_dx=claim_dx_list(sub.pdx_code, sub.sdx),
+                           check_pointers=False), feedback)
 
-    result.total_score = (result.pdx_score + result.sdx_score +
-                          result.facility_level_score + result.profee_level_score +
-                          result.cpt_score)
+    pts, total = _section_scores(parts)
+    result.pdx_score, result.sdx_score = pts["pdx"], pts["sdx"]
+    result.facility_level_score, result.profee_level_score = pts["fac"], pts["pro"]
+    result.cpt_score = pts["cpt"]
+    result.total_score = total
     result.pass_fail = "PASS" if result.total_score >= cfg.pass_threshold else "FAIL"
     result.feedback = feedback
     return result

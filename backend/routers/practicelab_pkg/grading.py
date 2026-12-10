@@ -392,11 +392,38 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
     # Each component is labelled with the weight it is out of, from the same
     # configuration the grader used; and the review sheet is the classified
     # side-by-side the review screens show, built once per submitted session.
-    from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG
-    kind = "IP" if _is_ip(batch.specialty) else "OP"
+    from services.grading_engine import (cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG,
+                                         DEFAULT_EDSP_CFG)
+    from .shared import _is_single_path, _is_dx_only
+    kind = ("IP" if _is_ip(batch.specialty)
+            else "EDSP" if _is_single_path(batch.specialty) else "OP")
     cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
-    cfg = cfg_from_db(cfg_row) if cfg_row else (DEFAULT_IP_CFG if kind == "IP" else DEFAULT_OP_CFG)
+    cfg = cfg_from_db(cfg_row) if cfg_row else {
+        "IP": DEFAULT_IP_CFG, "EDSP": DEFAULT_EDSP_CFG, "OP": DEFAULT_OP_CFG}[kind]
     weights = {k: getattr(cfg, f"{k}_weight", None) for k in ("pdx", "sdx", "pcs", "cpt", "drg")}
+    if kind == "EDSP":
+        weights["levels"] = cfg.facility_level_weight + cfg.profee_level_weight
+        # Each level: right, wrong, or not in the key — read off the key and
+        # the grader's own finding, so the sheet never re-grades.
+        from models import AnswerKey
+        keys = {k.chart_id: k for k in db.query(AnswerKey).filter(
+            AnswerKey.chart_id.in_({r.chart_id for r in results} or {0})).all()}
+        for r, row in zip(results, rows):
+            k = keys.get(r.chart_id)
+            missed = {f.detail for f in r.feedback if f.detail in (
+                "Facility ED level", "Professional ED level")}
+            for field, name in (("facility_level", "Facility ED level"),
+                                ("profee_level", "Professional ED level")):
+                if not (k and (getattr(k, field) or "").strip()):
+                    row[field] = "Not in key"
+                else:
+                    row[field] = "Wrong" if name in missed else "Right"
+            row["levels_score"] = (None if r.total_score is None else
+                                   r.total_score - sum(x or 0 for x in (
+                                       r.pdx_score, r.sdx_score, r.cpt_score)))
+    elif _is_dx_only(batch.specialty):
+        # Diagnoses only: the grader renormalises onto PDx and SDx.
+        weights.update(pdx=50, sdx=50, cpt=None)
 
     from sqlalchemy import text as _text
     from .practice_sessions import _build_coder_results

@@ -457,9 +457,11 @@ RISK_FIELDS = [
 ]
 
 
-# A right code with the wrong modifier keeps this share of its credit (user,
-# 2026-12): the service was identified, the billing detail was not.
-MODIFIER_CREDIT = 0.7
+# A right code with the wrong modifier, pointers or units keeps this share of
+# its credit (user, 2026-12): the service was identified, the billing detail
+# was not. The same number in every specialty.
+from services.grading_engine import PARTIAL_CREDIT
+MODIFIER_CREDIT = PARTIAL_CREDIT
 
 
 def extra_code_deduction(extra: int, cfg: Optional[dict],
@@ -864,9 +866,9 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
                 if (resolve_pointers(a["pointers"], ak_dx_ordered)
                         != resolve_pointers(s["pointers"], sub_dx_ordered)):
                     # A linkage error is a lesser mistake than a wrong code,
-                    # so it costs half the line — same rule as OP/Surgery.
-                    # One line, one cut: the larger of the two applies.
-                    credit = min(credit, 0.5)
+                    # so the line keeps PARTIAL_CREDIT — same rule as
+                    # OP/Surgery. One line, one cut: errors never stack.
+                    credit = PARTIAL_CREDIT
                     pointer_errors.append({
                         "code": a["code"],
                         "ak": ",".join(a["pointers"]),
@@ -874,13 +876,13 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
                     })
 
             # Graded only where the key states units, so older keys are
-            # unaffected. Half the line, and it does not stack with a
-            # pointer error — one line, one half-credit.
+            # unaffected. PARTIAL_CREDIT, and it does not stack with a
+            # modifier or pointer error — one line, one cut.
             if "units" in a:
                 from services.grading_engine import norm_units
                 ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
                 if ak_u != sub_u:
-                    credit = min(credit, 0.5)
+                    credit = PARTIAL_CREDIT
                     unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
             matched += credit
         cpt_score = matched * per_cpt

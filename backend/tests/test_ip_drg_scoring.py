@@ -132,7 +132,7 @@ def test_the_deduction_follows_the_settings():
 def test_a_pdx_poa_only_difference_does_not_flag_the_drg():
     res = grade_ip(KEY, _sub(pdx_poa="N"))
     assert res.drg_flag is False
-    assert finalize_ip(res, None)["total_score"] == 80      # PDx points still lost
+    assert finalize_ip(res, None)["total_score"] == 94      # 30% of PDx's 20 lost (CR-021-Dec)
 
 
 # ── Through the app ──────────────────────────────────────────────────────────

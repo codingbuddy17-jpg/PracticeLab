@@ -115,6 +115,13 @@ export async function rescoreEmResults(payload: {
   return data
 }
 
+export async function rescoreOpResults(payload: {
+  include_closed: boolean; apply: boolean; passphrase?: string; updated_by?: string;
+}) {
+  const { data } = await api.post('/practicelab/config/scoring/rescore-op', payload)
+  return data
+}
+
 export async function updateScoringConfig(payload: {
   specialty_type: string; pdx_weight: number; sdx_weight: number;
   pcs_weight?: number; drg_weight?: number; cpt_weight?: number;
