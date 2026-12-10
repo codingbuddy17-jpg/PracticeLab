@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { Loader } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
-import { rescoreInpatientResults } from '../../api/practicelabApi'
+import { rescoreInpatientResults, rescoreEmResults } from '../../api/practicelabApi'
 import { trainerName } from './shared'
 import styles from './styles'
 
@@ -145,7 +145,7 @@ export function ScoringConfigView() {
       <div style={styles.sectionTitle}>Scoring Configuration</div>
       <div style={styles.warnBox}>
         ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
-        {tab === 'IP' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
+        {tab === 'IP' || tab === 'EM' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
       </div>
 
       <div style={styles.chipRow}>
@@ -238,6 +238,11 @@ export function ScoringConfigView() {
               onChange={e => updateEmField('overcoding_penalty', e.target.checked)} />
             Deduct for extra Dx or CPT codes beyond the answer key
           </label>
+          <div style={{ ...styles.hint, marginTop: 6 }}>
+            Uses the IP-DRG extra-code setting: {form.IP?.extra_code_points ?? 1} point{(form.IP?.extra_code_points ?? 1) === 1 ? '' : 's'} per
+            extra code, at most {form.IP?.extra_code_cap ?? 2} per part (Dx, CPT). Change it on the IP-DRG tab.
+            A right code with the wrong modifier keeps 70% of its points. These settings apply to E/M and ED Profee alike.
+          </div>
         </div>
 
         <div style={styles.configSection}>
@@ -256,6 +261,7 @@ export function ScoringConfigView() {
             </div>
           )}
         </div>
+        <RescorePanel scope="EM" passphrase={passphrase} />
       </>)}
 
       {/* ── IP / OP Config ── */}
@@ -412,7 +418,7 @@ function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' |
     if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
     setBusy(true)
     try {
-      const send = rescoreInpatientResults
+      const send = scope === 'IP' ? rescoreInpatientResults : rescoreEmResults
       const r = await send({ include_closed: includeClosed, apply,
         passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
       setReport(r)

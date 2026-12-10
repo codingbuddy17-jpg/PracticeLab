@@ -301,10 +301,8 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
     Closed batches are skipped unless the trainer chose to rewrite them, the
     same rule the IP/OP path follows.
     """
-    import json
     from sqlalchemy import text
-    from models import Batch, BatchStatus, Specialty
-    from .practice_sessions import _upsert_practice_result, _grade_em_entry
+    from models import Batch, BatchStatus
 
     rows = db.execute(text("""
         SELECT ps.id, ps.batch_id, ps.specialty
@@ -321,42 +319,60 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
         if batch and batch.status == BatchStatus.CLOSED and not include_closed:
             skipped += 1
             continue
-        # The same columns the one-session re-grade reads, so a result
-        # re-graded either way is stored identically.
-        draft = db.execute(text("""
-            SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
-                   facility_level, profee_level, query_flag
-            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
-        """), {"s": session_id, "c": chart_id}).fetchone()
-        if not draft:
-            continue
-
-        def _j(v):
-            return json.loads(v) if isinstance(v, str) else (v or [])
-
-        em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
-        graded = _grade_em_entry(db, chart_id, em_data)
-        if graded is None:          # key deleted meanwhile: nothing to grade against
-            continue
-
-        class _Entry:
-            pass
-        entry = _Entry()
-        entry.chart_id = chart_id
-        entry.em_data = em_data
-        entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
-        entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
-        entry.flagged, entry.coder_notes = draft[6], draft[7]
-        entry.facility_level, entry.profee_level = draft[8], draft[9]
-        entry.query_flag = bool(draft[10])
-        result_kwargs, feedback_items = graded
-        _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
-                                result_kwargs=result_kwargs, feedback_items=feedback_items,
-                                ak_rec=None)
-        regraded += 1
+        if regrade_em_result(db, session_id, chart_id, spec) is not _NOT_GRADED:
+            regraded += 1
 
     db.commit()
     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+
+
+_NOT_GRADED = object()
+
+
+def regrade_em_result(db, session_id: int, chart_id: int, spec: str):
+    """
+    Re-grade ONE submitted E/M or ED Profee result from the coder's stored
+    entry; returns the new total, or _NOT_GRADED when there is no entry or no
+    key. Writes, does not commit. Shared by the chart-wide re-grade and the
+    rules re-score, so a result re-graded either way is stored identically.
+    """
+    import json
+    from sqlalchemy import text
+    from models import Specialty
+    from .practice_sessions import _upsert_practice_result, _grade_em_entry
+
+    # The same columns the one-session re-grade reads.
+    draft = db.execute(text("""
+        SELECT em_data, pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
+               facility_level, profee_level, query_flag
+        FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
+    """), {"s": session_id, "c": chart_id}).fetchone()
+    if not draft:
+        return _NOT_GRADED
+
+    def _j(v):
+        return json.loads(v) if isinstance(v, str) else (v or [])
+
+    em_data = json.loads(draft[0]) if isinstance(draft[0], str) else (draft[0] or None)
+    graded = _grade_em_entry(db, chart_id, em_data)
+    if graded is None:          # key deleted meanwhile: nothing to grade against
+        return _NOT_GRADED
+
+    class _Entry:
+        pass
+    entry = _Entry()
+    entry.chart_id = chart_id
+    entry.em_data = em_data
+    entry.pdx_code, entry.pdx_poa = draft[1], draft[2]
+    entry.sdx, entry.pcs, entry.cpt = _j(draft[3]), _j(draft[4]), _j(draft[5])
+    entry.flagged, entry.coder_notes = draft[6], draft[7]
+    entry.facility_level, entry.profee_level = draft[8], draft[9]
+    entry.query_flag = bool(draft[10])
+    result_kwargs, feedback_items = graded
+    _upsert_practice_result(db, session_id, entry, Specialty(spec), graded=True,
+                            result_kwargs=result_kwargs, feedback_items=feedback_items,
+                            ak_rec=None)
+    return result_kwargs.get("weighted_score")
 
 
 # ── One chart, one session ───────────────────────────────────────────────────
@@ -564,6 +580,41 @@ def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dic
             continue
         _tally(per_batch, batch_id, b, closed, before, res.get("weighted_score"))
 
+    return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
+
+
+def regrade_all_em(db, include_closed: bool = False, apply: bool = False) -> dict:
+    """
+    Re-score every submitted E/M and ED Profee result on the current rules —
+    the E/M twin of regrade_all_ip, with the same preview/apply and
+    closed-batch behaviour, and the same per-batch report.
+    """
+    from sqlalchemy import text
+    from models import Batch, BatchStatus, Specialty
+
+    em_values = sorted(s.value for s in (Specialty.EM, Specialty.ED_PROFEE))
+    params = {f"sp{i}": v for i, v in enumerate(em_values)}
+    rows = db.execute(text(
+        "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id, pr.specialty "
+        "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "
+        "WHERE ps.status = 'submitted' AND pr.specialty IN ("
+        + ", ".join(f":{k}" for k in params) + ")"
+    ), params).fetchall()
+    batch_ids = {r[3] for r in rows if r[3] is not None}
+    batches = {b.id: b for b in db.query(Batch).filter(Batch.id.in_(batch_ids or {0})).all()}
+
+    per_batch: dict = {}
+    skipped_closed = 0
+    for session_id, chart_id, before, batch_id, spec in rows:
+        b = batches.get(batch_id)
+        closed = bool(b and b.status == BatchStatus.CLOSED)
+        if closed and not include_closed:
+            skipped_closed += 1
+            continue
+        after = regrade_em_result(db, session_id, chart_id, spec)
+        if after is _NOT_GRADED:
+            continue
+        _tally(per_batch, batch_id, b, closed, before, after)
     return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
 
 

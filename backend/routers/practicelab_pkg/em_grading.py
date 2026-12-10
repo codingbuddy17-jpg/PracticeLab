@@ -457,8 +457,32 @@ RISK_FIELDS = [
 ]
 
 
+# A right code with the wrong modifier keeps this share of its credit (user,
+# 2026-12): the service was identified, the billing detail was not.
+MODIFIER_CREDIT = 0.7
+
+
+def extra_code_deduction(extra: int, cfg: Optional[dict],
+                         overcoding_penalty: bool = True) -> float:
+    """
+    Points lost for codes beyond the key's count, in ONE part (Dx or CPT).
+
+    The inpatient rule and its settings (scoring_configs, IP row): a fixed
+    number of points per extra code, capped per part, whatever that part is
+    worth. 0 points or a 0 cap means no deduction. Before this an extra code
+    cost one key code's share of the part, so a single extra diagnosis beside
+    a one-diagnosis key wiped the whole Dx component.
+    """
+    if not overcoding_penalty or extra <= 0:
+        return 0.0
+    cfg = cfg or {}
+    pts = max(0.0, float(cfg.get("extra_code_points", 1.0) or 0.0))
+    cap = max(0.0, float(cfg.get("extra_code_cap", 2.0) or 0.0))
+    return min(cap, pts * extra)
+
+
 def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
-                overcoding_penalty: bool = True) -> dict:
+                overcoding_penalty: bool = True, cfg: Optional[dict] = None) -> dict:
     """
     The E/M diagnosis component. The PRIMARY diagnosis is a scoring factor
     (user, 2026-11-19): it was order-blind before, so a coder who buried the
@@ -471,18 +495,21 @@ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
       codes, credited wherever the coder lists them.
     - A key with one diagnosis puts the whole weight on the primary, or half
       the weight would be free.
-    - Over-coding: unchanged — each code beyond the key's count costs one
-      key code's share of the weight, floored at zero.
-    - No key diagnoses: full weight, as before.
+    - Over-coding: each code beyond the key's count costs the inpatient
+      extra-code points, capped per part (extra_code_deduction). The part can
+      go below zero; the chart total cannot.
+    - No key diagnoses: full weight, less any extra codes.
 
     Shared with services/practice_review so the review explains the score
     with the same rule that produced it.
     """
     ak_dx, sub_dx = _clean_codes(ak_dx), _clean_codes(sub_dx)   # idempotent
+    over = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
+    penalty = extra_code_deduction(over, cfg, overcoding_penalty)
     if not ak_dx:
-        return {"score": weight, "primary_ok": None, "primary_pts": 0.0,
+        return {"score": weight - penalty, "primary_ok": None, "primary_pts": 0.0,
                 "primary_max": 0.0, "sec_matched": 0, "sec_total": 0,
-                "sec_pts": 0.0, "sec_max": 0.0, "over": 0, "penalty": 0.0}
+                "sec_pts": 0.0, "sec_max": 0.0, "over": over, "penalty": penalty}
     secondaries = ak_dx[1:]
     primary_max = weight / 2 if secondaries else weight
     sec_max = weight - primary_max
@@ -490,9 +517,7 @@ def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
     primary_pts = primary_max if primary_ok else 0.0
     sec_matched = sum(1 for c in secondaries if c in sub_dx)
     sec_pts = (sec_max / len(secondaries)) * sec_matched if secondaries else 0.0
-    over = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
-    penalty = over * (weight / len(ak_dx))
-    return {"score": max(0.0, primary_pts + sec_pts - penalty),
+    return {"score": primary_pts + sec_pts - penalty,
             "primary_ok": primary_ok, "primary_pts": primary_pts,
             "primary_max": primary_max, "sec_matched": sec_matched,
             "sec_total": len(secondaries), "sec_pts": sec_pts, "sec_max": sec_max,
@@ -549,22 +574,25 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
     ak_code_n, ak_mod_n = resolve_cpt_modifier(ak.get("em_code"), ak.get("em_modifier"))
     sub_code_n, sub_mod_n = resolve_cpt_modifier(sub.get("sub_em_code"), sub.get("sub_em_modifier"))
 
-    sub_em_level = em_code_to_level(sub_code_n)
-    ak_em_level = em_code_to_level(ak_code_n)
     ak_patient_type = (ak.get("patient_type") or "NA").upper().strip()
     sub_patient_type = (sub.get("sub_patient_type") or "NA").upper().strip()
     patient_type_ok = (ak_patient_type == "NA") or (sub_patient_type == ak_patient_type)
     # 99211 (nurse visit) carries no MDM level, so em_code_to_level returns None
     # and a level comparison can never succeed — an exactly-correct 99211 scored
     # zero. Fall back to code equality for any code outside the MDM table.
-    level_match = bool(sub_em_level) and sub_em_level == ak_em_level
+    # The CODE must match the key's — nothing looser (user, 2026-12). Matching
+    # on the complexity word ("Moderate") passed 99284 or 99204 for a 99214
+    # key at full marks, because it is the same word on another ladder: the
+    # office-vs-ED and new-vs-established mistakes scored as correct. Within
+    # one ladder a different code is always a different level, so the looser
+    # test only ever let wrong-ladder codes through.
     code_match = bool(ak_code_n) and sub_code_n == ak_code_n
-    # Modifier is graded exactly like a CPT modifier: the code+modifier PAIR has
-    # to match, so a missing or wrong modifier 25 costs the E/M level component
-    # the same way it costs a CPT line.
+    # A right code with the wrong modifier keeps MODIFIER_CREDIT of the part,
+    # the same rule as a CPT line.
     modifier_ok = (ak_mod_n == sub_mod_n)
-    em_level_score = em_w_adj if (
-        (level_match or code_match) and patient_type_ok and modifier_ok) else 0.0
+    em_level_score = 0.0
+    if code_match and patient_type_ok:
+        em_level_score = em_w_adj if modifier_ok else em_w_adj * MODIFIER_CREDIT
     patient_type_mismatch = (ak_patient_type != "NA") and (not patient_type_ok)
 
     # ── Critical care: the clock is part of picking the code ─────────────────
@@ -609,7 +637,7 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
             em_level_score = em_level_score / 2
     # Only flagged when everything else was right — so the feedback can say the
     # modifier alone was what cost the points.
-    modifier_mismatch = (level_match or code_match) and patient_type_ok and not modifier_ok
+    modifier_mismatch = code_match and patient_type_ok and not modifier_ok
 
     # ── Levelling method: MDM or Time ────────────────────────────────────────
     # Coding Accuracy is scored on the final code regardless of method — either
@@ -638,50 +666,80 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
     cpt_score = 0.0
     pointer_errors = []
     unit_errors = []
+    modifier_errors = []
+    # The 99292 add-on is not an extra procedure on a critical-care key that
+    # lists no lines: that key cannot say whether add-on time was due (the
+    # units rule above declines to judge it for the same reason).
+    counted = sub_cpt_rows
+    if category == CRITICAL_CARE and not ak_cpt_rows:
+        counted = [s for s in sub_cpt_rows if s["code"] != CRITICAL_CARE_ADDON]
+    cpt_extra = max(0, len(counted) - len(ak_cpt_rows)) if overcoding_penalty else 0
+    cpt_deduction = extra_code_deduction(cpt_extra, cfg, overcoding_penalty)
     if ak_cpt_rows and cpt_w_adj > 0:
         per_cpt = cpt_w_adj / len(ak_cpt_rows)
         used = [False] * len(sub_cpt_rows)
         matched = 0.0
-        for a in ak_cpt_rows:
-            for i, s in enumerate(sub_cpt_rows):
-                if used[i] or a["code"] != s["code"] or a["modifier"] != s["modifier"]:
+        # Pair exact code+modifier lines first, so a key carrying the same code
+        # twice (20610-RT and 20610-LT) pairs each with its own side before any
+        # code-only pairing takes a line that belonged to the other.
+        pairs = {}
+        for exact in (True, False):
+            for ai, a in enumerate(ak_cpt_rows):
+                if ai in pairs:
                     continue
-                used[i] = True
-                credit = 1.0
-                if a["pointers"]:
-                    # Pointers are positional, so compare the diagnosis CODES
-                    # they resolve to — never the letters themselves.
-                    if (resolve_pointers(a["pointers"], ak_dx_ordered)
-                            != resolve_pointers(s["pointers"], sub_dx_ordered)):
-                        # A linkage error is a lesser mistake than a wrong code,
-                        # so it costs half the line — same rule as OP/Surgery.
-                        credit = 0.5
-                        pointer_errors.append({
-                            "code": a["code"],
-                            "ak": ",".join(a["pointers"]),
-                            "sub": ",".join(s["pointers"]) or "(none)",
-                        })
+                for i, s in enumerate(sub_cpt_rows):
+                    if used[i] or a["code"] != s["code"]:
+                        continue
+                    if exact and a["modifier"] != s["modifier"]:
+                        continue
+                    used[i] = True
+                    pairs[ai] = i
+                    break
+        for ai, a in enumerate(ak_cpt_rows):
+            if ai not in pairs:
+                continue
+            s = sub_cpt_rows[pairs[ai]]
+            credit = 1.0
+            if a["modifier"] != s["modifier"]:
+                credit = MODIFIER_CREDIT
+                modifier_errors.append({"code": a["code"], "ak": a["modifier"] or "(none)",
+                                        "sub": s["modifier"] or "(none)"})
+            if a["pointers"]:
+                # Pointers are positional, so compare the diagnosis CODES
+                # they resolve to — never the letters themselves.
+                if (resolve_pointers(a["pointers"], ak_dx_ordered)
+                        != resolve_pointers(s["pointers"], sub_dx_ordered)):
+                    # A linkage error is a lesser mistake than a wrong code,
+                    # so it costs half the line — same rule as OP/Surgery.
+                    # One line, one cut: the larger of the two applies.
+                    credit = min(credit, 0.5)
+                    pointer_errors.append({
+                        "code": a["code"],
+                        "ak": ",".join(a["pointers"]),
+                        "sub": ",".join(s["pointers"]) or "(none)",
+                    })
 
-                # Graded only where the key states units, so older keys are
-                # unaffected. Half the line, and it does not stack with a
-                # pointer error — one line, one half-credit.
-                if "units" in a:
-                    from services.grading_engine import norm_units
-                    ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
-                    if ak_u != sub_u:
-                        credit = min(credit, 0.5)
-                        unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
-                matched += credit
-                break
+            # Graded only where the key states units, so older keys are
+            # unaffected. Half the line, and it does not stack with a
+            # pointer error — one line, one half-credit.
+            if "units" in a:
+                from services.grading_engine import norm_units
+                ak_u, sub_u = norm_units(a.get("units")), norm_units(s.get("units"))
+                if ak_u != sub_u:
+                    credit = min(credit, 0.5)
+                    unit_errors.append({"code": a["code"], "ak": ak_u, "sub": sub_u})
+            matched += credit
         cpt_score = matched * per_cpt
-        if overcoding_penalty:
-            over = max(0, len(sub_cpt_rows) - len(ak_cpt_rows))
-            cpt_score = max(0.0, cpt_score - over * per_cpt)
+    # Extra CPT lines cost points even when the key has no procedures — the
+    # part does not apply, but coding a procedure that was not done is still
+    # an error (the inpatient rule for a section the key does not use).
+    cpt_score -= cpt_deduction
 
     # Dx — primary first, then the rest (see score_em_dx)
     ak_dx = _clean_codes(_j(ak.get("dx_codes", "[]")))
     sub_dx = _clean_codes(_j(sub.get("sub_dx_codes", "[]")))
-    dx_score = score_em_dx(ak_dx, sub_dx, dx_w_adj, overcoding_penalty)["score"]
+    dx_sc = score_em_dx(ak_dx, sub_dx, dx_w_adj, overcoding_penalty, cfg)
+    dx_score = dx_sc["score"]
 
     coding_accuracy_total = em_level_score + cpt_score + dx_score
 
@@ -732,7 +790,8 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
         risk_element_score = _element_score(risk_fields, ak, sub, weights.get("risk", 0.0))
         reasoning_accuracy_total = copa_element_score + dr_element_score + risk_element_score
 
-    total_score = round(coding_accuracy_total + reasoning_accuracy_total, 1)
+    # Parts may go below zero on extra codes; the chart cannot.
+    total_score = max(0.0, round(coding_accuracy_total + reasoning_accuracy_total, 1))
     pass_threshold = cfg.get("pass_threshold", 80.0)
     pass_fail = "PASS" if total_score >= pass_threshold else "FAIL"
 
@@ -754,6 +813,12 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
         "sub_critical_care_minutes": _minutes(sub.get("sub_critical_care_minutes")),
         "pointer_errors": pointer_errors,
         "unit_errors": unit_errors,
+        "modifier_errors": modifier_errors,
+        "cpt_extra": cpt_extra,
+        "cpt_deduction": cpt_deduction,
+        "cpt_applies": bool(ak_cpt_rows),
+        "dx_extra": dx_sc["over"],
+        "dx_deduction": dx_sc["penalty"],
         "modifier_mismatch": modifier_mismatch,
         "ak_em_modifier": ak_mod_n,
         "sub_em_modifier": sub_mod_n,

@@ -169,13 +169,14 @@ def test_a_single_diagnosis_key_puts_the_whole_weight_on_the_primary():
     assert _dx(["I10"], key=("E11.9",)) == 0.0
 
 
-def test_over_coding_still_costs_one_key_code_share():
-    # full 35, one extra code beyond three: -35/3
-    assert _dx(["E11.9", "I10", "J45.909", "R05.9"]) == round(35 - 35 / 3, 2)
+def test_over_coding_costs_the_extra_code_points():
+    # The inpatient rule: 1 point per extra code (default), whatever the part is worth.
+    assert _dx(["E11.9", "I10", "J45.909", "R05.9"]) == 34.0
 
 
-def test_no_key_diagnoses_still_earns_full_credit():
-    assert _dx(["I10"], key=()) == 35.0
+def test_no_key_diagnoses_earns_full_credit_less_extras():
+    assert _dx([], key=()) == 35.0
+    assert _dx(["I10"], key=()) == 34.0
 
 
 def test_the_grader_applies_the_primary_rule_end_to_end():

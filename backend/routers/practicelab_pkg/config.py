@@ -229,6 +229,29 @@ def rescore_inpatient_results(payload: IPRescorePayload, db: Session = Depends(g
     return report
 
 
+@router.post("/config/scoring/rescore-em")
+def rescore_em_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
+    """
+    The E/M and ED Profee twin of rescore-ip: preview freely, apply with the
+    passphrase, closed batches only when asked, logged on each batch changed.
+    """
+    from .chart_grading import regrade_all_em
+    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
+        raise HTTPException(status_code=403, detail="Invalid passphrase")
+    report = regrade_all_em(db, include_closed=payload.include_closed, apply=payload.apply)
+    if payload.apply:
+        from services import session_events
+        for b in report["batches"]:
+            if b["changed"]:
+                session_events.record(
+                    db, "practicelab", b["batch_id"], "rescore",
+                    actor=payload.updated_by or "Trainer",
+                    details=f"Re-scored on current E/M rules: {b['changed']} of "
+                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
+        db.commit()
+    return report
+
+
 # ── Answer keys ───────────────────────────────────────────────────────────────
 
 @router.get("/answer-key/template")

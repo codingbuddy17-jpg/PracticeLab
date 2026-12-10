@@ -467,7 +467,7 @@ def _em_sections(r: dict, ak: Optional[dict], em: Optional[dict], cfg: Optional[
     dx_k, dx_c = [_norm(c) for c in shown_k], [_norm(c) for c in shown_c]
     dx_pts, dx_out = _fb_points(feedback, "Dx:")
     weight = dx_out if dx_out is not None else 0.0
-    sc = score_em_dx(dx_k, dx_c, weight, bool((cfg or {}).get("overcoding_penalty", True)))
+    sc = score_em_dx(dx_k, dx_c, weight, bool((cfg or {}).get("overcoding_penalty", True)), cfg)
     dx_rows = []
     consumed = None
     if dx_k or dx_c:
@@ -517,7 +517,8 @@ def _em_sections(r: dict, ak: Optional[dict], em: Optional[dict], cfg: Optional[
     if cpt_k or cpt_c:
         pts, out = _fb_points(feedback, "CPT:")
         notes = [f["issue"] for f in feedback
-                 if str(f.get("issue") or "").startswith("Dx pointers on CPT")]
+                 if str(f.get("issue") or "").startswith(("Dx pointers on CPT", "Modifier on CPT"))
+                 or " extra CPT code" in str(f.get("issue") or "")]
         sections.append(_section("cpt", "CPT / Procedures", "Coding",
                                  _set_rows("CPT", cpt_k, cpt_c, _cpt_note, kind="cpt"), pts, out,
                                  "; ".join(notes) or None))

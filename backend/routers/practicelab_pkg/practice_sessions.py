@@ -89,7 +89,15 @@ class SubmitPracticeSession(BaseModel):
 
 
 def _em_scoring_cfg(db):
-    """Load the E/M scoring config, falling back to defaults."""
+    """
+    The E/M scoring config — one row for E/M and ED Profee alike — falling
+    back to defaults. The ONE loader: submit and every re-grade read it, so a
+    chart cannot be graded on two configs.
+
+    Extra-code points and cap come from the INPATIENT settings (user,
+    2026-12): one rule for an extra code everywhere it applies, set in one
+    place. The E/M row's own over-coding switch still turns it off for E/M.
+    """
     from sqlalchemy import text
     row = db.execute(text(
         "SELECT line1_weight, line2_weight, em_level_weight, cpt_weight, dx_weight, "
@@ -97,14 +105,21 @@ def _em_scoring_cfg(db):
         "FROM em_scoring_configs WHERE id=1"
     )).fetchone()
     if not row:
-        return {"line1_weight": 70.0, "line2_weight": 30.0,
-                "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
-                "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
-                "pass_threshold": 80.0, "overcoding_penalty": True}
-    return {"line1_weight": row[0], "line2_weight": row[1],
-            "em_level_weight": row[2], "cpt_weight": row[3], "dx_weight": row[4],
-            "copa_weight": row[5], "dr_weight": row[6], "risk_weight": row[7],
-            "pass_threshold": row[8], "overcoding_penalty": bool(row[9])}
+        cfg = {"line1_weight": 70.0, "line2_weight": 30.0,
+               "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
+               "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
+               "pass_threshold": 80.0, "overcoding_penalty": True}
+    else:
+        cfg = {"line1_weight": row[0], "line2_weight": row[1],
+               "em_level_weight": row[2], "cpt_weight": row[3], "dx_weight": row[4],
+               "copa_weight": row[5], "dr_weight": row[6], "risk_weight": row[7],
+               "pass_threshold": row[8], "overcoding_penalty": bool(row[9])}
+    ip = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+    pts = getattr(ip, "extra_code_points", None)
+    cap = getattr(ip, "extra_code_cap", None)
+    cfg["extra_code_points"] = 1.0 if pts is None else float(pts)
+    cfg["extra_code_cap"] = 2.0 if cap is None else float(cap)
+    return cfg
 
 
 def _em_submission_dict(em_data: dict) -> dict:
@@ -214,7 +229,7 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
         items.append({
             "section": "Coding Accuracy",
             "issue": f"E/M modifier mismatch — key {scoring.get('ak_em_modifier') or '(none)'}, "
-                     f"coded {scoring.get('sub_em_modifier') or '(none)'}; level points not earned",
+                     f"coded {scoring.get('sub_em_modifier') or '(none)'}; 30% of the E/M level points lost",
             "ak_code": scoring.get("ak_em_modifier", ""),
             "coder_code": scoring.get("sub_em_modifier", ""),
         })
@@ -240,6 +255,24 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
             "ak_code": str(scoring.get("ak_critical_care_minutes") or ""),
             "coder_code": str(scoring.get("sub_critical_care_minutes") or ""),
         })
+    for me in scoring.get("modifier_errors", []):
+        items.append({
+            "section": "Coding Accuracy",
+            "issue": f"Modifier on CPT {me['code']} — key {me['ak']}, coded {me['sub']}; "
+                     f"30% of this line's points lost",
+            "ak_code": me["ak"], "coder_code": me["sub"],
+        })
+    for part, n_key, ded_key in (("Dx", "dx_extra", "dx_deduction"),
+                                 ("CPT", "cpt_extra", "cpt_deduction")):
+        n = scoring.get(n_key) or 0
+        if n:
+            ded = scoring.get(ded_key) or 0.0
+            items.append({
+                "section": "Coding Accuracy",
+                "issue": (f"{n} extra {part} code{'s' if n != 1 else ''} beyond the key — "
+                          + (f"-{ded:g} pts" if ded else "no deduction set")),
+                "ak_code": "", "coder_code": "",
+            })
     for ue in scoring.get("unit_errors", []):
         items.append({
             "section": "Coding Accuracy",
@@ -257,6 +290,15 @@ def _em_feedback_items(scoring: dict, ak: dict, em: dict, cfg: dict) -> list:
     # No procedures on the key means no CPT line to score. The row read
     # "CPT: 0.0/0.0 pts", which looks like a component the coder lost rather
     # than one that does not apply.
+    if not (scoring.get("applied_weights") or {}).get("cpt") and scoring.get("cpt_extra"):
+        # The key has no procedures, so the part does not apply — but extra
+        # lines still cost points, and the review reads them from this row.
+        sub_cpts = normalise_cpts(_em_submission_dict(em).get("sub_procedure_cpts", []))
+        items.append({
+            "section": "Coding Accuracy",
+            "issue": f"CPT: {scoring.get('cpt_score', 0):.1f} pts (none expected)",
+            "ak_code": "[]", "coder_code": json.dumps(sub_cpts),
+        })
     if (scoring.get("applied_weights") or {}).get("cpt"):
         ak_cpts = normalise_cpts(ak.get("procedure_cpts", "[]"))
         sub_cpts = normalise_cpts(_em_submission_dict(em).get("sub_procedure_cpts", []))
@@ -689,23 +731,9 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
         for entry in payload.entries:
             _upsert_ed_practice_result(db, session_id, entry, specialty)
     elif is_em_batch:
-        # E/M MDM: auto-grade against em_answer_keys using MDM scoring engine
-        cfg_row = db.execute(text(
-            "SELECT line1_weight, line2_weight, em_level_weight, cpt_weight, dx_weight, "
-            "copa_weight, dr_weight, risk_weight, pass_threshold, overcoding_penalty "
-            "FROM em_scoring_configs WHERE id=1"
-        )).fetchone()
-        cfg = {
-            "line1_weight": cfg_row[0], "line2_weight": cfg_row[1],
-            "em_level_weight": cfg_row[2], "cpt_weight": cfg_row[3], "dx_weight": cfg_row[4],
-            "copa_weight": cfg_row[5], "dr_weight": cfg_row[6], "risk_weight": cfg_row[7],
-            "pass_threshold": cfg_row[8], "overcoding_penalty": bool(cfg_row[9]),
-        } if cfg_row else {
-            "line1_weight": 70, "line2_weight": 30,
-            "em_level_weight": 23.33, "cpt_weight": 23.33, "dx_weight": 23.34,
-            "copa_weight": 10.0, "dr_weight": 10.0, "risk_weight": 10.0,
-            "pass_threshold": 80, "overcoding_penalty": True,
-        }
+        # E/M MDM: auto-grade against em_answer_keys using MDM scoring engine.
+        # The same loader every re-grade uses, so submit and re-grade agree.
+        cfg = _em_scoring_cfg(db)
         for entry in payload.entries:
             em = entry.em_data or {}
             # Build sub dict with sub_ prefix for grading engine

@@ -321,8 +321,8 @@ class TestEMSubmissionCarriesPointers:
 
 class TestEMModifier:
     """
-    Graded exactly like a CPT modifier: the code+modifier PAIR must match, so a
-    missing or wrong modifier 25 costs the E/M level component outright.
+    Graded exactly like a CPT modifier (user, 2026-12): the right code with a
+    missing or wrong modifier keeps 70% of the E/M level component.
     """
 
     def test_matching_modifier_scores(self):
@@ -330,14 +330,16 @@ class TestEMModifier:
         assert res["em_level_score"] > 0
         assert not res["modifier_mismatch"]
 
-    def test_missing_modifier_loses_the_level(self):
+    def test_missing_modifier_keeps_70_percent_of_the_level(self):
+        full = grade({"em_modifier": "25"}, {"sub_em_modifier": "25"})["em_level_score"]
         res = grade({"em_modifier": "25"}, {"sub_em_modifier": ""})
-        assert res["em_level_score"] == 0
+        assert res["em_level_score"] == pytest.approx(full * 0.7, abs=0.01)
         assert res["modifier_mismatch"]
 
-    def test_unexpected_modifier_loses_the_level(self):
+    def test_unexpected_modifier_keeps_70_percent_of_the_level(self):
+        full = grade({"em_modifier": ""}, {"sub_em_modifier": ""})["em_level_score"]
         res = grade({"em_modifier": ""}, {"sub_em_modifier": "25"})
-        assert res["em_level_score"] == 0
+        assert res["em_level_score"] == pytest.approx(full * 0.7, abs=0.01)
         assert res["modifier_mismatch"]
 
     def test_both_blank_is_fine(self):
