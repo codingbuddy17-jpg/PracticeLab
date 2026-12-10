@@ -75,9 +75,12 @@ class TestOverHttp:
                   use_weighted=True, use_dpo=False, force_closed=False)
         db.add_all([c, b]); db.commit()
         db.execute(text("""INSERT INTO practice_sessions
-            (batch_id, coder_name, specialty, token, chart_ids, status)
-            VALUES (:b,'Asha','IP-DRG',:t,:ci,:st)"""),
-            {"b": b.id, "t": token, "ci": json.dumps([c.id]), "st": status})
+            (batch_id, coder_name, specialty, token, chart_ids, status, submitted_at)
+            VALUES (:b,'Asha','IP-DRG',:t,:ci,:st,:sa)"""),
+            {"b": b.id, "t": token, "ci": json.dumps([c.id]), "st": status,
+             # Submit always stamps the time; a submitted row without one reads
+             # as past its viewing window (services/session_view_window).
+             "sa": datetime.now(timezone.utc) if status == "submitted" else None})
         db.commit()
         return token
 

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from services import session_claim, session_events
+from services.session_view_window import assert_view_open
 from models import (
     AuditAssignment, AuditBatch, AuditBatchAuditor, AuditChartDraft,
     AuditResult, AuditSession, Chart, PassFail, Specialty,
@@ -89,6 +90,8 @@ def open_session(token: str, device: str = Query(default=""),
     sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
     if not sess:
         raise HTTPException(404, "Access code not recognised")
+    # A submitted code opens for a few days, then not at all (session_view_window).
+    assert_view_open(sess.status, sess.submitted_at)
 
     # A submitted session is a record to read, not work to hold.
     if sess.status != "submitted":
@@ -817,6 +820,7 @@ def export_review_auditor(token: str, db: Session = Depends(get_db)):
     sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
     if not sess:
         raise HTTPException(404, "Access code not recognised")
+    assert_view_open(sess.status, sess.submitted_at)
     if not sess.show_results_to_auditor:
         raise HTTPException(403, "Results for this session have not been released")
     return _review_xlsx(db, sess, trainer=False)

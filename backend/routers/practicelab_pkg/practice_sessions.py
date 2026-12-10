@@ -26,6 +26,7 @@ from services.grading_engine import (
 )
 from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
 from services import session_claim, session_events
+from services.session_view_window import assert_view_open
 from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
 from .em_grading import _is_em
 from .chart_grading import _grade_chart_for_sp, drg_decision_for, apply_drg_decision
@@ -413,7 +414,7 @@ def get_practice_session(token: str, device: str = Query(default=""),
     try:
         sess = db.execute(text(
             "SELECT id, batch_id, coder_name, specialty, chart_ids, "
-            "show_results_to_coder, status, active_device, last_seen_at "
+            "show_results_to_coder, status, active_device, last_seen_at, submitted_at "
             "FROM practice_sessions WHERE token=:t"
         ), {"t": token}).fetchone()
     except Exception as exc:
@@ -422,7 +423,9 @@ def get_practice_session(token: str, device: str = Query(default=""),
     if not sess:
         raise HTTPException(status_code=404, detail="Practice session not found — check your access code")
 
-    sess_id, batch_id, coder_name, specialty, chart_ids_raw, show_results, status, active_device, last_seen = sess
+    sess_id, batch_id, coder_name, specialty, chart_ids_raw, show_results, status, active_device, last_seen, submitted_at = sess
+    # A submitted code opens for a few days, then not at all (session_view_window).
+    assert_view_open(status, submitted_at)
 
     # A submitted session is a record to read, not work to hold, so it is not
     # claimed — two people looking at a finished result harm nothing, and
@@ -1314,10 +1317,11 @@ def export_review_coder(token: str, db: Session = Depends(get_db)):
     """
     from sqlalchemy import text
     row = db.execute(text(
-        "SELECT id, status, show_results_to_coder FROM practice_sessions WHERE token=:t"
+        "SELECT id, status, show_results_to_coder, submitted_at FROM practice_sessions WHERE token=:t"
     ), {"t": token}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Practice session not found")
+    assert_view_open(row[1], row[3])
     if row[1] != "submitted":
         raise HTTPException(status_code=400, detail="Session not yet submitted")
     if not row[2]:
