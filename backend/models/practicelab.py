@@ -390,6 +390,11 @@ class ScoringConfig(Base):
     pass_threshold = Column(Integer, nullable=False, default=80)
     drg_triggers = Column(JSON, nullable=True, default=list)
     overcoding_penalty = Column(Boolean, nullable=False, default=True)
+    # Points taken off per extra code, and the most any one section can lose
+    # to extras. NULL reads as the defaults (1 and 2). 0 = no deduction.
+    # Inpatient only for now.
+    extra_code_points = Column(Float, nullable=True)
+    extra_code_cap = Column(Float, nullable=True)
     weighted_enabled = Column(Boolean, nullable=False, default=True)
     dpo_enabled = Column(Boolean, nullable=False, default=True)
     dpo_pass_threshold = Column(Float, nullable=False, default=80.0)

@@ -23,7 +23,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
     try {
       await submitDRGDecision(resultId, drgError, trainerName())
       setRows(r => r.filter(x => x.result_id !== resultId))
-      toast.success(drgError ? 'Marked as DRG error (0 pts)' : 'Confirmed correct DRG (40 pts)')
+      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
     } catch { toast.error('Failed to save decision') }
     finally { setSubmitting(s => ({ ...s, [resultId]: false })) }
   }
@@ -44,8 +44,8 @@ export function DRGReviewView({ batchId, onDone }: any) {
     <div style={styles.section}>
       <div style={styles.sectionTitle}>DRG Review</div>
       <p style={styles.helpText}>
-        Review flagged cases. Confirm if the DRG is correct (40 pts) or mark as DRG error (0 pts).
-        Results are finalized after all rows are reviewed.
+        Each chart below differs from the key in a way that can move the DRG. It has no score,
+        and is left out of averages, until you answer: is the coder's DRG correct?
       </p>
       {rows.length === 0 ? (
         <div style={styles.empty}>
@@ -60,7 +60,7 @@ export function DRGReviewView({ batchId, onDone }: any) {
               <span style={{ fontWeight: 700 }}>{r.coder_name}</span>
               <span style={styles.badge}>{r.chart_number}</span>
               <span style={{ fontSize: 12, color: '#6b7280' }}>
-                PDx {r.pdx_score} + SDx {r.sdx_score} + PCS {r.pcs_score || 0} = {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts (before DRG)
+                Codes {(r.pdx_score || 0) + (r.sdx_score || 0) + (r.pcs_score || 0)} pts · DRG worth {r.drg_points ?? 40} pts on this chart
               </span>
             </div>
             {r.feedback?.length > 0 && (
@@ -76,14 +76,15 @@ export function DRGReviewView({ batchId, onDone }: any) {
                 ))}
               </div>
             )}
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#374151', margin: '10px 0 6px' }}>Is the coder's DRG correct?</div>
             <div style={styles.drgActions}>
               <button style={{ ...styles.outlineBtn, borderColor: '#16a34a', color: '#16a34a' }}
                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, false)}>
-                ✓ DRG Correct (+40 pts)
+                ✓ DRG correct (+{r.drg_points ?? 40} pts)
               </button>
               <button style={{ ...styles.outlineBtn, borderColor: '#dc2626', color: '#dc2626' }}
                 disabled={submitting[r.result_id]} onClick={() => decide(r.result_id, true)}>
-                ✗ DRG Error (0 pts)
+                ✗ DRG wrong (0 pts)
               </button>
             </div>
           </div>

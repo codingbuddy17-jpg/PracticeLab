@@ -6,6 +6,7 @@ Weights and thresholds are passed in via ScoringCfg dataclass so the
 admin can change them without touching code. Defaults match the original
 VBA constants exactly.
 """
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -34,6 +35,13 @@ class IPScoringCfg:
         "pdx_mismatch", "ccmcc_missing", "pcs_undercoded",
         "pcs_overcoded", "spurious_pcs",
     ])
+    # Extra codes (submitted beyond the key's count) cost a fixed number of
+    # points each, capped per section — NOT a key code's share of the section,
+    # which made one extra on a one-code section wipe all of it. 0 points (or
+    # a 0 cap) means extra codes cost nothing. Applied only while
+    # overcoding_penalty is on.
+    extra_code_points: float = 1.0
+    extra_code_cap: float = 2.0
 
 
 @dataclass
@@ -133,11 +141,28 @@ class FeedbackRow:
 
 @dataclass
 class IPGradingResult:
+    # Display points per section, already net of extra-code deductions and
+    # apportioned so that pdx + sdx + pcs + drg equals the final total.
+    # Filled by finalize_ip(); grade_ip() leaves them at the provisional
+    # "DRG correct" values.
     pdx_score: int = 0
     sdx_score: int = 0
     pcs_score: int = 0
     drg_flag: bool = False
     feedback: list[FeedbackRow] = field(default_factory=list)
+    # Exact (unrounded) section values. A section the key does not use carries
+    # no weight; its share is redistributed across the sections that apply,
+    # DRG included, so every chart is scored out of the same 100.
+    pdx_exact: float = 0.0
+    sdx_exact: float = 0.0
+    pcs_exact: float = 0.0
+    drg_weight: float = 0.0          # effective DRG weight after redistribution
+    sdx_applies: bool = True
+    pcs_applies: bool = True
+    sdx_extra: int = 0
+    pcs_extra: int = 0
+    sdx_deduction: float = 0.0
+    pcs_deduction: float = 0.0
 
 
 @dataclass
@@ -733,60 +758,176 @@ def _drg_flag(ak: IPAnswerKey, sub: IPSubmission, pdx_ok: bool,
 
 # ── Main grading functions ────────────────────────────────────────────────────
 
+def _half_up(x: float) -> int:
+    """Round half away from zero. round() is banker's rounding: 82.5 -> 82."""
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def _apportion(values: list, target: int) -> list:
+    """
+    Whole-number parts that add up to `target` (largest remainder).
+
+    Section points are shown beside the total, so rounding each one on its own
+    let 6.67 + 6.67 + 6.67 read as 21 beside a total of 20.
+    """
+    floors = [math.floor(v) for v in values]
+    short = target - sum(floors)
+    if short < 0 or short > len(values):
+        return [_half_up(v) for v in values]
+    order = sorted(range(len(values)), key=lambda i: values[i] - floors[i], reverse=True)
+    for i in order[:short]:
+        floors[i] += 1
+    return [int(v) for v in floors]
+
+
+def ip_effective_weights(cfg: IPScoringCfg, sdx_applies: bool, pcs_applies: bool) -> dict:
+    """
+    Section weights for one chart once the sections its key does not use drop
+    out: their weight is shared across the rest in proportion, DRG included,
+    so the chart is still scored out of the configured total (100).
+    """
+    base = {"pdx": cfg.pdx_weight, "sdx": cfg.sdx_weight,
+            "pcs": cfg.pcs_weight, "drg": cfg.drg_weight}
+    applies = {"pdx": True, "sdx": sdx_applies, "pcs": pcs_applies, "drg": True}
+    full = float(sum(base.values()))
+    live = float(sum(w for k, w in base.items() if applies[k]))
+    scale = (full / live) if live else 0.0
+    return {k: (base[k] * scale if applies[k] else 0.0) for k in base}
+
+
+def _extra_deduction(extra: int, cfg: IPScoringCfg) -> float:
+    if not cfg.overcoding_penalty or extra <= 0:
+        return 0.0
+    pts = max(0.0, float(cfg.extra_code_points or 0))
+    cap = max(0.0, float(cfg.extra_code_cap or 0))
+    return min(cap, pts * extra)
+
+
 def grade_ip(ak: IPAnswerKey, sub: IPSubmission,
              cfg: IPScoringCfg = DEFAULT_IP_CFG) -> IPGradingResult:
+    """
+    Score one inpatient chart out of 100: PDx + SDx + PCS + DRG.
+
+    * A section the key does not use (no secondaries, no procedures) drops out
+      and its weight is shared across the sections that do apply, in
+      proportion to their weights — DRG included.
+    * SDx and PCS earn matched / key codes of their weight. Extra codes no
+      longer cancel matches.
+    * Each extra code beyond the key's count costs cfg.extra_code_points,
+      capped at cfg.extra_code_cap per section — also in a section that does
+      not apply (that is the only way to be wrong there).
+    * DRG earns its full weight unless a trainer decides it is wrong. A chart
+      the DRG triggers flag is pending until that decision; finalize_ip()
+      turns this result into the stored score.
+    """
     result = IPGradingResult()
     feedback = []
     penalty = cfg.overcoding_penalty
 
     # PDx
-    pdx_ok = (norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code) and
-               poa_same(ak.pdx_code, sub.pdx_poa, ak.pdx_poa, ak.poa_exempt))
-    result.pdx_score = cfg.pdx_weight if pdx_ok else 0
+    pdx_code_ok = norm_dx(sub.pdx_code) == norm_dx(ak.pdx_code)
+    pdx_ok = (pdx_code_ok and
+              poa_same(ak.pdx_code, sub.pdx_poa, ak.pdx_poa, ak.poa_exempt))
     if not pdx_ok:
-        if norm_dx(sub.pdx_code) != norm_dx(ak.pdx_code):
+        if not pdx_code_ok:
             feedback.append(FeedbackRow("PDx", "Wrong_Code", ak.pdx_code, sub.pdx_code))
         else:
             feedback.append(FeedbackRow("PDx", "Wrong_POA", ak.pdx_code, sub.pdx_code,
                                         f"POA: {ak.pdx_poa} vs {sub.pdx_poa}"))
 
-    # SDx
     ak_sdx_cnt = len([s for s in ak.sdx if norm_dx(s.get("code", ""))])
     cdr_sdx_cnt = len([s for s in sub.sdx if norm_dx(s.get("code", ""))])
-    if ak_sdx_cnt > 0:
-        sdx_matched, sdx_extra, sdx_fb = _match_sdx_ip(ak.sdx, sub.sdx, penalty, ak.poa_exempt)
-        sdx_per = cfg.sdx_weight / ak_sdx_cnt
-        result.sdx_score = max(0, round((sdx_matched - sdx_extra) * sdx_per))
-        feedback.extend(sdx_fb)
-    elif cdr_sdx_cnt == 0:
-        result.sdx_score = cfg.sdx_weight
-        sdx_matched = sdx_extra = 0
-    else:
-        result.sdx_score = 0
-        sdx_matched = sdx_extra = 0
-        feedback.append(FeedbackRow("SDx", "Over_coded",
-                                    detail=_none_expected_detail(sub.sdx, norm_dx)))
-
-    # PCS
     ak_pcs_cnt = len([p for p in ak.pcs if norm_pcs(p.get("code", ""))])
     cdr_pcs_cnt = len([p for p in sub.pcs if norm_pcs(p.get("code", ""))])
-    if ak_pcs_cnt > 0:
-        pcs_matched, pcs_extra, pcs_fb = _match_pcs(ak.pcs, sub.pcs, penalty)
-        pcs_per = cfg.pcs_weight / ak_pcs_cnt
-        result.pcs_score = max(0, round((pcs_matched - pcs_extra) * pcs_per))
-        feedback.extend(pcs_fb)
-    elif cdr_pcs_cnt == 0:
-        result.pcs_score = cfg.pcs_weight
-        pcs_matched = pcs_extra = 0
-    else:
-        result.pcs_score = 0
-        pcs_matched = pcs_extra = 0
-        feedback.append(FeedbackRow("PCS", "Over_coded",
-                                    detail=_none_expected_detail(sub.pcs, norm_pcs)))
+    result.sdx_applies = ak_sdx_cnt > 0
+    result.pcs_applies = ak_pcs_cnt > 0
 
-    result.drg_flag = _drg_flag(ak, sub, pdx_ok, pcs_matched, pcs_extra, cfg.drg_triggers)
+    # Effective weights: drop the sections that do not apply, scale the rest
+    # back up to the configured total.
+    eff = ip_effective_weights(cfg, result.sdx_applies, result.pcs_applies)
+
+    # SDx
+    sdx_matched = 0
+    if result.sdx_applies:
+        sdx_matched, sdx_extra, sdx_fb = _match_sdx_ip(ak.sdx, sub.sdx, penalty, ak.poa_exempt)
+        feedback.extend(sdx_fb)
+        result.sdx_extra = sdx_extra
+    else:
+        result.sdx_extra = cdr_sdx_cnt if penalty else 0
+        if cdr_sdx_cnt:
+            feedback.append(FeedbackRow("SDx", "Over_coded",
+                                        detail=_none_expected_detail(sub.sdx, norm_dx)))
+
+    # PCS
+    pcs_matched = pcs_extra = 0
+    if result.pcs_applies:
+        pcs_matched, pcs_extra, pcs_fb = _match_pcs(ak.pcs, sub.pcs, penalty)
+        feedback.extend(pcs_fb)
+        result.pcs_extra = pcs_extra
+    else:
+        result.pcs_extra = cdr_pcs_cnt if penalty else 0
+        if cdr_pcs_cnt:
+            feedback.append(FeedbackRow("PCS", "Over_coded",
+                                        detail=_none_expected_detail(sub.pcs, norm_pcs)))
+
+    result.sdx_deduction = _extra_deduction(result.sdx_extra, cfg)
+    result.pcs_deduction = _extra_deduction(result.pcs_extra, cfg)
+
+    result.pdx_exact = eff["pdx"] if pdx_ok else 0.0
+    result.sdx_exact = ((sdx_matched / ak_sdx_cnt) * eff["sdx"] if result.sdx_applies else 0.0) \
+        - result.sdx_deduction
+    result.pcs_exact = ((pcs_matched / ak_pcs_cnt) * eff["pcs"] if result.pcs_applies else 0.0) \
+        - result.pcs_deduction
+    result.drg_weight = eff["drg"]
+
+    # A PDx POA-only mismatch does not move the DRG, so only the CODE is
+    # tested by the pdx_mismatch trigger.
+    result.drg_flag = _drg_flag(ak, sub, pdx_code_ok, pcs_matched, pcs_extra, cfg.drg_triggers)
     result.feedback = feedback
+
+    provisional = finalize_ip(result, drg_decision="correct", pass_threshold=cfg.pass_threshold)
+    result.pdx_score = provisional["pdx_score"]
+    result.sdx_score = provisional["sdx_score"]
+    result.pcs_score = provisional["pcs_score"]
     return result
+
+
+def finalize_ip(res: IPGradingResult, drg_decision: Optional[str] = None,
+                pass_threshold: int = 80) -> dict:
+    """
+    The stored score for one inpatient chart, given the trainer's DRG decision.
+
+    drg_decision: "correct", "wrong", or None (no decision recorded).
+      * Not flagged          -> DRG earns its weight; a decision is not needed.
+      * Flagged, no decision -> pending: total and pass/fail are None, so the
+                                chart stays out of averages and pass rates.
+      * Flagged, decided     -> DRG earns its weight or 0.
+
+    Idempotent: computed from the graded sections every time, never by
+    adjusting a total that was already stored.
+    """
+    if drg_decision not in ("correct", "wrong"):
+        drg_decision = None
+    pending = bool(res.drg_flag) and drg_decision is None
+    if res.drg_flag and drg_decision == "wrong":
+        drg_exact = 0.0
+    else:
+        drg_exact = res.drg_weight
+    parts = [res.pdx_exact, res.sdx_exact, res.pcs_exact, drg_exact]
+    total = max(0, _half_up(sum(parts)))
+    pdx, sdx, pcs, drg = _apportion(parts, total) if sum(parts) >= 0 else \
+        [_half_up(v) for v in parts]
+    out = {
+        "pdx_score": pdx, "sdx_score": sdx, "pcs_score": pcs,
+        "drg_score": None if pending else drg,
+        "drg_pending": pending,
+        "total_score": None if pending else total,
+        "pass_fail": None if pending else ("PASS" if total >= pass_threshold else "FAIL"),
+        "drg_weight": _half_up(res.drg_weight),
+        "sdx_deduction": res.sdx_deduction, "pcs_deduction": res.pcs_deduction,
+        "sdx_applies": res.sdx_applies, "pcs_applies": res.pcs_applies,
+    }
+    return out
 
 
 def grade_op(ak: OPAnswerKey, sub: OPSubmission,
@@ -842,7 +983,12 @@ def grade_op(ak: OPAnswerKey, sub: OPSubmission,
 
 def finalize_ip_score(pdx_score: int, sdx_score: int, pcs_score: int,
                        drg_error: bool, drg_weight: int = 40,
-                       pass_threshold: int = 80) -> tuple[int, str, int]:
+                       pass_threshold: int = 80) -> tuple:
+    """Add DRG to section points already on the 100-point scale.
+
+    Kept for results graded before the one-scale model (no submission left
+    to re-grade from). Everything graded now goes through finalize_ip().
+    """
     drg_score = 0 if drg_error else drg_weight
     total = pdx_score + sdx_score + pcs_score + drg_score
     pass_fail = "PASS" if total >= pass_threshold else "FAIL"
@@ -1072,6 +1218,8 @@ def cfg_from_db(db_row) -> "IPScoringCfg | OPScoringCfg | EDSinglePathCfg":
             pass_threshold=db_row.pass_threshold,
             overcoding_penalty=db_row.overcoding_penalty,
             drg_triggers=db_row.drg_triggers or [],
+            extra_code_points=float(_value("extra_code_points", 1)),
+            extra_code_cap=float(_value("extra_code_cap", 2)),
         )
     if db_row.specialty_type == "EDSP":
         return EDSinglePathCfg(

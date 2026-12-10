@@ -7,12 +7,13 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
+from dataclasses import replace
 from services.grading_engine import (
     grade_ip, grade_op,
     IPAnswerKey, OPAnswerKey,
     IPSubmission, OPSubmission,
     IPScoringCfg, OPScoringCfg,
-    finalize_ip_score,
+    finalize_ip_score, finalize_ip,
 )
 
 
@@ -25,11 +26,11 @@ def ip_total(result, cfg=None, drg_error=False):
     finalize_ip_score() is what combines them.
     """
     cfg = cfg or IPScoringCfg()
-    total, pass_fail, _ = finalize_ip_score(
-        result.pdx_score, result.sdx_score, result.pcs_score,
-        drg_error=drg_error, drg_weight=cfg.drg_weight,
-        pass_threshold=cfg.pass_threshold)
-    return total, pass_fail
+    # finalize_ip() is what the app stores. A DRG decision only exists on a
+    # flagged chart, so asking for "DRG wrong" treats the chart as flagged.
+    r = replace(result, drg_flag=True) if drg_error else result
+    fin = finalize_ip(r, "wrong" if drg_error else "correct", cfg.pass_threshold)
+    return fin["total_score"], fin["pass_fail"]
 
 
 class TestFinalizeIPScore:
@@ -233,11 +234,12 @@ class TestCustomScoringConfig:
         result_easy = grade_ip(ak, sub, cfg=cfg_easy)
         result_hard = grade_ip(ak, sub, cfg=cfg_hard)
 
-        # DRG error drops the 40-point DRG component, leaving 60 — above the
-        # easy threshold (50) and below the hard one (95).
+        # The key has no PCS, so its 20 is shared: PDx 25, SDx 25, DRG 50.
+        # A DRG error drops the DRG, leaving 50 — at the easy threshold (50)
+        # and below the hard one (95).
         total_easy, pf_easy = ip_total(result_easy, cfg_easy, drg_error=True)
         total_hard, pf_hard = ip_total(result_hard, cfg_hard, drg_error=True)
-        assert total_easy == total_hard == 60
+        assert total_easy == total_hard == 50
         assert pf_easy == "PASS"
         assert pf_hard == "FAIL"
 
@@ -296,11 +298,15 @@ class TestDRGReviewTriggers:
                            pcs=[{"code": "0BHN3BZ"}])
         assert grade_ip(self.AK, sub).drg_flag is True
 
-    def test_pdx_poa_error_flags(self):
+    def test_pdx_poa_only_error_does_not_flag(self):
+        # POA on the principal diagnosis does not move the DRG, so a POA-only
+        # mismatch needs no trainer decision (it still costs the PDx points).
         sub = IPSubmission(pdx_code="J18.9", pdx_poa="N",
                            sdx=[{"code": "E11.65", "poa": "Y"}, {"code": "I10", "poa": "Y"}],
                            pcs=[{"code": "0BHN3BZ"}])
-        assert grade_ip(self.AK, sub).drg_flag is True
+        res = grade_ip(self.AK, sub)
+        assert res.drg_flag is False
+        assert res.pdx_exact == 0
 
     def test_missing_ccmcc_secondary_flags(self):
         sub = IPSubmission(pdx_code="J18.9", pdx_poa="Y",

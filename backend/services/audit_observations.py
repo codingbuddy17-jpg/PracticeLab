@@ -206,7 +206,7 @@ def load_observations_bulk(db, chart_ids, keys) -> dict:
             FROM practice_results pr
             LEFT JOIN practice_chart_drafts d
               ON d.session_id = pr.session_id AND d.chart_id = pr.chart_id
-            WHERE pr.chart_id IN (%s) AND pr.total_score IS NOT NULL
+            WHERE pr.chart_id IN (%s) AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
         """ % placeholders), params).fetchall()
         for r in rows:
             grouped[r[0]].append(_submission(r[1:]))
@@ -233,7 +233,7 @@ def load_observations(db, chart_id: int, key,
         FROM practice_results pr
         LEFT JOIN practice_chart_drafts d
           ON d.session_id = pr.session_id AND d.chart_id = pr.chart_id
-        WHERE pr.chart_id = :c AND pr.total_score IS NOT NULL
+        WHERE pr.chart_id = :c AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
     """), {"c": chart_id}).fetchall()
 
     return observations_for_chart([_submission(r) for r in rows], key)

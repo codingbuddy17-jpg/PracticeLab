@@ -1201,6 +1201,7 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
   const [rubrics, setRubrics] = useState<Record<number, any>>({})
   const [scoring, setScoring] = useState<number | null>(null)
   const [drgSaving, setDrgSaving] = useState<number | null>(null)
+  const [drgChanging, setDrgChanging] = useState<number | null>(null)
   const [querySaving, setQuerySaving] = useState<number | null>(null)
   const [queryNotes, setQueryNotes] = useState<Record<number, string>>({})
 
@@ -1231,7 +1232,8 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
         drg_error: drgError,
         reviewed_by: 'Trainer',
       })
-      toast.success(drgError ? 'DRG marked as error — score set to 0' : 'DRG confirmed correct — full DRG score applied')
+      toast.success(drgError ? 'Recorded: DRG wrong — DRG earns 0 points' : 'Recorded: DRG correct — DRG earns its points')
+      setDrgChanging(null)
       onRefresh()
     } catch {
       toast.error('Failed to save DRG review')
@@ -1373,7 +1375,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
             }
 
             // IP / OP view
-            const noAK = c.total_score === null && c.pass_fail === null
+            // A flagged chart has no total until the DRG is decided, so a
+            // missing total alone no longer means "no answer key".
+            const noAK = c.total_score === null && c.pass_fail === null && !c.drg_flag
             const hasDRG = c.drg_flag && !noAK
             const drgDone = c.drg_reviewed
             const borderColor = noAK ? '#fed7aa' : hasDRG && !drgDone ? '#fca5a5' : '#e5e7eb'
@@ -1386,7 +1390,9 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
                   flagged={c.flagged}>
                   {noAK && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚠ No Answer Key</span>}
                   {hasDRG && !drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fee2e2', color: '#b91c1c' }}>⚑ DRG Review Needed</span>}
-                  {hasDRG && drgDone && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ DRG Reviewed{c.drg_override ? ` — ${c.drg_override}` : ''}</span>}
+                  {hasDRG && drgDone && (c.drg_override === 'Y'
+                    ? <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef2f2', color: '#b91c1c' }}>DRG wrong · decided</span>
+                    : <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>DRG correct · decided</span>)}
                   {c.query_flag && !c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#fef3c7', color: '#b45309' }}>⚑ Query Review Needed</span>}
                   {c.query_flag && c.query_reviewed && <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: '#ecfdf5', color: '#047857' }}>✓ Query Reviewed</span>}
                 </ReviewHeader>
@@ -1420,31 +1426,41 @@ function ReviewModal({ reviewData, onClose, onRefresh }: { reviewData: any; onCl
                     {hasDRG && (
                       <div style={{ marginTop: 10, padding: '10px 12px', background: drgDone ? '#f0fdf4' : '#fff1f2', borderRadius: 8, border: `1px solid ${drgDone ? '#bbf7d0' : '#fecaca'}` }}>
                         <div style={{ fontSize: 12, fontWeight: 700, color: drgDone ? '#059669' : '#dc2626', marginBottom: 6 }}>
-                          {drgDone ? '✓ DRG Reviewed' : '⚑ DRG Review Required'}
+                          {drgDone ? '✓ DRG decided' : '⚑ DRG review needed — score pending'}
                         </div>
                         <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 8 }}>
                           {drgDone
-                            ? `Reviewed by Trainer${c.drg_override ? ` — confirmed DRG/PDx: ${c.drg_override}` : ' — no override needed'}`
-                            : 'This chart has a DRG flag. Confirm the submitted code is acceptable or enter the correct DRG/PDx code below.'}
+                            ? (c.drg_override === 'Y'
+                                ? `DRG wrong — DRG earns 0 points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`
+                                : `DRG correct — DRG earns its points.${c.drg_reviewed_by ? ` Decided by ${c.drg_reviewed_by}.` : ''}`)
+                            : 'The coding differs from the key in a way that can move the DRG. The chart has no score, and is left out of averages, until you decide.'}
                         </div>
-                        {!drgDone && (
-                          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                            <div style={{ fontSize: 11, color: '#6b7280', marginRight: 4 }}>DRG Change?</div>
-                            <button
-                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
-                              disabled={drgSaving === c.chart_id}
-                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
-                            >
-                              Yes — DRG Error (0 pts)
-                            </button>
+                        {(!drgDone || drgChanging === c.chart_id) && (
+                          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginRight: 4 }}>Is the coder's DRG correct?</div>
                             <button
                               style={{ padding: '6px 18px', background: '#059669', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
                               disabled={drgSaving === c.chart_id}
                               onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, false)}
                             >
-                              No — DRG Correct (full pts)
+                              DRG correct
                             </button>
+                            <button
+                              style={{ padding: '6px 18px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: drgSaving === c.chart_id ? 'wait' : 'pointer', opacity: drgSaving === c.chart_id ? 0.7 : 1 }}
+                              disabled={drgSaving === c.chart_id}
+                              onClick={() => submitDrgReview(reviewData.session_id, c.chart_id, true)}
+                            >
+                              DRG wrong (0 pts)
+                            </button>
+                            {drgDone && (
+                              <button style={{ background: 'none', border: 'none', color: '#6b7280', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
+                                onClick={() => setDrgChanging(null)}>Cancel</button>
+                            )}
                           </div>
+                        )}
+                        {drgDone && drgChanging !== c.chart_id && (
+                          <button style={{ background: 'none', border: 'none', padding: 0, color: '#2563eb', fontSize: 12, cursor: 'pointer', textDecoration: 'underline' }}
+                            onClick={() => setDrgChanging(c.chart_id)}>Change decision</button>
                         )}
                       </div>
                     )}

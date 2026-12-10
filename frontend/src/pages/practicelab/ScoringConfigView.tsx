@@ -2,11 +2,12 @@ import { useState, useEffect } from 'react'
 import { Loader } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { getScoringConfigs, updateScoringConfig, getEMScoringConfig, updateEMScoringConfig } from '../../api'
+import { rescoreInpatientResults } from '../../api/practicelabApi'
 import { trainerName } from './shared'
 import styles from './styles'
 
 const ALL_DRG_TRIGGERS = [
-  { key: 'pdx_mismatch', label: 'PDx code or POA mismatch' },
+  { key: 'pdx_mismatch', label: 'PDx code mismatch (a POA-only difference does not move the DRG)' },
   { key: 'ccmcc_missing', label: 'CC/MCC SDx from AK missing from coder' },
   { key: 'pcs_undercoded', label: 'PCS under-coded (missed AK procedures)' },
   { key: 'pcs_overcoded', label: 'PCS over-coded (extra procedures)' },
@@ -118,6 +119,8 @@ export function ScoringConfigView() {
         pass_threshold: f.pass_threshold,
         drg_triggers: tab === 'IP' ? (f.drg_triggers || []) : [],
         overcoding_penalty: f.overcoding_penalty,
+        extra_code_points: tab === 'IP' ? (f.extra_code_points ?? 1) : undefined,
+        extra_code_cap: tab === 'IP' ? (f.extra_code_cap ?? 2) : undefined,
         weighted_enabled: f.weighted_enabled ?? true,
         dpo_enabled: f.dpo_enabled ?? true,
         dpo_pass_threshold: f.dpo_pass_threshold ?? 80,
@@ -141,8 +144,8 @@ export function ScoringConfigView() {
     <div style={styles.section}>
       <div style={styles.sectionTitle}>Scoring Configuration</div>
       <div style={styles.warnBox}>
-        ⚠ Changes apply to <strong>future batches only</strong>. In-progress and completed batches are not affected.
-        Requires master admin passphrase.
+        ⚠ Changes apply to charts <strong>graded from now on</strong>; scores already stored keep their values
+        {tab === 'IP' ? ' unless you re-score them at the foot of this page' : ''}. Requires master admin passphrase.
       </div>
 
       <div style={styles.chipRow}>
@@ -229,11 +232,11 @@ export function ScoringConfigView() {
         </div>
 
         <div style={styles.configSection}>
-          <div style={styles.configSectionTitle}>Overcoding Penalty</div>
+          <div style={styles.configSectionTitle}>Extra Codes</div>
           <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
             <input type="checkbox" checked={emForm.overcoding_penalty}
               onChange={e => updateEmField('overcoding_penalty', e.target.checked)} />
-            Penalize extra Dx or CPT codes submitted beyond the answer key count
+            Deduct for extra Dx or CPT codes beyond the answer key
           </label>
         </div>
 
@@ -290,11 +293,33 @@ export function ScoringConfigView() {
       </div>
 
       <div style={styles.configSection}>
-        <div style={styles.configSectionTitle}>Overcoding Penalty</div>
+        <div style={styles.configSectionTitle}>{tab === 'IP' ? 'Extra Codes' : 'Overcoding Penalty'}</div>
         <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
           <input type="checkbox" checked={f.overcoding_penalty} onChange={e => updateField(tab, 'overcoding_penalty', e.target.checked)} />
           Penalize extra codes submitted beyond the answer key count
         </label>
+        {tab === 'IP' && f.overcoding_penalty && (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 13 }}>
+              <span>Deduct</span>
+              <input type="number" min={0} max={20} step={0.5} style={{ ...styles.input, width: 70 }}
+                aria-label="Points per extra code"
+                value={f.extra_code_points ?? 1}
+                onChange={e => updateField(tab, 'extra_code_points', Math.max(0, parseFloat(e.target.value) || 0))} />
+              <span>point(s) per extra code, at most</span>
+              <input type="number" min={0} max={100} step={0.5} style={{ ...styles.input, width: 70 }}
+                aria-label="Most points one section can lose"
+                value={f.extra_code_cap ?? 2}
+                onChange={e => updateField(tab, 'extra_code_cap', Math.max(0, parseFloat(e.target.value) || 0))} />
+              <span>point(s) per section (SDx, PCS)</span>
+            </div>
+            <div style={{ ...styles.hint, marginTop: 6 }}>
+              {(f.extra_code_points ?? 1) === 0 || (f.extra_code_cap ?? 2) === 0
+                ? 'No deduction: extra codes are reported to the coder but cost nothing.'
+                : `Example: 3 extra SDx codes cost ${Math.min(f.extra_code_cap ?? 2, 3 * (f.extra_code_points ?? 1))} point(s). A section the key does not use (e.g. no PCS) still takes the deduction; its weight is shared across the sections that apply, DRG included.`}
+            </div>
+          </div>
+        )}
       </div>
 
       {tab === 'IP' && (
@@ -366,7 +391,93 @@ export function ScoringConfigView() {
           </div>
         )}
       </div>
+      {tab === 'IP' && <RescorePanel scope="IP" passphrase={passphrase} />}
       </>)}
+    </div>
+  )
+}
+
+/**
+ * Settings apply to work graded from now on. This brings results already
+ * stored onto the current inpatient rules — previewed first, written only on
+ * confirm, and closed batches only when asked for, because coders may have
+ * seen those scores.
+ */
+function RescorePanel({ passphrase, scope }: { passphrase: string; scope: 'IP' | 'EM' }) {
+  const [includeClosed, setIncludeClosed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [report, setReport] = useState<any>(null)
+
+  async function run(apply: boolean) {
+    if (apply && !passphrase) return toast.error('Enter master admin passphrase above')
+    setBusy(true)
+    try {
+      const send = rescoreInpatientResults
+      const r = await send({ include_closed: includeClosed, apply,
+        passphrase: apply ? passphrase : undefined, updated_by: trainerName() })
+      setReport(r)
+      if (apply) toast.success(`Re-scored: ${r.changed} of ${r.results} results changed`)
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Re-score failed')
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <div style={styles.configSection}>
+      <div style={styles.configSectionTitle}>
+        Re-score Existing {scope === 'IP' ? 'Inpatient' : 'E/M and ED Profee'} Results
+      </div>
+      <div style={{ ...styles.hint, marginBottom: 8 }}>
+        Saved settings apply to charts graded from now on. To put results already stored on the current
+        rules, preview the change, then apply it.{scope === 'IP' ? ' Trainer DRG decisions are kept.' : ''}
+      </div>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 10, cursor: 'pointer' }}>
+        <input type="checkbox" checked={includeClosed}
+          onChange={e => { setIncludeClosed(e.target.checked); setReport(null) }} />
+        Include closed batches (coders may already have seen those scores)
+      </label>
+      <div style={{ display: 'flex', gap: 10 }}>
+        <button style={styles.outlineBtn} disabled={busy} onClick={() => run(false)}>Preview</button>
+        <button style={report && !report.applied && report.results ? styles.primaryBtn : { ...styles.primaryBtn, opacity: 0.5 }}
+          disabled={busy || !report || report.applied || !report.results} onClick={() => run(true)}>
+          {busy ? 'Working…' : 'Apply'}
+        </button>
+      </div>
+      {report && (
+        <div style={{ marginTop: 12, fontSize: 13 }}>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>
+            {report.applied ? 'Applied' : 'Preview'}: {report.changed} of {report.results} results change
+            {scope === 'IP' && report.now_pending > 0 && ` · ${report.now_pending} wait for a DRG decision`}
+            {report.skipped_closed > 0 && ` · ${report.skipped_closed} in closed batches left as they are`}
+          </div>
+          {report.batches.length > 0 && (
+            <div style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 6 }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                <thead>
+                  <tr style={{ background: '#f9fafb', textAlign: 'left', position: 'sticky', top: 0 }}>
+                    <th style={{ padding: '6px 8px' }}>Batch</th>
+                    <th style={{ padding: '6px 8px' }}>Results</th>
+                    <th style={{ padding: '6px 8px' }}>Changed</th>
+                    {scope === 'IP' && <th style={{ padding: '6px 8px' }}>DRG pending</th>}
+                    <th style={{ padding: '6px 8px' }}>Average before → after</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {report.batches.map((b: any) => (
+                    <tr key={b.batch_id} style={{ borderTop: '1px solid #f3f4f6' }}>
+                      <td style={{ padding: '6px 8px' }}>{b.batch_name || `Batch ${b.batch_id}`}{b.closed ? ' (closed)' : ''}</td>
+                      <td style={{ padding: '6px 8px' }}>{b.results}</td>
+                      <td style={{ padding: '6px 8px' }}>{b.changed}</td>
+                      {scope === 'IP' && <td style={{ padding: '6px 8px' }}>{b.now_pending}</td>}
+                      <td style={{ padding: '6px 8px' }}>{b.avg_before ?? 'NA'} → {b.avg_after ?? 'NA'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

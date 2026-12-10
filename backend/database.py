@@ -275,6 +275,10 @@ def _run_migrations():
     _add_col("scoring_configs", "dpo_pass_threshold", "FLOAT NOT NULL DEFAULT 80.0", "REAL NOT NULL DEFAULT 80.0")
     _add_col("scoring_configs", "facility_level_weight", "INTEGER", "INTEGER")
     _add_col("scoring_configs", "profee_level_weight", "INTEGER", "INTEGER")
+    # Extra-code deduction for inpatient (points per extra code, cap per
+    # section). NULL means the defaults, 1 and 2.
+    _add_col("scoring_configs", "extra_code_points", "FLOAT", "REAL")
+    _add_col("scoring_configs", "extra_code_cap", "FLOAT", "REAL")
 
     # Seed default scoring configs (ON CONFLICT works on both PG and SQLite ≥3.24)
     _run("""INSERT INTO scoring_configs

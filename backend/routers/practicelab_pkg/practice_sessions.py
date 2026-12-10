@@ -20,7 +20,7 @@ from models import (
     GradingFeedback, ScoringConfig, Specialty, PassFail,
 )
 from services.grading_engine import (
-    grade_ip, grade_op, finalize_ip_score, cfg_from_db,
+    grade_ip, grade_op, cfg_from_db,
     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
     DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units,
 )
@@ -28,7 +28,7 @@ from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normal
 from services import session_claim, session_events
 from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
 from .em_grading import _is_em
-from .chart_grading import _grade_chart_for_sp
+from .chart_grading import _grade_chart_for_sp, drg_decision_for, apply_drg_decision
 
 router = APIRouter()
 
@@ -757,7 +757,8 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
                 "profee_level": entry.profee_level or "",
             }
             result_kwargs, feedback_items = _grade_chart_for_sp(
-                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
+                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
+                drg_decision=drg_decision_for(db, session_id, entry.chart_id))
             _upsert_practice_result(db, session_id, entry, specialty, graded=True,
                                     result_kwargs=result_kwargs, feedback_items=feedback_items,
                                     ak_rec=ak_rec)
@@ -856,7 +857,7 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
     row.total_score = r.get("weighted_score")
     row.pass_fail = pass_fail
     row.drg_flag = bool(r.get("drg_flag", False))
-    for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score",
+    for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score", "drg_score",
               "dpo_dx_accuracy", "dpo_poa_accuracy", "dpo_proc_accuracy",
               "dpo_overall_accuracy", "dpo_dx_correct", "dpo_dx_total",
               "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total"):
@@ -1006,7 +1007,8 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
                pr.drg_reviewed, pr.drg_override,
                pr.query_flag, pr.query_reviewed, pr.query_verdict,
                pr.query_trainer_note, pr.query_reviewed_by, pr.query_reviewed_at,
-               pcd.em_data, pcd.sdx, pcd.pcs, pcd.cpt, pcd.pdx_poa
+               pcd.em_data, pcd.sdx, pcd.pcs, pcd.cpt, pcd.pdx_poa,
+               pr.drg_reviewed_by
         FROM practice_results pr
         JOIN charts c ON c.id = pr.chart_id
         LEFT JOIN practice_chart_drafts pcd
@@ -1041,6 +1043,10 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
             "ed_rationale_tier": r[29], "ed_trainer_note": r[30],
             "drg_reviewed": bool(r[31]) if r[31] is not None else False,
             "drg_override": r[32],
+            # Pending: the triggers flagged the chart and no trainer has
+            # decided the DRG, so it has no score yet.
+            "drg_pending": bool(r[6]) and not r[31] and r[4] is None,
+            "drg_reviewed_by": r[44] if for_trainer else None,
             "query_flag": bool(r[33]) if r[33] is not None else False,
             "query_reviewed": bool(r[34]) if r[34] is not None else False,
             "query_verdict": r[35], "query_trainer_note": r[36],
@@ -1069,7 +1075,9 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
         res["pcs_submitted"] = pick(res["pcs_submitted"], r[41])
         res["cpt_submitted"] = pick(res["cpt_submitted"], r[42])
         res["pdx_poa_submitted"] = r[43] or ""
-        if k is not None and res["total_score"] is not None:
+        # Graded = a total exists, OR the chart is waiting on a DRG decision
+        # (it has no total until then, and still has its key).
+        if k is not None and (res["total_score"] is not None or res.get("drg_pending")):
             res["sdx_answer_key"] = pick(res["sdx_answer_key"], k.sdx)
             res["pcs_answer_key"] = pick(res["pcs_answer_key"], k.pcs)
             res["cpt_answer_key"] = pick(res["cpt_answer_key"], k.cpt)
@@ -1533,21 +1541,22 @@ def drg_review_practice_chart(
     payload: DRGReviewPayload, db: Session = Depends(get_db)
 ):
     """
-    Trainer marks DRG as error (Yes) or correct (No).
-    Yes → DRG component = 0, recalculate total.
-    No  → DRG component = full drg_weight, recalculate total.
-    Mirrors VBA: drgScore = IIf(drgError, 0, WT_DRG)
+    The trainer's answer to "Is the coder's DRG correct?".
+
+    drg_error=False -> DRG correct, it earns its weight; True -> DRG wrong, 0.
+    The chart is re-scored from its sections (chart_grading.apply_drg_decision),
+    the same path the Grading tab's DRG Review uses, so a repeat or a changed
+    decision lands on the same number rather than compounding.
     """
     from sqlalchemy import text
 
-    result = db.execute(text(
-        "SELECT total_score, pass_fail, specialty, "
-        "pdx_submitted, sdx_submitted, pcs_submitted, cpt_submitted, "
-        "pdx_answer_key, sdx_answer_key, pcs_answer_key, cpt_answer_key "
-        "FROM practice_results WHERE session_id=:s AND chart_id=:c"
+    exists = db.execute(text(
+        "SELECT drg_flag FROM practice_results WHERE session_id=:s AND chart_id=:c"
     ), {"s": session_id, "c": chart_id}).fetchone()
-    if not result:
+    if not exists:
         raise HTTPException(status_code=404, detail="Result not found")
+    if not exists[0]:
+        raise HTTPException(status_code=400, detail="This chart was not flagged for DRG review")
 
     _sess_batch = db.execute(text(
         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"
@@ -1555,54 +1564,9 @@ def drg_review_practice_chart(
     if _sess_batch:
         assert_batch_open(db, _sess_batch[0], "record a DRG decision")
 
-    specialty_str = result[2]
-    ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
-    ip_cfg = cfg_from_db(ip_cfg_row) if ip_cfg_row else DEFAULT_IP_CFG
-
-    # DRG score is either 0 (error) or the full drg_weight (correct).
-    drg_score = 0 if payload.drg_error else ip_cfg.drg_weight
-    existing_total = result[0] or 0
-
-    # The stored value is a PERCENTAGE of the non-DRG components only —
-    # _grade_chart_for_sp divides by (pdx + sdx + pcs), not by 100. Adding raw
-    # DRG points straight onto that percentage inflated the result: 50% + 40
-    # came out as 90 when the true weighted score is (30 + 40) = 70.
-    # Convert the percentage back to raw points before adding DRG.
-    non_drg_weight = ip_cfg.pdx_weight + ip_cfg.sdx_weight + ip_cfg.pcs_weight
-    non_drg_raw = existing_total / 100.0 * non_drg_weight
-    new_total = int(round(min(100.0, non_drg_raw + drg_score)))
-    new_pf = "PASS" if new_total >= ip_cfg.pass_threshold else "FAIL"
-
-    db.execute(text("""
-        UPDATE practice_results SET
-          drg_reviewed=TRUE, drg_reviewed_by=:rb,
-          drg_override=:override,
-          drg_reviewed_at=CURRENT_TIMESTAMP,
-          total_score=:tot, pass_fail=:pf
-        WHERE session_id=:s AND chart_id=:c
-    """), {
-        "rb": payload.reviewed_by,
-        "override": "Y" if payload.drg_error else "N",
-        "tot": new_total,
-        "pf": new_pf, "s": session_id, "c": chart_id,
-    })
-
-    if _sess_batch:
-        gr = (db.query(GradingResult)
-              .filter(GradingResult.batch_id == _sess_batch[0],
-                      GradingResult.coder_name == _sess_batch[1],
-                      GradingResult.chart_id == chart_id)
-              .first())
-        if gr:
-            gr.drg_reviewed = True
-            gr.drg_override = "Y" if payload.drg_error else "N"
-            gr.drg_reviewed_by = payload.reviewed_by
-            gr.drg_reviewed_at = datetime.utcnow()
-            gr.drg_score = drg_score
-            gr.total_score = new_total
-            gr.pass_fail = PassFail(new_pf)
+    out = apply_drg_decision(db, session_id, chart_id, payload.drg_error, payload.reviewed_by)
     db.commit()
-    return {"reviewed": True, "drg_error": payload.drg_error, "total_score": new_total, "pass_fail": new_pf}
+    return out
 
 
 # ── Trainer-facing: physician query review ───────────────────────────────────
@@ -1745,7 +1709,8 @@ def regrade_practice_session(session_id: int, db: Session = Depends(get_db)):
             result_kwargs, feedback_items = graded
         else:
             result_kwargs, feedback_items = _grade_chart_for_sp(
-                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
+                chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
+                drg_decision=drg_decision_for(db, session_id, chart_id))
         _upsert_practice_result(db, session_id, entry, specialty, graded=True,
                                 result_kwargs=result_kwargs, feedback_items=feedback_items,
                                 ak_rec=ak_rec)

@@ -1811,7 +1811,13 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
         <CheckCircle size={28} color="#059669" />
         <div>
           <div style={{ fontSize: 20, fontWeight: 800 }}>Practice Complete — {coderName}</div>
-          <div style={{ fontSize: 13, color: '#6b7280' }}>Average score: {avg.toFixed(1)}%</div>
+          <div style={{ fontSize: 13, color: '#6b7280' }}>
+            {/* A chart waiting on the trainer's DRG decision has no score yet;
+                averaging none of them is not 0%. */}
+            {results.some(r => r.total_score !== null)
+              ? `Average score: ${avg.toFixed(1)}%${results.some((r: any) => r.drg_pending) ? ' (charts awaiting DRG review not included)' : ''}`
+              : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
+          </div>
         </div>
         {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
       </div>
@@ -1821,6 +1827,12 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
           return (
             <div key={i} style={reviewCardStyle}>
               <ReviewHeader chartNumber={r.chart_number} score={r.total_score} passFail={r.pass_fail} flagged={r.flagged} />
+              {(r as any).drg_pending && (
+                <div style={{ fontSize: 12, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a',
+                              borderRadius: 6, padding: '6px 10px', margin: '6px 0' }}>
+                  Score pending: your trainer is reviewing the DRG on this chart.
+                </div>
+              )}
               <DpoStrip dpo={r.dpo} />
               {/* On an inpatient chart the notes box IS the physician query. */}
               <TypedNotes query={(r as any).query_flag ? (r as any).coder_notes : ''} notes={(r as any).query_flag ? '' : (r as any).coder_notes} />

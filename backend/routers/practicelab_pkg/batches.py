@@ -24,6 +24,15 @@ from .shared import MASTER_PASSPHRASE, _is_ip, _is_ed, _uses_dpo
 
 router = APIRouter()
 
+
+def _is_graded():
+    """A result the grader has dealt with: it has a score, or it is an
+    inpatient chart waiting on the trainer's DRG decision (no score until
+    then). Counting on the score alone reported a submitted, flagged chart as
+    not submitted, and blocked closing the batch for the wrong reason."""
+    from sqlalchemy import or_
+    return or_(GradingResult.total_score.isnot(None), GradingResult.drg_flag == True)  # noqa: E712
+
 OPEN_BATCH_SOFT_LIMIT = 3
 
 
@@ -374,7 +383,7 @@ def close_batch(batch_id: int, payload: BatchClose, db: Session = Depends(get_db
         (r.coder_name, r.chart_id)
         for r in db.query(GradingResult.coder_name, GradingResult.chart_id)
         .filter(GradingResult.batch_id == batch_id,
-                GradingResult.total_score.isnot(None)).all()
+                _is_graded()).all()
     }
     ungraded = sum(
         1 for a in db.query(BatchChart).filter(BatchChart.batch_id == batch_id).all()
@@ -646,7 +655,7 @@ def list_batches(
         graded_counts = dict(
             db.query(GradingResult.batch_id, func.count(GradingResult.id))
               .filter(GradingResult.batch_id.in_(ids),
-                      GradingResult.total_score.isnot(None))
+                      _is_graded())
               .group_by(GradingResult.batch_id)
               .all()
         )
@@ -721,7 +730,7 @@ def export_batch_list_xlsx(
         graded_counts = dict(
             db.query(GradingResult.batch_id, func.count(GradingResult.id))
               .filter(GradingResult.batch_id.in_(ids),
-                      GradingResult.total_score.isnot(None))
+                      _is_graded())
               .group_by(GradingResult.batch_id)
               .all()
         )
@@ -766,7 +775,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
         (r.coder_name, r.chart_id)
         for r in db.query(GradingResult.coder_name, GradingResult.chart_id)
         .filter(GradingResult.batch_id == batch_id,
-                GradingResult.total_score.isnot(None)).all()
+                _is_graded()).all()
     }
 
     # cycle_id -> {coder_name: token}. One query rather than one per cycle: a
@@ -828,7 +837,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
             FROM practice_results pr
             JOIN practice_sessions ps ON pr.session_id = ps.id
             JOIN charts c ON c.id = pr.chart_id
-            WHERE ps.batch_id = :b AND pr.total_score IS NOT NULL
+            WHERE ps.batch_id = :b AND (pr.total_score IS NOT NULL OR pr.drg_flag = TRUE)
         """), {"b": batch_id}).fetchall()
         direct_graded_count = len(graded_rows)
         for gr in graded_rows:

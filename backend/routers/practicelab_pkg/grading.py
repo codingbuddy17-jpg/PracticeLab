@@ -53,11 +53,26 @@ def coder_verdict(charts_passed: int, charts_scored: int) -> str:
 
 @router.get("/batches/{batch_id}/drg-review")
 def get_drg_review(batch_id: int, db: Session = Depends(get_db)):
+    from models import AnswerKey
+    from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, ip_effective_weights
     results = (db.query(GradingResult)
                .filter(GradingResult.batch_id == batch_id,
                        GradingResult.drg_flag == True,
                        GradingResult.drg_reviewed == False)
                .join(Chart).all())
+    ip_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+    ip_cfg = cfg_from_db(ip_row) if ip_row else DEFAULT_IP_CFG
+    keys = {k.chart_id: k for k in db.query(AnswerKey).filter(
+        AnswerKey.chart_id.in_({r.chart_id for r in results} or {0})).all()}
+
+    def _drg_points(chart_id):
+        # What the DRG is worth on THIS chart: more than the configured weight
+        # when the key has no secondaries or no procedures.
+        k = keys.get(chart_id)
+        has = lambda rows: any((x or {}).get("code") for x in (rows or []))
+        eff = ip_effective_weights(ip_cfg, has(k.sdx) if k else True, has(k.pcs) if k else True)
+        return int(round(eff["drg"]))
+
     return [
         {
             "result_id": r.id,
@@ -68,6 +83,7 @@ def get_drg_review(batch_id: int, db: Session = Depends(get_db)):
             "sdx_score": r.sdx_score,
             "pcs_score": r.pcs_score,
             "drg_flag": r.drg_flag,
+            "drg_points": _drg_points(r.chart_id),
             "feedback": [
                 {"section": f.section.value, "issue_type": f.issue_type.value,
                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
@@ -85,58 +101,47 @@ class DRGDecision(BaseModel):
 
 @router.post("/results/{result_id}/drg-decision")
 def submit_drg_decision(result_id: int, payload: DRGDecision, db: Session = Depends(get_db)):
+    """
+    The trainer's answer to "Is the coder's DRG correct?" from the DRG Review tab.
+
+    Same path as the batch screen's review card (apply_drg_decision), so the two
+    cannot disagree. A decision can be changed while the batch is open; each
+    one is logged.
+    """
+    from .chart_grading import apply_drg_decision
     gr = db.query(GradingResult).filter(GradingResult.id == result_id).first()
     if not gr:
         raise HTTPException(status_code=404, detail="Result not found")
     if not gr.drg_flag:
         raise HTTPException(status_code=400, detail="This result is not a DRG-flagged case — decision not permitted")
-    if gr.drg_reviewed:
-        raise HTTPException(status_code=409, detail="DRG decision already recorded for this result — cannot overwrite")
     batch = db.query(Batch).filter(Batch.id == gr.batch_id).first()
     if batch and batch.status == BatchStatus.CLOSED:
         raise HTTPException(status_code=409, detail="Cannot modify results — batch is closed")
 
-    gr.drg_override = "Y" if payload.drg_error else "N"
-    gr.drg_reviewed = True
-    gr.drg_reviewed_by = payload.reviewer
-    gr.drg_reviewed_at = datetime.utcnow()
-
-    ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
-    drg_weight = (ip_cfg_row.drg_weight or 40) if ip_cfg_row else 40
-    pass_threshold = (ip_cfg_row.pass_threshold or 80) if ip_cfg_row else 80
-    total, pass_fail, drg_score = finalize_ip_score(
-        gr.pdx_score, gr.sdx_score, gr.pcs_score or 0, payload.drg_error,
-        drg_weight=drg_weight, pass_threshold=pass_threshold,
-    )
-    gr.drg_score = drg_score
-    gr.total_score = total
-    gr.pass_fail = pass_fail
-
-    # Coder-facing released results read practice_results, while trainer
-    # reports read grading_results. Keep them in lockstep so a DRG decision
-    # cannot show one score to the coder and a different score in reports.
-    db.execute(text("""
-        UPDATE practice_results
-        SET drg_reviewed=TRUE,
-            drg_override=:override,
-            drg_reviewed_by=:reviewer,
-            drg_reviewed_at=CURRENT_TIMESTAMP,
-            total_score=:total,
-            pass_fail=:pass_fail
-        WHERE chart_id=:chart_id
-          AND session_id IN (
-            SELECT id FROM practice_sessions
-            WHERE batch_id=:batch_id AND coder_name=:coder_name
-          )
-    """), {
-        "override": gr.drg_override,
-        "reviewer": payload.reviewer,
-        "total": total,
-        "pass_fail": pass_fail,
-        "chart_id": gr.chart_id,
-        "batch_id": gr.batch_id,
-        "coder_name": gr.coder_name,
-    })
+    sess = db.execute(text(
+        "SELECT ps.id FROM practice_sessions ps JOIN practice_results pr ON pr.session_id = ps.id "
+        "WHERE ps.batch_id=:b AND ps.coder_name=:n AND pr.chart_id=:c ORDER BY ps.id DESC LIMIT 1"
+    ), {"b": gr.batch_id, "n": gr.coder_name, "c": gr.chart_id}).fetchone()
+    if sess:
+        out = apply_drg_decision(db, sess[0], gr.chart_id, payload.drg_error, payload.reviewer)
+        total, pass_fail = out["total_score"], out["pass_fail"]
+    else:
+        # A result with no practice session behind it (historical import):
+        # its section points are already on the 100-point scale.
+        gr.drg_override = "Y" if payload.drg_error else "N"
+        gr.drg_reviewed = True
+        gr.drg_reviewed_by = payload.reviewer
+        gr.drg_reviewed_at = datetime.utcnow()
+        ip_cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == "IP").first()
+        drg_weight = (ip_cfg_row.drg_weight or 40) if ip_cfg_row else 40
+        pass_threshold = (ip_cfg_row.pass_threshold or 80) if ip_cfg_row else 80
+        total, pass_fail, drg_score = finalize_ip_score(
+            gr.pdx_score or 0, gr.sdx_score or 0, gr.pcs_score or 0, payload.drg_error,
+            drg_weight=drg_weight, pass_threshold=pass_threshold,
+        )
+        gr.drg_score = drg_score
+        gr.total_score = total
+        gr.pass_fail = PassFail(pass_fail)
     db.commit()
 
     pending = (db.query(GradingResult)
@@ -144,7 +149,6 @@ def submit_drg_decision(result_id: int, payload: DRGDecision, db: Session = Depe
                        GradingResult.drg_flag == True,
                        GradingResult.drg_reviewed == False)
                .count())
-    db.commit()
     return {"result_id": result_id, "total_score": total, "pass_fail": pass_fail, "pending_drg": pending}
 
 

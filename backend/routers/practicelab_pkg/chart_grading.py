@@ -8,7 +8,7 @@ practice_sessions.py depends on it for every submit and re-grade.
 from dataclasses import replace
 
 from services.grading_engine import (
-    grade_ip, grade_op,
+    grade_ip, grade_op, finalize_ip,
     compute_dpo_ip, compute_dpo_op,
     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
 )
@@ -42,8 +42,14 @@ def _dpo_fields(dpo, include_poa: bool):
     }
 
 
-def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, db=None):
-    """Grade a single chart submission, return (result_kwargs, feedback_items)."""
+def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, db=None,
+                        drg_decision=None):
+    """Grade a single chart submission, return (result_kwargs, feedback_items).
+
+    drg_decision ("correct" / "wrong" / None) is the trainer's recorded DRG
+    call for this chart, applied every time the chart is graded so a re-grade
+    can never drop it. Ignored outside inpatient.
+    """
     is_ip = chart.specialty in IP_SPECIALTIES
     feedback_items = []
 
@@ -106,10 +112,11 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, 
             pcs=sub_data.get("pcs", []),
         )
         res = grade_ip(ak, s, ip_cfg)
-        score = res.pdx_score + res.sdx_score + (res.pcs_score or 0)
-        total_possible = ip_cfg.pdx_weight + ip_cfg.sdx_weight + ip_cfg.pcs_weight
-        pct = round(score / total_possible * 100) if total_possible else 0
-        passed = pct >= ip_cfg.pass_threshold
+        # One scale, out of 100, DRG included. Before this the stored score
+        # left DRG out and stretched the codes to 100, while a reviewed chart
+        # stored codes + DRG — two scales side by side, which ranked a coder
+        # whose DRG was judged wrong above one whose DRG was right.
+        fin = finalize_ip(res, drg_decision, ip_cfg.pass_threshold)
         for fb in res.feedback:
             # `detail` carries what the codes alone cannot say: which POA
             # values differed, and how many extra codes were submitted. It was
@@ -120,11 +127,16 @@ def _grade_chart_for_sp(chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg=None, 
                                    "ak_code": fb.ak_code, "coder_code": fb.coder_code,
                                    "detail": fb.detail})
         result = {
-            "weighted_score": pct,
-            "pass_fail": "PASS" if passed else "FAIL",
+            "weighted_score": fin["total_score"],      # None while DRG is pending
+            "pass_fail": fin["pass_fail"],
             "drg_flag": bool(res.drg_flag),
-            "pdx_score": res.pdx_score, "sdx_score": res.sdx_score,
-            "pcs_score": res.pcs_score, "cpt_score": None,
+            "drg_pending": fin["drg_pending"],
+            "drg_score": fin["drg_score"],
+            "drg_weight": fin["drg_weight"],
+            "pdx_score": fin["pdx_score"], "sdx_score": fin["sdx_score"],
+            "pcs_score": fin["pcs_score"], "cpt_score": None,
+            "sdx_applies": fin["sdx_applies"], "pcs_applies": fin["pcs_applies"],
+            "sdx_deduction": fin["sdx_deduction"], "pcs_deduction": fin["pcs_deduction"],
         }
         # Gated for the same reason the OP branch below is. Every specialty that
         # reaches here is currently a DPO specialty, so this changes nothing
@@ -245,10 +257,8 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
     Writes through practice_results, which mirrors into grading_results, so
     analytics and both PDF reports pick the new numbers up with no extra work.
     """
-    import json
     from sqlalchemy import text
-    from models import Chart, AnswerKey, Batch, BatchStatus, GradingResult
-    from .practice_sessions import _upsert_practice_result
+    from models import Chart, AnswerKey, Batch, BatchStatus
 
     chart = db.query(Chart).filter(Chart.id == chart_id).first()
     if not chart:
@@ -276,56 +286,8 @@ def regrade_chart_everywhere(db, chart_id: int, ip_cfg, op_cfg, edsp_cfg=None,
         if batch and batch.status == BatchStatus.CLOSED and not include_closed:
             skipped += 1
             continue
-
-        draft = db.execute(text("""
-            SELECT pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
-                   facility_level, profee_level
-            FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
-        """), {"s": session_id, "c": chart_id}).fetchone()
-        if not draft:
-            continue
-
-        def _j(v):
-            return json.loads(v) if isinstance(v, str) else (v or [])
-
-        class _Entry:
-            pass
-        entry = _Entry()
-        entry.chart_id = chart_id
-        entry.pdx_code, entry.pdx_poa = draft[0], draft[1]
-        entry.sdx, entry.pcs, entry.cpt = _j(draft[2]), _j(draft[3]), _j(draft[4])
-        entry.flagged, entry.coder_notes = draft[5], draft[6]
-        entry.facility_level, entry.profee_level = draft[7], draft[8]
-
-        # Snapshot the trainer's decisions before the automatic pass overwrites them
-        gr = (db.query(GradingResult)
-              .filter(GradingResult.batch_id == batch_id,
-                      GradingResult.coder_name == coder_name,
-                      GradingResult.chart_id == chart_id).first())
-        keep = None
-        if gr and gr.drg_reviewed:
-            keep = (gr.drg_reviewed, gr.drg_override, gr.drg_reviewed_by, gr.drg_reviewed_at)
-
-        sub_data = {
-            "pdx_code": entry.pdx_code or "", "pdx_poa": entry.pdx_poa or "",
-            "sdx": entry.sdx, "pcs": entry.pcs, "cpt": entry.cpt,
-            "facility_level": entry.facility_level or "",
-            "profee_level": entry.profee_level or "",
-        }
-        result_kwargs, feedback_items = _grade_chart_for_sp(
-            chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db)
-        _upsert_practice_result(db, session_id, entry, chart.specialty, graded=True,
-                                result_kwargs=result_kwargs, feedback_items=feedback_items,
-                                ak_rec=ak_rec)
-
-        if keep:
-            gr2 = (db.query(GradingResult)
-                   .filter(GradingResult.batch_id == batch_id,
-                           GradingResult.coder_name == coder_name,
-                           GradingResult.chart_id == chart_id).first())
-            if gr2:
-                gr2.drg_reviewed, gr2.drg_override, gr2.drg_reviewed_by, gr2.drg_reviewed_at = keep
-        regraded += 1
+        if regrade_practice_chart(db, session_id, chart, ak_rec, ip_cfg, op_cfg, edsp_cfg) is not None:
+            regraded += 1
 
     db.commit()
     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
@@ -395,3 +357,255 @@ def _regrade_em_chart(db, chart_id: int, include_closed: bool) -> dict:
 
     db.commit()
     return {"regraded": regraded, "skipped_closed": skipped, "sessions": len(rows)}
+
+
+# ── One chart, one session ───────────────────────────────────────────────────
+
+def drg_decision_for(db, session_id: int, chart_id: int):
+    """The trainer's recorded DRG call for this chart: "correct", "wrong" or None."""
+    from sqlalchemy import text
+    row = db.execute(text(
+        "SELECT drg_reviewed, drg_override FROM practice_results "
+        "WHERE session_id=:s AND chart_id=:c"
+    ), {"s": session_id, "c": chart_id}).fetchone()
+    if not row or not row[0]:
+        return None
+    return {"Y": "wrong", "N": "correct"}.get((row[1] or "").strip().upper())
+
+
+def regrade_practice_chart(db, session_id: int, chart, ak_rec, ip_cfg, op_cfg, edsp_cfg=None):
+    """
+    Grade one submitted chart again from the coder's saved codes.
+
+    The one place a stored result is recomputed — a key edit, a DRG decision
+    and the one-time re-grade all come through here — so the trainer's DRG
+    decision is applied every time rather than restored afterwards. Returns
+    the result dict, or None when nothing was saved for this chart.
+    """
+    import json
+    from sqlalchemy import text
+    from .practice_sessions import _upsert_practice_result
+
+    draft = db.execute(text("""
+        SELECT pdx_code, pdx_poa, sdx, pcs, cpt, flagged, coder_notes,
+               facility_level, profee_level, query_flag
+        FROM practice_chart_drafts WHERE session_id=:s AND chart_id=:c
+    """), {"s": session_id, "c": chart.id}).fetchone()
+    if not draft:
+        return None
+
+    def _j(v):
+        return json.loads(v) if isinstance(v, str) else (v or [])
+
+    class _Entry:
+        pass
+    entry = _Entry()
+    entry.chart_id = chart.id
+    entry.pdx_code, entry.pdx_poa = draft[0], draft[1]
+    entry.sdx, entry.pcs, entry.cpt = _j(draft[2]), _j(draft[3]), _j(draft[4])
+    entry.flagged, entry.coder_notes = draft[5], draft[6]
+    entry.facility_level, entry.profee_level = draft[7], draft[8]
+    # _upsert_practice_result writes query_flag. Leaving it off this entry
+    # made every IP/OP/ED key edit with graded work behind it raise
+    # AttributeError, so the edit was refused and nothing was re-graded.
+    entry.query_flag = bool(draft[9])
+
+    sub_data = {
+        "pdx_code": entry.pdx_code or "", "pdx_poa": entry.pdx_poa or "",
+        "sdx": entry.sdx, "pcs": entry.pcs, "cpt": entry.cpt,
+        "facility_level": entry.facility_level or "",
+        "profee_level": entry.profee_level or "",
+    }
+    result_kwargs, feedback_items = _grade_chart_for_sp(
+        chart, ak_rec, sub_data, ip_cfg, op_cfg, edsp_cfg, db=db,
+        drg_decision=drg_decision_for(db, session_id, chart.id))
+    _upsert_practice_result(db, session_id, entry, chart.specialty, graded=True,
+                            result_kwargs=result_kwargs, feedback_items=feedback_items,
+                            ak_rec=ak_rec)
+    return result_kwargs
+
+
+def apply_drg_decision(db, session_id: int, chart_id: int, drg_error: bool, reviewer: str) -> dict:
+    """
+    Record the trainer's DRG call and re-score the chart from its sections.
+
+    Both DRG review screens come here, so they cannot disagree. Changing a
+    decision is allowed and logged: re-grading from the sections makes a repeat
+    harmless, where the old path adjusted the stored total each time and a
+    second click compounded (67 -> 80 -> 88).
+    """
+    from datetime import datetime
+    from sqlalchemy import text
+    from models import Chart, AnswerKey, GradingResult, ScoringConfig
+    from services.grading_engine import (
+        cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
+    from services import session_events
+
+    reviewer = (reviewer or "").strip() or "Trainer"
+    sess = db.execute(text(
+        "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"
+    ), {"s": session_id}).fetchone()
+    before = drg_decision_for(db, session_id, chart_id)
+    override = "Y" if drg_error else "N"
+    db.execute(text("""
+        UPDATE practice_results SET drg_reviewed=TRUE, drg_override=:o,
+               drg_reviewed_by=:rb, drg_reviewed_at=CURRENT_TIMESTAMP
+        WHERE session_id=:s AND chart_id=:c
+    """), {"o": override, "rb": reviewer, "s": session_id, "c": chart_id})
+    gr = None
+    if sess:
+        gr = (db.query(GradingResult)
+              .filter(GradingResult.batch_id == sess[0],
+                      GradingResult.coder_name == sess[1],
+                      GradingResult.chart_id == chart_id).first())
+        if gr:
+            gr.drg_reviewed = True
+            gr.drg_override = override
+            gr.drg_reviewed_by = reviewer
+            gr.drg_reviewed_at = datetime.utcnow()
+
+    def _cfg(kind, default):
+        row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
+        return cfg_from_db(row) if row else default
+
+    chart = db.query(Chart).filter(Chart.id == chart_id).first()
+    ak_rec = db.query(AnswerKey).filter(AnswerKey.chart_id == chart_id).first()
+    res = None
+    if chart and ak_rec:
+        res = regrade_practice_chart(db, session_id, chart, ak_rec,
+                                     _cfg("IP", DEFAULT_IP_CFG), _cfg("OP", DEFAULT_OP_CFG),
+                                     _cfg("EDSP", DEFAULT_EDSP_CFG))
+
+    if res is None and gr is not None:
+        # Nothing saved to re-grade from (a result that predates in-browser
+        # practice): its section points are already on the 100-point scale,
+        # so DRG is added to them as it always was.
+        from services.grading_engine import finalize_ip_score
+        from models import PassFail
+        ip_cfg = _cfg("IP", DEFAULT_IP_CFG)
+        total, pf, drg_score = finalize_ip_score(
+            gr.pdx_score or 0, gr.sdx_score or 0, gr.pcs_score or 0, drg_error,
+            drg_weight=ip_cfg.drg_weight, pass_threshold=ip_cfg.pass_threshold)
+        gr.total_score, gr.pass_fail, gr.drg_score = total, PassFail(pf), drg_score
+        db.execute(text("UPDATE practice_results SET total_score=:t, pass_fail=:p "
+                        "WHERE session_id=:s AND chart_id=:c"),
+                   {"t": total, "p": pf, "s": session_id, "c": chart_id})
+
+    after = "wrong" if drg_error else "correct"
+    if sess and sess[0] is not None:
+        num = chart.chart_number if chart else chart_id
+        detail = (f"Chart {num}: DRG {after}" if before is None
+                  else f"Chart {num}: DRG changed from {before} to {after}")
+        session_events.record(db, "practicelab", sess[0], "drg_decision",
+                              actor=reviewer, session_id=session_id,
+                              person=sess[1], details=detail)
+    db.flush()
+    total = res.get("weighted_score") if res else (gr.total_score if gr else None)
+    pf = res.get("pass_fail") if res else (
+        getattr(gr.pass_fail, "value", gr.pass_fail) if gr else None)
+    return {"reviewed": True, "drg_error": drg_error, "changed": before is not None and before != after,
+            "total_score": total, "pass_fail": pf}
+
+
+def regrade_all_ip(db, include_closed: bool = False, apply: bool = False) -> dict:
+    """
+    Re-score every submitted inpatient result on the current scoring rules.
+
+    Run once after the one-scale change, and again whenever the inpatient
+    scoring settings change and old results should follow. Closed batches are
+    left alone unless include_closed. With apply=False nothing is written:
+    the same work runs and is rolled back, so the preview and the real run
+    cannot disagree.
+
+    Summarised per batch, not per person — a batch of hundreds would otherwise
+    return hundreds of rows to a screen that only needs the totals.
+    """
+    from sqlalchemy import text
+    from models import Chart, AnswerKey, Batch, BatchStatus, ScoringConfig
+    from services.grading_engine import (
+        cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG)
+
+    def _cfg(kind, default):
+        row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
+        return cfg_from_db(row) if row else default
+    ip_cfg = _cfg("IP", DEFAULT_IP_CFG)
+    op_cfg, edsp_cfg = _cfg("OP", DEFAULT_OP_CFG), _cfg("EDSP", DEFAULT_EDSP_CFG)
+
+    # practice_results.specialty holds the enum VALUE ("IP-DRG"); charts hold
+    # the enum NAME, so a raw comparison against charts matches nothing.
+    ip_values = sorted(s.value for s in IP_SPECIALTIES)
+    params = {f"sp{i}": v for i, v in enumerate(ip_values)}
+    rows = db.execute(text(
+        "SELECT pr.session_id, pr.chart_id, pr.total_score, ps.batch_id "
+        "FROM practice_results pr JOIN practice_sessions ps ON ps.id = pr.session_id "
+        "WHERE ps.status = 'submitted' AND pr.specialty IN ("
+        + ", ".join(f":{k}" for k in params) + ")"
+    ), params).fetchall()
+
+    batch_ids = {r[3] for r in rows if r[3] is not None}
+    batches = {b.id: b for b in db.query(Batch).filter(Batch.id.in_(batch_ids or {0})).all()}
+    chart_ids = {r[1] for r in rows}
+    charts = {c.id: c for c in db.query(Chart).filter(Chart.id.in_(chart_ids or {0})).all()}
+    keys = {k.chart_id: k for k in db.query(AnswerKey).filter(AnswerKey.chart_id.in_(chart_ids or {0})).all()}
+
+    per_batch: dict = {}
+    skipped_closed = 0
+    for session_id, chart_id, before, batch_id in rows:
+        b = batches.get(batch_id)
+        closed = bool(b and b.status == BatchStatus.CLOSED)
+        if closed and not include_closed:
+            skipped_closed += 1
+            continue
+        chart, key = charts.get(chart_id), keys.get(chart_id)
+        if not chart or not key:
+            continue
+        res = regrade_practice_chart(db, session_id, chart, key, ip_cfg, op_cfg, edsp_cfg)
+        if res is None:
+            continue
+        _tally(per_batch, batch_id, b, closed, before, res.get("weighted_score"))
+
+    return _rescore_report(db, per_batch, include_closed, apply, skipped_closed)
+
+
+def _tally(per_batch: dict, batch_id, b, closed: bool, before, after) -> None:
+    d = per_batch.setdefault(batch_id, {
+        "batch_id": batch_id, "batch_name": b.name if b else None, "closed": closed,
+        "results": 0, "changed": 0, "now_pending": 0,
+        "_before": [], "_after": []})
+    d["results"] += 1
+    if after != before:
+        d["changed"] += 1
+    if after is None:
+        d["now_pending"] += 1
+    if before is not None:
+        d["_before"].append(before)
+    if after is not None:
+        d["_after"].append(after)
+
+
+def _rescore_report(db, per_batch: dict, include_closed: bool, apply: bool,
+                    skipped_closed: int) -> dict:
+    """Per-batch summary of a rules re-score; commits only when applying."""
+    def _avg(xs):
+        return round(sum(xs) / len(xs), 1) if xs else None
+
+    out = []
+    for d in per_batch.values():
+        d["avg_before"] = _avg(d.pop("_before"))
+        d["avg_after"] = _avg(d.pop("_after"))
+        out.append(d)
+    out.sort(key=lambda d: (d["batch_name"] or ""))
+
+    if apply:
+        db.commit()
+    else:
+        db.rollback()
+    return {
+        "applied": apply,
+        "include_closed": include_closed,
+        "results": sum(d["results"] for d in out),
+        "changed": sum(d["changed"] for d in out),
+        "now_pending": sum(d["now_pending"] for d in out),
+        "skipped_closed": skipped_closed,
+        "batches": out,
+    }

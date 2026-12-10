@@ -364,7 +364,8 @@ class TestEdgeCases:
         ak = IPAnswerKey(pdx_code="J18.9", pdx_poa="Y", sdx=[], pcs=[])
         sub = IPSubmission(pdx_code=" J18.9 ", pdx_poa="Y", sdx=[], pcs=[])
         result = grade_ip(ak, sub)
-        assert result.pdx_score == IPScoringCfg().pdx_weight
+        # Only PDx and DRG apply on this key, so PDx carries 20/60 of 100.
+        assert result.pdx_exact == pytest.approx(100 * 20 / 60)
 
     def test_grade_ip_does_not_raise_on_empty_ak(self):
         ak = IPAnswerKey(pdx_code="", pdx_poa="", sdx=[], pcs=[])

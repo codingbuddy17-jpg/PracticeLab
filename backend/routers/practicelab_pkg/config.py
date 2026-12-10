@@ -59,6 +59,10 @@ def parse_coder_list_upload(file: UploadFile = File(...)):
 
 # ── Scoring config ────────────────────────────────────────────────────────────
 
+def _or(value, default):
+    return default if value is None else value
+
+
 def _get_or_default(db: Session, specialty_type: str):
     return db.query(ScoringConfig).filter(ScoringConfig.specialty_type == specialty_type).first()
 
@@ -99,6 +103,10 @@ def get_scoring_configs(db: Session = Depends(get_db)):
             "pass_threshold": row.pass_threshold,
             "drg_triggers": getattr(row, "drg_triggers", None) or [],
             "overcoding_penalty": row.overcoding_penalty,
+            "extra_code_points": _or(getattr(row, "extra_code_points", None),
+                                     DEFAULT_IP_CFG.extra_code_points) if stype == "IP" else None,
+            "extra_code_cap": _or(getattr(row, "extra_code_cap", None),
+                                  DEFAULT_IP_CFG.extra_code_cap) if stype == "IP" else None,
             "weighted_enabled": getattr(row, "weighted_enabled", True),
             "dpo_enabled": bool(getattr(row, "dpo_enabled", True)),
             "dpo_pass_threshold": getattr(row, "dpo_pass_threshold", 80.0),
@@ -122,6 +130,10 @@ class ScoringConfigUpdate(BaseModel):
     pass_threshold: int
     drg_triggers: list[str] = []
     overcoding_penalty: bool = True
+    # Inpatient: points off per extra code, and the most one section can lose.
+    # Omitted = keep what is stored. 0 = no deduction.
+    extra_code_points: Optional[float] = None
+    extra_code_cap: Optional[float] = None
     weighted_enabled: bool = True
     dpo_enabled: bool = True
     dpo_pass_threshold: float = 80.0
@@ -165,6 +177,15 @@ def update_scoring_config(payload: ScoringConfigUpdate, db: Session = Depends(ge
     row.pass_threshold = payload.pass_threshold
     row.drg_triggers = payload.drg_triggers
     row.overcoding_penalty = payload.overcoding_penalty
+    if stype == "IP":
+        for name, top in (("extra_code_points", 20), ("extra_code_cap", 100)):
+            v = getattr(payload, name)
+            if v is None:
+                continue
+            if v < 0 or v > top:
+                raise HTTPException(status_code=400,
+                                    detail=f"{name.replace('_', ' ')} must be between 0 and {top}")
+            setattr(row, name, float(v))
     if not payload.weighted_enabled and not payload.dpo_enabled:
         raise HTTPException(status_code=400, detail="At least one scoring method must be enabled")
     row.weighted_enabled = payload.weighted_enabled
@@ -173,6 +194,39 @@ def update_scoring_config(payload: ScoringConfigUpdate, db: Session = Depends(ge
     row.updated_by = payload.updated_by
     db.commit()
     return {"message": f"{stype} scoring config updated"}
+
+
+class IPRescorePayload(BaseModel):
+    include_closed: bool = False
+    apply: bool = False
+    passphrase: str = ""
+    updated_by: str = ""
+
+
+@router.post("/config/scoring/rescore-ip")
+def rescore_inpatient_results(payload: IPRescorePayload, db: Session = Depends(get_db)):
+    """
+    Preview (apply=false) or apply the current inpatient scoring rules to
+    results already stored. Applying moves scores people may have seen, so it
+    takes the passphrase; the preview does not, and writes nothing.
+    """
+    from .chart_grading import regrade_all_ip
+    if payload.apply and payload.passphrase != MASTER_PASSPHRASE:
+        raise HTTPException(status_code=403, detail="Invalid passphrase")
+    report = regrade_all_ip(db, include_closed=payload.include_closed, apply=payload.apply)
+    if payload.apply:
+        # Logged on each batch it touched, where that batch's access
+        # activity list shows it beside every other trainer action.
+        from services import session_events
+        for b in report["batches"]:
+            if b["changed"]:
+                session_events.record(
+                    db, "practicelab", b["batch_id"], "rescore",
+                    actor=payload.updated_by or "Trainer",
+                    details=f"Re-scored on current inpatient rules: {b['changed']} of "
+                            f"{b['results']} results changed (average {b['avg_before']} -> {b['avg_after']})")
+        db.commit()
+    return report
 
 
 # ── Answer keys ───────────────────────────────────────────────────────────────
