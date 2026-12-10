@@ -347,6 +347,12 @@ export async function reissueAssessmentSession(sessionId: number, reissuedBy: st
   return data as { session_id: number; old_token: string; token: string }
 }
 
+/** Reopen an expired, never-started paper for 8 hours: same ID, same paper. */
+export async function reactivateAssessmentSession(sessionId: number, reactivatedBy: string) {
+  const { data } = await api.post(`/assessment/sessions/${sessionId}/reactivate`, { reactivated_by: reactivatedBy })
+  return data as { session_id: number; status: string; expires_at: string }
+}
+
 export async function getSessionInfo(token: string) {
   const { data } = await api.get(`/assessment/take/${token}`)
   return data

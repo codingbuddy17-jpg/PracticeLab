@@ -363,6 +363,46 @@ def reissue_session(session_id: int, payload: ReissueSession, db: Session = Depe
     return {"session_id": session_id, "old_token": old, "token": s.session_token}
 
 
+class ReactivateSession(BaseModel):
+    reactivated_by: str = ""
+
+
+@router.post("/sessions/{session_id}/reactivate")
+def reactivate_session(session_id: int, payload: ReactivateSession, db: Session = Depends(get_db)):
+    """
+    Give an unused, expired paper a fresh start window: the same Assessment ID
+    and the same paper open again for SESSION_EXPIRY_HOURS from now (user,
+    2026-12 — someone back from leave, without generating a new assessment).
+
+    Only a paper nobody has started: a started or submitted paper is never
+    reopened here, so this cannot become a quiet retake. Logged with the
+    trainer's name; no passphrase, as release, reissue and add-late.
+    """
+    s = db.query(AssessmentSession).filter(AssessmentSession.id == session_id).first()
+    if not s:
+        raise HTTPException(status_code=404, detail="Assessment session not found")
+    now = datetime.now(timezone.utc)
+    lapsed = s.status == "expired" or (
+        s.status == "pending" and s.expires_at is not None and now > as_utc(s.expires_at))
+    started = s.started_at is not None or db.query(AssessmentResponse.id).filter(
+        AssessmentResponse.session_id == s.id).first() is not None
+    if started or s.status not in ("pending", "expired"):
+        raise HTTPException(status_code=409,
+                            detail="This paper has been started, so it cannot be reactivated.")
+    if not lapsed:
+        raise HTTPException(status_code=409, detail="This Assessment ID has not expired.")
+    s.status = "pending"
+    s.expires_at = now + timedelta(hours=SESSION_EXPIRY_HOURS)
+    s.active_device = None
+    s.last_seen_at = None
+    session_events.record(
+        db, "assessment", s.assessment_id, "reactivate", actor=payload.reactivated_by,
+        session_id=s.id, person=s.coder_name, emp_id=s.employee_id,
+        details=f"Expired Assessment ID reopened for {SESSION_EXPIRY_HOURS} hours; same ID and paper.")
+    db.commit()
+    return {"session_id": s.id, "status": s.status, "expires_at": s.expires_at.isoformat()}
+
+
 class AddPeople(BaseModel):
     coders: List[CoderItem]
     added_by: str = ""

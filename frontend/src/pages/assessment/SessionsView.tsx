@@ -4,7 +4,7 @@ import toast from 'react-hot-toast'
 import {
   listAssessmentHistory,
   listAssessmentSessions, deleteAssessmentSessions,
-  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, addLateCandidates,
+  overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, reactivateAssessmentSession, addLateCandidates,
   downloadAssessmentResponsesXlsx,
   exportAssessmentPDF, exportAnswerKey,
   SessionRow,
@@ -303,6 +303,19 @@ export function SessionsView() {
     }
   }
 
+  async function reactivate(row: SessionRow) {
+    if (!window.confirm(`Reactivate ${row.coder_name}'s Assessment ID?\n\n` +
+      'The same ID and the same paper open again for 8 hours from now. ' +
+      'Their time limit starts only when they begin.')) return
+    try {
+      await reactivateAssessmentSession(row.session_id, trainerName())
+      toast.success(`${row.coder_name} can start now: ${row.session_token}`, { duration: 6000 })
+      if (selectedId) loadSessions(selectedId as number)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not reactivate the ID'))
+    }
+  }
+
   function copyToken(token: string) {
     navigator.clipboard.writeText(token)
     toast.success('Assessment ID copied')
@@ -516,6 +529,16 @@ export function SessionsView() {
                         <span style={{ fontSize: 11, fontWeight: 700, padding: '2px 9px', borderRadius: 20, background: ast.bg, color: ast.text, whiteSpace: 'nowrap' as const }}>
                           {ast.label}
                         </span>
+                        {row.status === 'expired' && !row.started_at && (
+                          <button
+                            onClick={() => reactivate(row)}
+                            title="Open this ID again for 8 hours: same ID, same paper"
+                            style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
+                                     border: '1px solid #99f6e4', background: '#f0fdfa', color: '#0f766e', cursor: 'pointer' }}
+                          >
+                            Reactivate
+                          </button>
+                        )}
                       </td>
                       <td style={{ ...s.td, fontWeight: 700, color: scoreColour(row.score_pct) }}>
                         {row.score_pct !== null ? `${row.score_pct}%` : '—'}

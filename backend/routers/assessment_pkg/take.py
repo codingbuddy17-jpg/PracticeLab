@@ -150,7 +150,9 @@ def get_session_info(token: str, db: Session = Depends(get_db)):
             "result": _coder_score(s, db),
         }
 
-    if s.status == "pending" and now > as_utc(s.expires_at):
+    # "expired" is what the sweep writes once the window lapses; the clock
+    # check covers a code the sweep has not reached yet. Both read the same.
+    if s.status == "expired" or (s.status == "pending" and now > as_utc(s.expires_at)):
         raise HTTPException(
             status_code=410,
             detail="This assessment session has expired. Please contact your trainer."
@@ -190,7 +192,7 @@ def start_session(token: str, device: str = Query(default=""), db: Session = Dep
     if s.status == "submitted":
         raise HTTPException(status_code=410, detail="Assessment already submitted.")
 
-    if s.status == "pending" and now > as_utc(s.expires_at):
+    if s.status == "expired" or (s.status == "pending" and now > as_utc(s.expires_at)):
         raise HTTPException(status_code=410, detail="Session expired — cannot start.")
 
     _claim(s, device, now)

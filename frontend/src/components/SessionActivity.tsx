@@ -16,6 +16,7 @@ export interface SessionEventRow {
 const LABEL: Record<string, { text: string; colour: string }> = {
   release: { text: 'Device released', colour: '#c2410c' },
   reissue: { text: 'New code', colour: '#4f46e5' },
+  reactivate: { text: 'Reactivated', colour: '#0d9488' },
   add: { text: 'Added late', colour: '#059669' },
   join: { text: 'Joined via link', colour: '#0369a1' },
   'join-again': { text: 'Joined again', colour: '#b45309' },
