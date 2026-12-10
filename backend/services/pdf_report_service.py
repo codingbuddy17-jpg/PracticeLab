@@ -212,6 +212,7 @@ def _stat_row(
     value_color=R1_BLUE_DARK,
     card_bg=CREAM_PANEL,
     card_border=BORDER,
+    compact: bool = False,
 ):
     """
     Boxed stat cards, evenly sized, spanning CONTENT_W.
@@ -234,13 +235,15 @@ def _stat_row(
         for j, chunk in enumerate(chunks):
             if j:
                 stacked.append(Spacer(1, 6))
-            stacked.append(_stat_row(chunk, per_row, value_color=value_color, card_bg=card_bg, card_border=card_border))
+            stacked.append(_stat_row(chunk, per_row, value_color=value_color, card_bg=card_bg,
+                                     card_border=card_border, compact=compact))
         return KeepTogether(stacked)
-    value_style = ParagraphStyle("statValue", parent=styles["Normal"], fontSize=18, leading=21, fontName="Helvetica-Bold", alignment=1, textColor=value_color)
-    label_style = ParagraphStyle("statLabel", parent=styles["Normal"], fontSize=7.4, leading=8.2, alignment=1, textColor=GRAY, fontName="Helvetica-Bold")
+    vsize = 12 if compact else 18
+    value_style = ParagraphStyle("statValue", parent=styles["Normal"], fontSize=vsize, leading=vsize + 3, fontName="Helvetica-Bold", alignment=1, textColor=value_color)
+    label_style = ParagraphStyle("statLabel", parent=styles["Normal"], fontSize=6.6 if compact else 7.4, leading=7.6 if compact else 8.2, alignment=1, textColor=GRAY, fontName="Helvetica-Bold")
     n = len(stats)
     gap = 0.12 * inch
-    card_height = 0.74 * inch
+    card_height = (0.5 if compact else 0.74) * inch
     card_width = (CONTENT_W - gap * (n - 1)) / n
 
     row_cells, col_widths = [], []
@@ -394,44 +397,63 @@ def _doc(buf):
                               leftMargin=MARGIN, rightMargin=MARGIN)
 
 
+def _mark(v) -> str:
+    """A pass mark as people write it: 80, not 80.0."""
+    return f"{v:g}" if isinstance(v, (int, float)) else str(v)
+
+
 def _coder_verdict(summary: dict, pass_threshold: int = 80):
+    """PASS / FAIL on the average score against the pass mark — the one rule
+    (routers/practicelab_pkg/grading.coder_verdict)."""
+    from routers.practicelab_pkg.grading import coder_verdict
     score = summary.get("weighted_accuracy")
-    source = "grading score"
-    if score is None and summary.get("cumulative_dpo"):
-        score = summary["cumulative_dpo"].get("overall_accuracy")
-        source = "overall accuracy (DPO)"
-    cats = summary.get("by_category") or []
-    weakest = min(cats, key=lambda c: c["avg_score"]) if cats else None
-    weak_note = f" Weakest area: {weakest['category']} at {weakest['avg_score']}%." if weakest and weakest["avg_score"] < pass_threshold else ""
-
-    ready_threshold = pass_threshold + max(5, (100 - pass_threshold) // 2)
-    low_threshold = round(pass_threshold * 0.75)
-
     if score is None:
-        return ("NO SCORED CHARTS YET", "This coder has not completed any graded charts in the selected period.", GRAY, GRAY_LIGHT, BORDER)
-    if score >= ready_threshold:
-        return ("READY", f"Performing at {score}% {source} — at or above the {ready_threshold}% production-ready standard.{weak_note}", GREEN, GREEN_BG, GREEN_BORDER)
-    if score >= pass_threshold:
-        return ("ON TRACK", f"{score}% {source} — meets the {pass_threshold}% pass threshold.{weak_note}", AMBER, AMBER_BG, AMBER_BORDER)
-    if score >= low_threshold:
-        return ("NEEDS COACHING", f"{score}% {source} is below the {pass_threshold}% target — recommend a focused review session.{weak_note}", AMBER, AMBER_BG, AMBER_BORDER)
-    return ("AT RISK", f"{score}% {source} reflects significant gaps — recommend structured retraining before further assignments.{weak_note}", RED, RED_BG, RED_BORDER)
+        return ("NO SCORED CHARTS YET", "No graded charts in this period.", GRAY, GRAY_LIGHT, BORDER)
+    detail = f"Average score {score}%  ·  pass mark {_mark(pass_threshold)}%"
+    if coder_verdict(score, pass_threshold) == "PASS":
+        return ("PASS", detail, GREEN, GREEN_BG, GREEN_BORDER)
+    return ("FAIL", detail, RED, RED_BG, RED_BORDER)
 
 
 def _batch_verdict(bs: dict, pass_threshold: int = 80):
-    pr = bs["pass_rate"]
-    delta = bs.get("pass_rate_delta")
-    trend = ""
-    if delta is not None:
-        trend = f" ({'+' if delta > 0 else ''}{delta}% vs prior batch)"
-    acceptable_floor = round(pass_threshold * 0.75)
-    if pr >= pass_threshold:
-        return ("STRONG", f"{pr}% pass rate{trend} meets or exceeds the {pass_threshold}% target.", GREEN, GREEN_BG, GREEN_BORDER)
-    if pr >= acceptable_floor:
-        return ("ACCEPTABLE", f"{pr}% pass rate{trend} is within range, with room to improve.", AMBER, AMBER_BG, AMBER_BORDER)
-    if pr >= 50:
-        return ("BELOW TARGET", f"{pr}% pass rate{trend} is under the {acceptable_floor}% floor — recommend a retraining session before the next cycle.", RED, RED_BG, RED_BORDER)
-    return ("CRITICAL", f"{pr}% pass rate{trend} indicates the majority of charts failed — immediate intervention recommended.", RED, RED_BG, RED_BORDER)
+    """How many CODERS passed: average score at or above the pass mark."""
+    passed, n = bs.get("coders_passed", 0), bs.get("n_coders", 0)
+    detail = f"Pass mark {_mark(pass_threshold)}% average score"
+    headline = f"{passed} OF {n} CODERS PASSED"
+    if n and passed == n:
+        return (headline, detail, GREEN, GREEN_BG, GREEN_BORDER)
+    if n and passed * 2 >= n:
+        return (headline, detail, AMBER, AMBER_BG, AMBER_BORDER)
+    return (headline, detail, RED, RED_BG, RED_BORDER)
+
+
+# The code-accuracy (DPO) elements, in reading order. A part that never
+# applied (POA outside inpatient, the E/M code outside E/M) is left out.
+DPO_ELEMENTS = (("em", "E/M code"), ("dx", "Dx"), ("poa", "POA"), ("proc", "Procedure"),
+                ("drg", "DRG"))
+
+
+def _dpo_overall(dpo) -> Optional[str]:
+    if not dpo or dpo.get("overall_accuracy") is None:
+        return None
+    return f"{dpo['overall_accuracy']}%"
+
+
+def _dpo_element_boxes(dpo):
+    """Small boxes, one per DPO element that applied — numbers only. The
+    procedure element reads "Procedure" in every specialty (user, 2026-12),
+    whether its codes are PCS or CPT."""
+    if not dpo:
+        return None
+    cells = []
+    for key, label in DPO_ELEMENTS:
+        if not dpo.get(f"{key}_total"):
+            continue
+        acc = dpo.get(f"{key}_accuracy")
+        cells.append(("NA" if acc is None else f"{acc}%", label))
+    if not cells:
+        return None
+    return _stat_row(cells, per_row=5, compact=True)
 
 
 # ── the closing summary (services/performance_summary.py) ─────────────────────
@@ -455,8 +477,8 @@ def _coder_summary_lines(summary: dict, pt: int) -> list:
     dx_key = "SDx" if by_sec.get("SDx", 0) >= by_sec.get("PDx", 0) else "PDx"
     proc_key = "CPT" if "CPT" in str(summary.get("proc_label") or "") else "PCS"
     areas = []
-    for label, key, base in (("Diagnosis coding", dx_key, "dx"), ("POA", "POA", "poa"),
-                             (summary.get("proc_label") or "Procedure coding", proc_key, "proc"),
+    for label, key, base in (("E/M code", "E/M", "em"), ("Diagnosis coding", dx_key, "dx"), ("POA", "POA", "poa"),
+                             ("Procedure coding", proc_key, "proc"),
                              ("DRG", "DRG", "drg")):
         total = dpo.get(f"{base}_total")
         if total:
@@ -507,67 +529,25 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
     elements.append(_verdict_box(headline, detail, color, bg, border))
     elements.append(Spacer(1, 12))
 
-    stats = [
-        (str(summary.get("total_charts", 0)), "Charts Completed"),
-        (str(summary.get("charts_passed", 0)), "Charts Passed"),
-    ]
-    if summary.get("weighted_accuracy") is not None:
-        stats.append((f"{summary['weighted_accuracy']}%", "Grading Score"))
+    # Top tiles: charts, average score, code accuracy — numbers only (user,
+    # 2026-12). The DPO elements follow as small boxes beneath.
     dpo = summary.get("cumulative_dpo")
-    if dpo and dpo.get("overall_accuracy") is not None:
-        stats.append((f"{dpo['overall_accuracy']}%", "Overall accuracy (DPO)"))
-    if team_avg_score is not None:
-        stats.append((f"{team_avg_score}%", "Team Avg (Benchmark)"))
+    avg = summary.get("weighted_accuracy")
+    stats = [(str(summary.get("total_charts", 0)), "Charts Completed"),
+             ("NA" if avg is None else f"{avg}%", "Average Score")]
+    if _dpo_overall(dpo):
+        stats.append((_dpo_overall(dpo), "Overall Code Accuracy (DPO)"))
     elements.append(_stat_row(stats))
-
-    if team_avg_score is not None and summary.get("weighted_accuracy") is not None:
-        diff = round(summary["weighted_accuracy"] - team_avg_score, 1)
-        diff_hex = "#1A7A4C" if diff > 0 else "#B23A33" if diff < 0 else "#6B6457"
-        elements.append(Spacer(1, 8))
-        elements.append(Paragraph(
-            # Says which population the average was built from. "formal
-            # batches" was hardcoded even when the caller had asked for
-            # something else, so the line could name a comparison the number
-            # had not been computed against.
-            f"vs team average ({team_avg_score}%, {team_scope_label}): "
-            f"<font color='{diff_hex}'><b>{'+' if diff > 0 else ''}{diff} points</b></font>",
-            ParagraphStyle("benchline", parent=NORMAL, textColor=colors.HexColor("#33312b"))
-        ))
+    boxes = _dpo_element_boxes(dpo)
+    if boxes is not None:
+        elements.append(Spacer(1, 6))
+        elements.append(boxes)
 
     batches = summary.get("batches") or []
     trend_points = [(b["created_at"][:10] if b.get("created_at") else b["batch_name"], b["avg_score"]) for b in batches if b.get("avg_score") is not None]
     if len(trend_points) >= 2:
-        _section_heading(elements, "Grading Score Trend")
+        _section_heading(elements, "Score Trend")
         elements.append(_trend_line_chart(trend_points))
-
-    if dpo and any(dpo.get(k) is not None for k in ("dx_accuracy", "proc_accuracy", "drg_accuracy")):
-        _section_heading(elements, "Accuracy (DPO) Breakdown")
-        dpo_rows = []
-        # PCS and CPT are different code sets; a generic "Procedure accuracy"
-        # reads as whichever the trainer's specialty uses, which is a guess.
-        proc_label = summary.get("proc_label") or "Procedure accuracy"
-        # Every element with its pooled basis, as the auditor reports print
-        # theirs. POA was computed and never shown; an element with nothing
-        # to measure reads NA rather than vanishing. POA and DRG are inpatient
-        # elements, so they appear only where there was something to measure.
-        for label, key, base, always in [
-                ("Diagnosis accuracy", "dx_accuracy", "dx", True),
-                ("POA accuracy", "poa_accuracy", "poa", False),
-                (proc_label, "proc_accuracy", "proc", True),
-                ("DRG accuracy", "drg_accuracy", "drg", False),
-                ("Overall accuracy", "overall_accuracy", None, True)]:
-            total = dpo.get(f"{base}_total") if base else None
-            if not always and not total:
-                continue
-            if base:
-                basis = f"{dpo.get(f'{base}_correct', 0)}/{total} pooled" if total else "NA"
-            else:
-                tot = sum(dpo.get(f"{b}_total") or 0 for b in ("dx", "poa", "proc"))
-                cor = sum(dpo.get(f"{b}_correct") or 0 for b in ("dx", "poa", "proc"))
-                basis = f"{cor}/{tot} pooled" if tot else "NA"
-            dpo_rows.append([Paragraph(label, NORMAL), _score_cell(dpo.get(key), pass_threshold=pt),
-                             Paragraph(basis, NORMAL)])
-        elements.append(_data_table(["Element", "Accuracy", "Basis"], dpo_rows, [3, 1, 1.2]))
 
     ep = summary.get("error_pattern") or {}
     if ep.get("by_issue_type"):
@@ -593,10 +573,8 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
     cats = summary.get("by_category") or []
     if cats:
         _section_heading(elements, "Category Performance")
-        elements.append(_category_bar_chart(sorted(cats, key=lambda c: c["avg_score"]), label_key="category"))
-        elements.append(Spacer(1, 6))
         cat_rows = [[Paragraph(c["category"], NORMAL), Paragraph(str(c["charts"]), NORMAL), _score_cell(c["avg_score"], pass_threshold=pt)] for c in cats]
-        elements.append(_data_table(["Category", "Charts", "Avg Grading Score"], cat_rows, [3, 1, 1]))
+        elements.append(_data_table(["Category", "Charts", "Average Score"], cat_rows, [3, 1, 1]))
 
         weak = [c for c in cats if c["avg_score"] < pt]
         strong = [c for c in cats if c["avg_score"] >= pt]
@@ -611,18 +589,19 @@ def generate_coder_report_pdf(coder_name: str, summary: dict, team_avg_score: Op
         elements.append(_two_col(left, right))
 
     if batches:
+        from routers.practicelab_pkg.grading import coder_verdict
         _section_heading(elements, "Batch History")
         b_rows = []
         for b in batches:
             date_str = b["created_at"][:10] if b.get("created_at") else "—"
-            passed_str = f"{b['charts_passed']}/{b.get('chart_count', '?')}" if b.get("charts_passed") is not None else "—"
             b_rows.append([
                 Paragraph(b["batch_name"], NORMAL), Paragraph(b.get("specialty") or "—", NORMAL),
                 Paragraph(date_str, NORMAL), Paragraph(str(b.get("chart_count", "—")), NORMAL),
-                _score_cell(b.get("avg_score"), pass_threshold=pt), Paragraph(passed_str, NORMAL),
+                _score_cell(b.get("avg_score"), pass_threshold=b.get("pass_mark", pt)),
+                Paragraph(coder_verdict(b.get("avg_score"), b.get("pass_mark", pt)).title(), NORMAL),
             ])
         elements.append(_data_table(
-            ["Batch", "Specialty", "Date", "Charts", "Avg Grading Score", "Passed"],
+            ["Batch", "Specialty", "Date", "Charts", "Average Score", "Result"],
             b_rows, [2.2, 1.3, 1.1, 0.8, 1.1, 0.9],
         ))
 
@@ -643,7 +622,7 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
     # has to know the specialty's threshold to tell a good report from a bad
     # one, and the thresholds differ by specialty.
     subtitles = [f"Batch: {insights['batch_name']}  |  Specialty: {insights['specialty']}",
-                 f"Pass mark: {pt}% per chart"]
+                 f"Pass mark: {_mark(pt)}%"]
     if insights.get("is_direct_assignment"):
         subtitles[0] += "  |  Direct assignment"
     _header(elements, "Batch Performance Report", subtitles)
@@ -651,15 +630,23 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
     elements.append(_verdict_box(headline, detail, color, bg, border))
     elements.append(Spacer(1, 12))
 
+    # Top tiles (user, 2026-12): Passed and Failed count CODERS, on the
+    # average-score rule; code accuracy last. DPO elements as small boxes.
+    dpo = insights.get("dpo")
     stats = [
         (str(bs["n_coders"]), "Coders"),
-        (str(bs["total_graded"]), "Total Charts Coded"),
-        (f"{bs['pass_rate']}%", "Chart Pass Rate"),
-        (f"{bs['avg_score']}%", "Avg Grading Score"),
-        (str(bs["passed"]), "Passed"),
-        (str(bs["failed"]), "Failed"),
+        (str(bs["total_graded"]), "Charts Coded"),
+        (f"{bs['avg_score']}%", "Average Score"),
+        (str(bs.get("coders_passed", 0)), "Passed"),
+        (str(bs.get("coders_failed", 0)), "Failed"),
     ]
+    if _dpo_overall(dpo):
+        stats.append((_dpo_overall(dpo), "Overall Code Accuracy (DPO)"))
     elements.append(_stat_row(stats))
+    boxes = _dpo_element_boxes(dpo)
+    if boxes is not None:
+        elements.append(Spacer(1, 6))
+        elements.append(boxes)
 
     if bs.get("highest_score") is not None:
         elements.append(Spacer(1, 10))
@@ -679,20 +666,18 @@ def generate_batch_report_pdf(insights: dict) -> bytes:
         ]))
         elements.append(t)
 
-    if bs.get("prior_batch_name"):
+    if bs.get("prior_batch_name") and bs.get("prior_batch_coder_pass_rate") is not None:
         elements.append(Spacer(1, 6))
-        delta = bs.get("pass_rate_delta") or 0
+        delta = bs.get("coder_pass_rate_delta") or 0
         delta_hex = "#1A7A4C" if delta > 0 else "#B23A33" if delta < 0 else "#6B6457"
-        trend_label = "↑ improving" if delta > 0 else "↓ declining" if delta < 0 else "→ flat"
         elements.append(Paragraph(
-            f"vs prior batch ({bs['prior_batch_name']}, {bs['prior_batch_pass_rate']}% chart pass rate): "
-            f"<font color='{delta_hex}'><b>{'+' if delta > 0 else ''}{delta}% — {trend_label}</b></font>",
-            ParagraphStyle("trendline", parent=NORMAL, textColor=colors.HexColor("#33312b"))
-        ))
+            f"Coders passed vs {bs['prior_batch_name']}: {bs['prior_batch_coder_pass_rate']}% → "
+            f"{bs['coder_pass_rate']}% <font color='{delta_hex}'><b>({'+' if delta > 0 else ''}{delta})</b></font>",
+            ParagraphStyle("trendline", parent=NORMAL, textColor=colors.HexColor("#33312b"))))
 
     sd = insights.get("score_distribution") or []
     if sd:
-        _section_heading(elements, "Score Distribution (cumulative chart-weighted score)")
+        _section_heading(elements, "Score Distribution")
         donut = _donut_chart(sd)
         legend_rows = []
         for b in sd:

@@ -187,7 +187,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
     key edit — so the two cannot drift. Returns (result_kwargs, feedback_items)
     for _upsert_practice_result.
     """
-    from .em_grading import grade_em_chart
+    from .em_grading import grade_em_chart, dpo_result_fields
     em_ak = _em_answer_key(db, chart_id)
     if not em_ak:
         return None
@@ -204,6 +204,7 @@ def _grade_em_entry(db, chart_id: int, em_data):
         # but loses the key's codes from the review.
         "em_dx_ak": [{"code": c} for c in json.loads(em_ak.get("dx_codes") or "[]") if c],
         "em_cpt_ak": normalise_cpts(em_ak.get("procedure_cpts", "[]")),
+        **dpo_result_fields(scoring.get("dpo")),
     }
     return result_kwargs, _em_feedback_items(scoring, em_ak, em_data or {}, em_cfg)
 
@@ -723,7 +724,8 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
             })
 
     is_ed_batch = _is_ed(specialty)
-    from .em_grading import _is_em, grade_em_chart, derive_copa_level, derive_dr_level, derive_risk_level
+    from .em_grading import (_is_em, grade_em_chart, derive_copa_level, derive_dr_level,
+                             derive_risk_level, dpo_result_fields)
     is_em_batch = _is_em(specialty)
 
     if is_ed_batch:
@@ -761,6 +763,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
                                         "drg_flag": False,
                                         "em_dx_ak": em_dx_ak,
                                         "em_cpt_ak": em_cpt_ak,
+                                        **dpo_result_fields(scoring.get("dpo")),
                                     },
                                     feedback_items=em_feedback, ak_rec=None)
     else:
@@ -891,7 +894,8 @@ def _sync_grading_result(db, session_id, chart_id, specialty, result_kwargs, fee
     for f in ("pdx_score", "sdx_score", "pcs_score", "cpt_score", "drg_score",
               "dpo_dx_accuracy", "dpo_poa_accuracy", "dpo_proc_accuracy",
               "dpo_overall_accuracy", "dpo_dx_correct", "dpo_dx_total",
-              "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total"):
+              "dpo_poa_correct", "dpo_poa_total", "dpo_proc_correct", "dpo_proc_total",
+              "dpo_em_accuracy", "dpo_em_correct", "dpo_em_total"):
         if f in r:
             setattr(row, f, r[f])
     db.flush()
@@ -1122,9 +1126,11 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
         "SELECT batch_id, coder_name FROM practice_sessions WHERE id=:s"), {"s": session_id}).fetchone()
     batch = db.query(Batch).filter(Batch.id == sess_row[0]).first() if sess_row and sess_row[0] else None
     # Trainers always see it (2026-12); the coder only when the batch says so.
-    from .shared import _uses_dpo
-    if batch is not None and (getattr(batch, "use_dpo", False) or
-                              (for_trainer and _uses_dpo(batch.specialty))):
+    # The coder needs the batch's coder switch (use_dpo); the trainer needs
+    # the batch's report switch (dpo_reports, default on).
+    from .shared import dpo_reported
+    if batch is not None and dpo_reported(batch) and (
+            for_trainer or getattr(batch, "use_dpo", False)):
         graded = {g.chart_id: g for g in db.query(GradingResult).filter(
             GradingResult.batch_id == batch.id, GradingResult.coder_name == sess_row[1])}
         for res in results:
@@ -1138,7 +1144,8 @@ def _build_coder_results(session_id: int, db, for_trainer: bool = False) -> list
                     for label, acc, c, t in (
                         ("Diagnosis", g.dpo_dx_accuracy, g.dpo_dx_correct, g.dpo_dx_total),
                         ("POA", g.dpo_poa_accuracy, g.dpo_poa_correct, g.dpo_poa_total),
-                        ("Procedure", g.dpo_proc_accuracy, g.dpo_proc_correct, g.dpo_proc_total))
+                        ("Procedure", g.dpo_proc_accuracy, g.dpo_proc_correct, g.dpo_proc_total),
+                        ("E/M code", g.dpo_em_accuracy, g.dpo_em_correct, g.dpo_em_total))
                     if t],
             }
 

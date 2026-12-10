@@ -33,19 +33,20 @@ def _batch(db, rows):
 
 
 class TestTheVerdictRule:
-    """Written once because two screens report it."""
+    """One rule (user, 2026-12): the average score against the pass mark."""
 
-    def test_a_majority_of_charts_passes_the_coder(self):
-        assert coder_verdict(2, 3) == "PASS"
-        assert coder_verdict(3, 4) == "PASS"
+    def test_an_average_at_or_above_the_mark_passes(self):
+        assert coder_verdict(80, 80) == "PASS"
+        assert coder_verdict(91.4, 80) == "PASS"
 
-    def test_exactly_half_does_not(self):
-        assert coder_verdict(1, 2) == "FAIL"
-        assert coder_verdict(2, 4) == "FAIL"
+    def test_an_average_below_the_mark_fails(self):
+        assert coder_verdict(79.9, 80) == "FAIL"
+        # Passing most charts no longer carries a coder whose average is low.
+        assert coder_verdict(sum([82, 81, 10]) / 3, 80) == "FAIL"
 
     def test_nothing_scored_is_pending_not_failed(self):
         """A coder who has not sat the work has not failed it."""
-        assert coder_verdict(0, 0) == "PENDING"
+        assert coder_verdict(None, 80) == "PENDING"
 
 
 class TestTheInsightsPanel:

@@ -704,29 +704,34 @@ def parse_em_answer_key_upload(file_bytes: bytes) -> list[dict]:
 # ── Results Excel export ──────────────────────────────────────────────────────
 
 def export_batch_results(batch_name: str, results: list[dict], weights: Optional[dict] = None,
-                         review: Optional[list] = None, pass_mark: Optional[int] = None) -> bytes:
+                         review: Optional[list] = None, pass_mark: Optional[int] = None,
+                         specialty: Optional[str] = None, dpo: Optional[dict] = None) -> bytes:
     """
     A PracticeLab batch's results, in the house layout (services.excel_style).
 
-    Four sheets: Summary, Results by Coder, Results by Chart, Review.
+    Sheets: Summary, Coder Scores, Results by Chart, Review.
 
-    Rewritten 2026-12 after a side-by-side of every export. The old file
-    averaged component POINTS with no denominator ("Avg PDx 20" — of what?),
-    wrote 0 for a DRG component that had not been reviewed yet, held the pass
-    rate as text, and listed the grader's raw lines ("Wrong_POA") without the
-    coder's extra codes. Components are now labelled with the weight they are
-    out of, a component that never applied is NA, and the review is the same
-    classified side-by-side the review screens and the per-session export use.
+    Numbers only, the same figures as the batch PDF (user, 2026-12). Coder
+    Scores is one row per coder — charts coded, average score, result, then
+    code accuracy (DPO) overall and per element — laid out to be copied
+    elsewhere in one block. `dpo` carries the pooled figures
+    ({"batch": {...}, "coders": {name: {...}}}) from grading.pool_dpo, or is
+    None when the batch has DPO switched off: then no DPO column appears.
     """
+    from routers.practicelab_pkg.grading import coder_verdict
     from services.excel_style import (FAIL_FILL, FAIL_FONT, PASS_FILL, PASS_FONT,
                                       na, standard_sheet)
     from services.practice_review import STATUS_LABELS
     weights = weights or {}
+    mark = pass_mark if pass_mark is not None else 80
     wb = Workbook()
     wb.remove(wb.active)
 
-    is_ip = any(r.get("specialty") == "IP-DRG" for r in results)
-    comps = (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
+    is_ip = specialty == "IP-DRG" or any(r.get("specialty") == "IP-DRG" for r in results)
+    is_em = specialty in ("E/M", "ED Profee")
+    # Component points live on grading_results for IP and OP-family charts;
+    # an E/M chart's points (coding / reasoning) are not stored there.
+    comps = [] if is_em else (["pdx", "sdx", "pcs", "drg"] if is_ip else ["pdx", "sdx", "cpt"])
     label = {"pdx": "PDx", "sdx": "SDx", "pcs": "PCS", "cpt": "CPT", "drg": "DRG"}
 
     def comp_head(k):
@@ -737,6 +742,23 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
         vals = [v for v in vals if v is not None]
         return round(sum(vals) / len(vals), 1) if vals else None
 
+    # DPO elements present in this batch, in reading order.
+    batch_dpo = (dpo or {}).get("batch")
+    proc_name = "Procedure"   # PCS or CPT, one name everywhere (user, 2026-12)
+    elements = []
+    if batch_dpo:
+        for key, name in (("em", "E/M code"), ("dx", "Dx"), ("poa", "POA"),
+                          ("proc", proc_name), ("drg", "DRG")):
+            if batch_dpo.get(f"{key}_total"):
+                elements.append((key, name))
+
+    def dpo_cells(d):
+        d = d or {}
+        return ([na(d.get("overall_accuracy"))]
+                + [na(d.get(f"{k}_accuracy")) for k, _ in elements])
+
+    dpo_heads = (["Code accuracy (DPO) %"] + [f"{n} %" for _, n in elements]) if batch_dpo else []
+
     # ── per coder
     coders: dict = {}
     for r in results:
@@ -744,49 +766,46 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
     coder_rows = []
     for name, rs in coders.items():
         scored = [r for r in rs if r.get("total_score") is not None]
-        passed = sum(1 for r in scored if r.get("pass_fail") == "PASS")
-        verdict = ("PENDING" if not scored else "PASS" if passed > len(scored) / 2 else "FAIL")
-        coder_rows.append([name, len(rs), len(scored), passed]
-                          + [na(mean([r.get(f"{k}_score") for r in scored])) for k in comps]
-                          + [na(mean([r["total_score"] for r in scored])), verdict])
+        avg = mean([r["total_score"] for r in scored])
+        coder_rows.append([name, len(scored), na(avg), coder_verdict(avg, mark)]
+                          + (dpo_cells((dpo or {}).get("coders", {}).get(name)) if batch_dpo else []))
 
-    # ── summary
+    # ── summary: the batch PDF's tiles
     all_scored = [r for r in results if r.get("total_score") is not None]
-    coders_passed = sum(1 for row in coder_rows if row[-1] == "PASS")
-    coders_judged = sum(1 for row in coder_rows if row[-1] != "PENDING")
+    passed = sum(1 for row in coder_rows if row[3] == "PASS")
+    failed = sum(1 for row in coder_rows if row[3] == "FAIL")
     summary = [
-        ["Coders", len(coders), "coders with at least one chart in this batch"],
-        ["Coders passed", coders_passed, f"{coders_passed}/{coders_judged} coders with a graded chart"],
-        ["Coder pass rate %", na(round(coders_passed / coders_judged * 100, 1) if coders_judged else None),
-         "a coder passes on more than half their charts"],
-        ["Charts graded", len(all_scored), "graded charts across all coders"],
-        ["Chart pass rate %", na(round(sum(1 for r in all_scored if r.get("pass_fail") == "PASS")
-                                       / len(all_scored) * 100, 1) if all_scored else None),
-         f"pass mark {pass_mark}% per chart" if pass_mark else "configured pass mark per chart"],
-        ["Average score %", na(mean([r["total_score"] for r in all_scored])), "averages chart scores"],
+        ["Coders", len(coders)],
+        ["Charts coded", len(all_scored)],
+        ["Average score %", na(mean([r["total_score"] for r in all_scored]))],
+        ["Passed", passed],
+        ["Failed", failed],
+        ["Pass mark %", mark],
     ]
+    if batch_dpo:
+        summary.append(["Code accuracy (DPO) %", na(batch_dpo.get("overall_accuracy"))])
+        summary += [[f"{n} %", na(batch_dpo.get(f"{k}_accuracy"))] for k, n in elements]
     standard_sheet(wb, "Summary", f"Batch results: {batch_name}",
-                   "Rates show their basis in the third column. NA means there was nothing to measure.",
-                   ["Measure", "Value", "Basis"], summary)
+                   "A coder passes when their average score reaches the pass mark. NA = nothing to measure.",
+                   ["Measure", "Value"], summary)
 
     ws = standard_sheet(
-        wb, "Results by Coder", f"Results by coder: {batch_name}",
-        "Component columns average POINTS earned, out of the configured weight in the heading; "
-        "NA means the component did not apply (e.g. DRG before DRG review).",
-        ["Coder", "Charts", "Graded", "Passed"] + [comp_head(k) for k in comps]
-        + ["Average score %", "Result"], coder_rows)
-    _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT)
+        wb, "Coder Scores", f"Coder scores: {batch_name}", "",
+        ["Coder", "Charts coded", "Average score %", "Result"] + dpo_heads, coder_rows)
+    _colour_results(ws, len(coder_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=4)
 
     chart_rows = [[r["coder_name"], r.get("chart_number", "")]
                   + [na(r.get(f"{k}_score")) for k in comps]
-                  + [na(r.get("total_score")), r.get("pass_fail") or "PENDING",
-                     r.get("coder_notes") or ""] for r in results]
+                  + [na(r.get("total_score")), r.get("pass_fail") or "PENDING"]
+                  + (dpo_cells(r.get("dpo")) if batch_dpo else [])
+                  + [r.get("coder_notes") or ""] for r in results]
     ws = standard_sheet(
         wb, "Results by Chart", f"Results by chart: {batch_name}",
-        "One row per coder per chart. Component points are out of the weight in the heading.",
-        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result",
-                                                               "Coder notes / query text"], chart_rows)
-    _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT, col=ws.max_column - 1)
+        "Component points are out of the weight in the heading." if comps else "",
+        ["Coder", "Chart"] + [comp_head(k) for k in comps] + ["Score %", "Result"]
+        + dpo_heads + ["Coder notes / query text"], chart_rows)
+    _colour_results(ws, len(chart_rows), PASS_FILL, PASS_FONT, FAIL_FILL, FAIL_FONT,
+                    col=2 + len(comps) + 2)
 
     # ── review: the same classified lines as the review screens
     review_rows = []
@@ -800,9 +819,7 @@ def export_batch_results(batch_name: str, results: list[dict], weights: Optional
                     row.get("coded", ""), STATUS_LABELS.get(row["status"], row["status"]),
                     row.get("note", "")])
     standard_sheet(
-        wb, "Review", f"Line-by-line review: {batch_name}",
-        "Every line the key and the coder produced, right and wrong — the same review the trainer "
-        "and coder screens show. Filter Result to see only errors.",
+        wb, "Review", f"Line-by-line review: {batch_name}", "Filter Result to see only errors.",
         ["Coder", "Chart", "Score %", "Section", "Item", "Answer key", "Coded", "Result", "Note"],
         review_rows)
 
@@ -870,7 +887,8 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
         ("Batch Date", 13), ("Chart", 13), ("Specialty", 16), ("Category", 20),
         ("Difficulty", 13), ("Graded On", 13), ("Score %", 10), ("Result", 10),
         ("PDx", 8), ("SDx", 8), ("PCS", 8), ("CPT", 8), ("DRG", 8),
-        ("DPO Dx %", 11), ("DPO POA %", 11), ("DPO Proc %", 11), ("DPO Overall %", 14),
+        ("DPO Dx %", 11), ("DPO POA %", 11), ("DPO Proc %", 11), ("DPO E/M code %", 14),
+        ("DPO Overall %", 14),
     ]
     for i, (label, width) in enumerate(cols, start=1):
         _header(ws, i, 1, label)
@@ -883,7 +901,7 @@ def export_coder_performance(rows: list, feedback_rows: list) -> bytes:
             "coder_name", "emp_id", "batch_name", "assignment_type", "batch_date",
             "chart_number", "specialty", "category", "difficulty", "graded_on",
             "total_score", "pass_fail", "pdx_score", "sdx_score", "pcs_score",
-            "cpt_score", "drg_score", "dpo_dx", "dpo_poa", "dpo_proc", "dpo_overall",
+            "cpt_score", "drg_score", "dpo_dx", "dpo_poa", "dpo_proc", "dpo_em", "dpo_overall",
         ], start=1):
             v = row.get(key)
             # A component or DPO figure that did not apply is NA, never blank
@@ -1010,7 +1028,7 @@ def export_batch_analytics(rows: list) -> bytes:
     cols = [
         ("Batch", 30), ("Type", 10), ("Specialty", 16), ("Created", 12),
         ("Coders", 9), ("Charts", 9), ("Graded Results", 15),
-        ("Pass Mark %", 12), ("Avg Grading Score %", 19), ("Chart Pass Rate %", 17),
+        ("Pass Mark %", 12), ("Average Score %", 16), ("Chart Pass Rate %", 17),
         ("Below Target", 13), ("Last Graded", 13),
     ]
     for i, (label, width) in enumerate(cols, start=1):

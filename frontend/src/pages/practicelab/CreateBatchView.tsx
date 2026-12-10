@@ -10,7 +10,7 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
   const [directMode, setDirectMode] = useState(directModeProp ?? false)
   const [form, setForm] = useState({
     name: '', specialty: 'IP-DRG', categories: '', difficulties: [] as string[],
-    charts_per_coder: directModeProp ? 1 : 5, use_weighted: true, use_dpo: false,
+    charts_per_coder: directModeProp ? 1 : 5, dpo_reports: true, use_dpo: false,
   })
   const [coders, setCoders] = useState<{ name: string; emp_id: string }[]>([])
   const [coderMode, setCoderMode] = useState<'quick' | 'upload'>('quick')
@@ -100,8 +100,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
         charts_per_coder: form.charts_per_coder,
         coders,
         created_by: trainerName(),
-        use_weighted: form.use_weighted,
-        use_dpo: dpoAllowed ? form.use_dpo : false,
+        use_weighted: true,
+        dpo_reports: dpoAllowed ? form.dpo_reports : false,
+        use_dpo: dpoAllowed && form.dpo_reports ? form.use_dpo : false,
         is_direct_assignment: directMode,
       })
       if (res.warning) toast(res.warning, { icon: '⚠️', duration: 5000 })
@@ -113,14 +114,9 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
     } finally { setCreating(false) }
   }
 
-  const isIP = ['IP-DRG'].includes(form.specialty)
   const isED = ['Edits', 'Denials'].includes(form.specialty)
-  const isEM = ['E/M', 'ED Profee'].includes(form.specialty)
-  const isEDSP = form.specialty === 'ED Single Path'
-  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path'].includes(form.specialty)
-  const activeCfg = scoringCfg
-    ? (isIP ? scoringCfg.IP : isEDSP ? scoringCfg.EDSP : scoringCfg.OP)
-    : null
+  const dpoAllowed = ['IP-DRG', 'ED Facility', 'SDS', 'Surgery', 'Ancillary', 'ED Single Path',
+    'E/M', 'ED Profee'].includes(form.specialty)
 
   return (
     <div style={styles.section}>
@@ -250,75 +246,31 @@ export function CreateBatchView({ onCreated, onCancel, scoringCfg, directMode: d
               <div style={{ fontWeight: 400, marginTop: 2 }}>You score each case on the rubric after submission — there is no auto-grading.</div>
             </div>
           </div>
-        ) : isEM ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#ede9fe', border: '1px solid #c4b5fd', borderRadius: 8 }}>
-            <span style={{ fontSize: 16 }}>🩺</span>
-            <div style={{ fontSize: 13, color: '#5b21b6' }}>
-              <strong>E/M MDM scoring applies for this specialty.</strong>
-              <div style={{ fontWeight: 400, marginTop: 2 }}>E/M level · COPA / Data Review / Risk · diagnoses · procedure CPTs.</div>
-            </div>
-          </div>
-        ) : isEDSP ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f3e8ff', border: '1px solid #d8b4fe', borderRadius: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 800, color: '#6b21a8' }}>SP</span>
-              <div style={{ fontSize: 13, color: '#6b21a8' }}>
-                <strong>ED Single Path scoring applies for this specialty.</strong>
-                <div style={{ fontWeight: 400, marginTop: 2 }}>Shared Dx, facility and profee levels, additional CPTs. No diagnosis pointers.</div>
-              </div>
-            </div>
-            <label style={styles.methodOption}>
-              <input type="checkbox" checked={form.use_weighted}
-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
-              <div>
-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
-                <div style={styles.methodDesc}>Shared Dx, facility level, profee level, and additional CPT weights</div>
-              </div>
-            </label>
-            <label style={styles.methodOption}>
-              <input type="checkbox" checked={form.use_dpo}
-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
-              <div>
-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
-                <div style={styles.methodDesc}>Defect rate across Dx, facility/profee levels, and CPT opportunities <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
-              </div>
-            </label>
-            {!form.use_weighted && !form.use_dpo && (
-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
-            )}
-          </div>
-        ) : !dpoAllowed ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
-            <span style={{ fontSize: 12, fontWeight: 800, color: '#475569' }}>OP</span>
-            <div style={{ fontSize: 13, color: '#334155' }}>
-              <strong>Grading Score applies for this specialty.</strong>
-              <div style={{ fontWeight: 400, marginTop: 2 }}>Supplementary accuracy is not used for this specialty.</div>
-            </div>
-          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <label style={styles.methodOption}>
-              <input type="checkbox" checked={form.use_weighted}
-                disabled={activeCfg ? activeCfg.weighted_enabled === false : false}
-                onChange={e => setForm(f => ({ ...f, use_weighted: e.target.checked }))} />
-              <div>
-                <div style={styles.methodLabel}>Grading Score <span style={styles.methodBadge}>Primary · Pass/Fail</span></div>
-                <div style={styles.methodDesc}>{isIP ? 'Category importance (PDx / SDx / PCS / DRG weights)' : 'Category importance (PDx / SDx / CPT weights)'} — drives the official pass/fail verdict</div>
-              </div>
-            </label>
-            <label style={styles.methodOption}>
-              <input type="checkbox" checked={form.use_dpo}
-                disabled={activeCfg ? activeCfg.dpo_enabled === false : false}
-                onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
-              <div>
-                <div style={styles.methodLabel}>Accuracy (DPO) <span style={{ ...styles.methodBadge, background: '#dbeafe', color: '#1d4ed8' }}>Supplementary</span></div>
-                <div style={styles.methodDesc}>Defect rate per code opportunity — shows Dx{isIP ? ', POA' : ''} and procedure accuracy % per coder <br /><em>Trainers always see it; tick to show coders their own figure too. Changeable later on the batch's Results page.</em></div>
-              </div>
-            </label>
-            {!form.use_weighted && !form.use_dpo && (
-              <div style={{ color: '#dc2626', fontSize: 12 }}>At least one method must be selected</div>
+            <div style={{ fontSize: 13, color: '#334155', padding: '10px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8 }}>
+              <strong>Score</strong> decides pass / fail: a coder passes when their average score reaches the pass mark.
+            </div>
+            {dpoAllowed && (
+              <>
+                <label style={styles.methodOption}>
+                  <input type="checkbox" checked={form.dpo_reports}
+                    onChange={e => setForm(f => ({ ...f, dpo_reports: e.target.checked,
+                      use_dpo: e.target.checked ? f.use_dpo : false }))} />
+                  <div>
+                    <div style={styles.methodLabel}>Code accuracy (DPO)</div>
+                    <div style={styles.methodDesc}>In this batch's results, reports, Excel and analytics.</div>
+                  </div>
+                </label>
+                <label style={{ ...styles.methodOption, marginLeft: 26, opacity: form.dpo_reports ? 1 : 0.5 }}>
+                  <input type="checkbox" checked={form.use_dpo} disabled={!form.dpo_reports}
+                    onChange={e => setForm(f => ({ ...f, use_dpo: e.target.checked }))} />
+                  <div>
+                    <div style={styles.methodLabel}>Also show it to coders</div>
+                    <div style={styles.methodDesc}>Off: only trainers see it.</div>
+                  </div>
+                </label>
+              </>
             )}
           </div>
         )}

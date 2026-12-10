@@ -70,48 +70,50 @@ class TestBatchCreation:
         assert r.status_code == 200
         assert "Late Joiner" in r.json()["added"]
 
-    def test_both_scoring_disabled_returns_400(self, client, db):
+    def test_the_score_always_runs(self, client, db):
+        """The Grading Score checkbox was read by nothing; it is gone (2026-12)."""
         seed_charts(db, count=10)
         payload = {
-            "name": "Bad Batch", "specialty": "IP-DRG",
+            "name": "Old client", "specialty": "IP-DRG",
             "categories": [], "difficulties": [], "charts_per_coder": 3,
             "coders": [{"name": "Alice", "emp_id": "E1"}],
             "created_by": "trainer", "use_weighted": False, "use_dpo": False,
             "is_direct_assignment": False,
         }
         r = client.post("/practicelab/batches", json=payload)
-        assert r.status_code == 400
+        assert r.status_code == 200
+        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
+        assert created["use_weighted"] is True
+        assert created["dpo_reports"] is True and created["use_dpo"] is False
 
-    def test_dpo_is_allowed_for_eligible_op_batch(self, client, db):
+    def test_dpo_is_on_in_reports_by_default_and_coders_opt_in(self, client, db):
         seed_charts(db, specialty="Surgery", count=2)
         payload = {
             "name": "OP Batch", "specialty": "Surgery",
             "categories": [], "difficulties": [], "charts_per_coder": 1,
             "coders": [{"name": "Alice", "emp_id": "E1"}],
-            "created_by": "trainer", "use_weighted": False, "use_dpo": True,
+            "created_by": "trainer", "use_dpo": True,
             "is_direct_assignment": False,
         }
         r = client.post("/practicelab/batches", json=payload)
         assert r.status_code == 200
-        batch_id = r.json().get("id") or r.json().get("batch_id")
-        created = client.get(f"/practicelab/batches/{batch_id}").json()
-        assert created["use_weighted"] is False
+        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
+        assert created["dpo_reports"] is True
         assert created["use_dpo"] is True
 
-    def test_dpo_is_forced_off_for_non_dpo_specialty(self, client, db):
+    def test_coders_cannot_see_dpo_the_reports_do_not_carry(self, client, db):
         seed_charts(db, specialty="ED Profee", count=2)
         payload = {
             "name": "EDP Batch", "specialty": "ED Profee",
             "categories": [], "difficulties": [], "charts_per_coder": 1,
             "coders": [{"name": "Alice", "emp_id": "E1"}],
-            "created_by": "trainer", "use_weighted": False, "use_dpo": True,
+            "created_by": "trainer", "use_dpo": True, "dpo_reports": False,
             "is_direct_assignment": False,
         }
         r = client.post("/practicelab/batches", json=payload)
         assert r.status_code == 200
-        batch_id = r.json().get("id") or r.json().get("batch_id")
-        created = client.get(f"/practicelab/batches/{batch_id}").json()
-        assert created["use_weighted"] is True
+        created = client.get(f"/practicelab/batches/{r.json()['batch_id']}").json()
+        assert created["dpo_reports"] is False
         assert created["use_dpo"] is False
 
     def test_batch_list_returns_created_batch(self, client, db):

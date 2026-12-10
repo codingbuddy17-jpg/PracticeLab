@@ -68,24 +68,16 @@ class TestSpecialtyMix:
 
 
 class TestProcedureLabel:
-    """PCS and CPT are different code sets; "Procedure accuracy" reads as
-    whichever the trainer's own specialty uses, which is a guess."""
+    """One name in every specialty (user, 2026-12): the procedure element reads
+    "Procedure" whether its codes are PCS, CPT or both."""
 
-    def test_ip_only_says_pcs(self, client, db):
-        b = _batch(db, "IP Only")
-        _result(db, b, _chart(db, "IP970"), 90)
-        assert _get(client)["proc_label"] == "PCS accuracy"
-
-    def test_outpatient_only_says_cpt(self, client, db):
-        b = _batch(db, "OP Only", Specialty.SDS)
-        _result(db, b, _chart(db, "SDS970", Specialty.SDS), 90)
-        assert _get(client)["proc_label"] == "CPT accuracy"
-
-    def test_a_mix_says_both(self, client, db):
-        b = _batch(db, "Mixed")
-        _result(db, b, _chart(db, "IP971"), 90)
-        _result(db, b, _chart(db, "SDS971", Specialty.SDS), 90)
-        assert _get(client)["proc_label"] == "Procedure accuracy (PCS + CPT)"
+    @pytest.mark.parametrize("specs", [
+        ("IP970",), ("SDS970",), ("IP971", "SDS971")], ids=["ip", "outpatient", "mix"])
+    def test_every_mix_says_procedure(self, client, db, specs):
+        b = _batch(db, "Proc " + "-".join(specs))
+        for n in specs:
+            _result(db, b, _chart(db, n, Specialty.SDS if n.startswith("SDS") else Specialty.IP_DRG), 90)
+        assert _get(client)["proc_label"] == "Procedure accuracy"
 
 
 class TestHistoryDistinguishesDirect:

@@ -23,13 +23,13 @@ export function ResultsView({ batchId }: any) {
 
   useEffect(() => { reload() }, [reload])
 
-  // Trainers always see Accuracy (DPO) where the specialty computes it; the
-  // batch switch decides only whether CODERS see theirs (the user, 2026-12).
-  // Nothing is re-graded either way — the figures are always recorded.
-  async function setCoderDpo(on: boolean) {
+  // Two switches (user, 2026-12): code accuracy (DPO) in this batch's
+  // reports, on by default; and, only while that is on, whether CODERS see
+  // theirs. Nothing is re-graded either way — the figures are always recorded.
+  async function setDpo(reports: boolean, coders: boolean) {
     try {
-      await setBatchScoring(batchId, true, on)
-      toast.success(on ? 'Coders will now see their Accuracy (DPO)' : 'Accuracy (DPO) hidden from coders')
+      await setBatchScoring(batchId, true, reports && coders, reports)
+      toast.success('Code accuracy (DPO) setting saved')
       reload()
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || 'Could not change the DPO setting')
@@ -39,7 +39,7 @@ export function ResultsView({ batchId }: any) {
   if (loading) return <div style={styles.center}><Loader size={24} /></div>
   if (!data) return <div style={styles.center}>No results yet</div>
 
-  const { batch_summary: bs, coder_summaries, is_ip, dpo_shown, dpo_available, dpo_to_coders } = data
+  const { batch_summary: bs, coder_summaries, dpo_shown, dpo_to_coders, dpo_supported, dpo_reports } = data
 
   // The per-chart DPO column only earns its width when the batch is scored on
   // DPO and at least one chart actually carries a figure — a specialty that
@@ -48,14 +48,19 @@ export function ResultsView({ batchId }: any) {
     (c: any) => (c.charts || []).some((ch: any) => ch.dpo_overall_accuracy != null))
   const chartCols = showChartDpo ? '100px 1fr 90px 110px 70px' : '100px 1fr 100px 70px'
 
-  // The coder-visibility switch is offered wherever DPO was recorded.
-  const dpoAvailable = !!dpo_shown && !!dpo_available
+  // The batch DPO figures, and the elements that applied, in reading order.
+  const bdpo = dpo_shown ? bs.dpo : null
+  const dpoElements: [string, string][] = ([['em', 'E/M code'], ['dx', 'Dx'], ['poa', 'POA'],
+    ['proc', 'Procedure'], ['drg', 'DRG']] as [string, string][])
+    .filter(([k]) => bdpo && bdpo[`${k}_total`])
+  const showCoderDpo = !!bdpo
+  const coderCols = showCoderDpo ? '2fr 80px 120px 140px 80px' : '2fr 80px 120px 80px'
 
   function copySummary() {
     const lines = [
       `Batch: ${data.batch_name}`,
       `Coders: ${bs.total_coders}  Passed: ${bs.passed}  Failed: ${bs.failed}`,
-      `Coder Pass Rate: ${bs.pass_rate}%  Avg Grading Score: ${bs.avg_score}%`,
+      `Average Score: ${bs.avg_score}%` + (bdpo?.overall_accuracy != null ? `  Code Accuracy (DPO): ${bdpo.overall_accuracy}%` : ''),
     ]
     if (bs.top_missed_codes?.length) {
       lines.push(`Top Missed: ${bs.top_missed_codes.map((m: any) => `${m.code} (${m.count}×)`).join(', ')}`)
@@ -118,20 +123,21 @@ export function ResultsView({ batchId }: any) {
           switch lived on the create form and could not be reached again, and
           the Scoring Config screen has a similarly named setting that governs
           the specialty defaults rather than this batch. */}
-      {dpoAvailable && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+      {dpo_supported && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap',
                       background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 8,
-                      padding: '10px 14px', marginBottom: 12 }}>
-          <span style={{ fontSize: 13, color: '#6b21a8' }}>
-            {dpo_to_coders
-              ? 'Coders in this batch see their Accuracy (DPO) with their results.'
-              : 'Coders in this batch do not see their Accuracy (DPO). You always do.'}
-          </span>
-          <button style={{ ...styles.outlineBtn, fontSize: 12, padding: '5px 12px',
-                           borderColor: '#c084fc', color: '#7c3aed' }}
-            onClick={() => setCoderDpo(!dpo_to_coders)}>
-            {dpo_to_coders ? 'Hide from coders' : 'Show to coders'}
-          </button>
+                      padding: '8px 14px', marginBottom: 12, fontSize: 13, color: '#6b21a8' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <input type="checkbox" checked={!!dpo_reports}
+              onChange={e => setDpo(e.target.checked, !!dpo_to_coders)} />
+            Code accuracy (DPO) in results and reports
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: dpo_reports ? 'pointer' : 'default',
+                          opacity: dpo_reports ? 1 : 0.5 }}>
+            <input type="checkbox" checked={!!dpo_to_coders} disabled={!dpo_reports}
+              onChange={e => setDpo(true, e.target.checked)} />
+            Show to coders
+          </label>
         </div>
       )}
 
@@ -139,11 +145,23 @@ export function ResultsView({ batchId }: any) {
 
       <div style={styles.statsRow}>
         <div style={styles.statCard}><div style={styles.statValue}>{bs.total_coders}</div><div style={styles.statLabel}>Coders</div></div>
+        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Average Score</div></div>
         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#16a34a' }}>{bs.passed}</div><div style={styles.statLabel}>Passed</div></div>
         <div style={styles.statCard}><div style={{ ...styles.statValue, color: '#dc2626' }}>{bs.failed}</div><div style={styles.statLabel}>Failed</div></div>
-        <div style={styles.statCard}><div style={styles.statValue}>{bs.pass_rate}%</div><div style={styles.statLabel}>Coder Pass Rate</div></div>
-        <div style={{ ...styles.statCard, background: '#fffbeb', borderLeft: '3px solid #f59e0b' }}><div style={styles.statValue}>{bs.avg_score}%</div><div style={styles.statLabel}>Avg Grading Score</div></div>
+        {bdpo?.overall_accuracy != null && (
+          <div style={{ ...styles.statCard, background: '#eef2ff', borderLeft: '3px solid #6366f1' }}><div style={styles.statValue}>{bdpo.overall_accuracy}%</div><div style={styles.statLabel}>Code Accuracy (DPO)</div></div>
+        )}
       </div>
+      {dpoElements.length > 0 && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '-8px 0 18px' }}>
+          {dpoElements.map(([k, label]) => (
+            <div key={k} style={{ background: '#f5f7ff', border: '1px solid #e0e7ff', borderRadius: 8, padding: '6px 14px', textAlign: 'center', minWidth: 84 }}>
+              <div style={{ fontSize: 15, fontWeight: 800, color: '#3730a3' }}>{bdpo[`${k}_accuracy`] == null ? 'NA' : `${bdpo[`${k}_accuracy`]}%`}</div>
+              <div style={{ fontSize: 10, color: '#6b7280', fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.4 }}>{label}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Error breakdown panel */}
       {(bs.error_type_counts && Object.keys(bs.error_type_counts).length > 0) && (() => {
@@ -185,10 +203,11 @@ export function ResultsView({ batchId }: any) {
 
       {/* Coder summary table */}
       <div style={styles.table}>
-        <div style={{ ...styles.tableHeader, gridTemplateColumns: '2fr 80px 120px 80px' }}>
+        <div style={{ ...styles.tableHeader, gridTemplateColumns: coderCols }}>
           <span>Coder</span>
           <span style={{ textAlign: 'center' }}>Charts</span>
-          <span style={{ textAlign: 'center' }}>Avg Grading Score</span>
+          <span style={{ textAlign: 'center' }}>Average Score</span>
+          {showCoderDpo && <span style={{ textAlign: 'center' }}>Code Accuracy (DPO)</span>}
           <span style={{ textAlign: 'center' }}>Result</span>
         </div>
 
@@ -199,7 +218,7 @@ export function ResultsView({ batchId }: any) {
               {/* Coder row */}
               <div
                 className={i % 2 === 1 ? 'pl-tr-alt' : 'pl-tr'}
-                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: '2fr 80px 120px 80px', alignItems: 'center' }}
+                style={{ ...styles.tableRow, cursor: 'pointer', gridTemplateColumns: coderCols, alignItems: 'center' }}
                 onClick={() => { setExpanded(isOpen ? null : c.coder_name); setExpandedChart(null) }}
               >
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
@@ -207,7 +226,8 @@ export function ResultsView({ batchId }: any) {
                   {c.coder_name}
                 </span>
                 <span style={{ textAlign: 'center', color: '#374151' }}>{c.chart_count}</span>
-                <span style={{ textAlign: 'center', fontWeight: 700, color: scoreColor(c.avg_total) }}>{c.avg_total}%</span>
+                <span style={{ textAlign: 'center', fontWeight: 700, color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total) }}>{c.avg_total == null ? '—' : `${c.avg_total}%`}</span>
+                {showCoderDpo && <span style={{ textAlign: 'center', fontWeight: 700, color: '#3730a3' }}>{c.cumulative_dpo?.overall_accuracy == null ? 'NA' : `${c.cumulative_dpo.overall_accuracy}%`}</span>}
                 <span style={{ textAlign: 'center' }}>
                   {(() => { const b = pfBadge(c.pass_fail); return <span style={{ fontWeight: 700, color: b.color, background: b.bg, padding: '2px 8px', borderRadius: 10, fontSize: 12 }}>{b.label}</span> })()}
                 </span>
@@ -238,13 +258,12 @@ export function ResultsView({ batchId }: any) {
                     }}>
                       {[
                         { value: String(c.charts_scored ?? c.chart_count), label: 'Charts Graded', color: '#374151', bg: '#f8faff' },
-                        { value: `${c.avg_total}%`, label: 'Grading Score', color: scoreColor(c.avg_total), extra: gradingMetricStyle },
-                        { value: `${c.charts_passed ?? 0}/${c.charts_scored ?? c.chart_count}`, label: 'Charts Passed', color: pfBadge(c.pass_fail).color, bg: '#f8faff' },
+                        { value: c.avg_total == null ? '—' : `${c.avg_total}%`, label: 'Average Score', color: c.avg_total == null ? '#6b7280' : scoreColor(c.avg_total), extra: gradingMetricStyle },
                         ...(dpo_shown && c.cumulative_dpo ? [
-                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Overall accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
-                          c.cumulative_dpo.dx_total > 0 ? { value: `${c.cumulative_dpo.dx_accuracy}%`, label: 'Diagnosis accuracy', color: scoreColor(c.cumulative_dpo.dx_accuracy), extra: accuracyMetricStyle } : null,
-                          c.cumulative_dpo.proc_total > 0 ? { value: `${c.cumulative_dpo.proc_accuracy}%`, label: 'Procedure accuracy', color: scoreColor(c.cumulative_dpo.proc_accuracy), extra: accuracyMetricStyle } : null,
-                          is_ip && c.cumulative_dpo.drg_total > 0 ? { value: `${c.cumulative_dpo.drg_accuracy}%`, label: 'DRG accuracy', color: scoreColor(c.cumulative_dpo.drg_accuracy), extra: accuracyMetricStyle } : null,
+                          c.cumulative_dpo.overall_accuracy != null ? { value: `${c.cumulative_dpo.overall_accuracy}%`, label: 'Code accuracy (DPO)', color: scoreColor(c.cumulative_dpo.overall_accuracy), extra: accuracyMetricStyle } : null,
+                          ...dpoElements.filter(([k]) => c.cumulative_dpo[`${k}_total`] > 0).map(([k, label]) => ({
+                            value: c.cumulative_dpo[`${k}_accuracy`] == null ? 'NA' : `${c.cumulative_dpo[`${k}_accuracy`]}%`,
+                            label, color: scoreColor(c.cumulative_dpo[`${k}_accuracy`] ?? 0), extra: accuracyMetricStyle })),
                         ] : []),
                       ].filter(Boolean).map((s: any, si) => (
                         <div key={si} style={{

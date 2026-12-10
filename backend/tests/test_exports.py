@@ -351,7 +351,7 @@ class TestBatchAnalyticsExport:
     def test_columns_are_the_performance_view_not_the_roster(self, client, batch_with_results):
         ws = _is_workbook(client.get("/practicelab/analytics/by-batch.xlsx")).worksheets[0]
         headers = [c.value for c in ws[1]]
-        for expected in ("Batch", "Specialty", "Avg Grading Score %", "Chart Pass Rate %",
+        for expected in ("Batch", "Specialty", "Average Score %", "Chart Pass Rate %",
                          "Pass Mark %", "Graded Results", "Below Target"):
             assert expected in headers
         assert "Cycles" not in headers, "that is the roster export's column"
@@ -361,7 +361,7 @@ class TestBatchAnalyticsExport:
         assert ws.max_row == 2
         row = {c.value: ws.cell(2, i + 1).value for i, c in enumerate(ws[1])}
         assert row["Batch"] == "Export Batch"
-        assert row["Avg Grading Score %"] == 90
+        assert row["Average Score %"] == 90
         assert row["Chart Pass Rate %"] == 100.0
 
     def test_pass_mark_travels_with_the_score(self, client, batch_with_results):

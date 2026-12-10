@@ -16,39 +16,83 @@ from models import (
 from services.excel_service import export_batch_results
 from services.grading_engine import finalize_ip_score
 from services.pdf_report_service import generate_batch_report_pdf
-from .shared import _is_ip, _uses_dpo
+from .shared import _is_ip, _uses_dpo, dpo_reported
 from services.download_headers import content_disposition
 
 router = APIRouter()
 
 
-def coders_passing(results) -> tuple:
+def pass_mark(db, specialty) -> float:
+    """The pass mark a specialty's charts and coders are judged on."""
+    from .analytics import _pass_thresholds
+    value = getattr(specialty, "value", specialty)
+    mark = _pass_thresholds(db).get(value, 80)
+    return int(mark) if float(mark).is_integer() else mark
+
+
+def coders_passing(results, mark) -> tuple:
     """(coders who passed, coders with anything scored) for a set of results."""
     by_coder: dict = {}
     for r in results:
         if r.total_score is None:
             continue
-        d = by_coder.setdefault(r.coder_name, {"scored": 0, "passed": 0})
-        d["scored"] += 1
-        if r.pass_fail and r.pass_fail.value == "PASS":
-            d["passed"] += 1
-    passed = sum(1 for d in by_coder.values()
-                 if coder_verdict(d["passed"], d["scored"]) == "PASS")
+        by_coder.setdefault(r.coder_name, []).append(r.total_score)
+    passed = sum(1 for s in by_coder.values()
+                 if coder_verdict(sum(s) / len(s), mark) == "PASS")
     return passed, len(by_coder)
 
 
-def coder_verdict(charts_passed: int, charts_scored: int) -> str:
+def coder_verdict(average_score, mark) -> str:
     """
-    Whether a coder passed the batch: a majority of their scored charts.
+    Whether a coder passed the batch: their AVERAGE score is at or above the
+    pass mark (user, 2026-12) — the number they are shown decides it.
 
-    Written once because two screens report it. The results tab and the
-    insights panel each had their own idea of what "passed" counted, and the
-    insights one counted CHARTS while sitting under a heading that said Coders
-    — so a batch with two coders could report three passed.
+    The one rule for every screen, PDF, workbook and analytics view. It
+    replaced "more than half of their charts passed", which could fail a coder
+    averaging above the mark (or pass one below it) and was computed in three
+    places that did not agree.
     """
-    if not charts_scored:
+    if average_score is None:
         return "PENDING"
-    return "PASS" if charts_passed > charts_scored / 2 else "FAIL"
+    return "PASS" if round(average_score, 1) >= mark else "FAIL"
+
+
+DPO_PARTS = ("dx", "poa", "proc", "em")
+
+
+def pool_dpo(results, is_ip: bool) -> Optional[dict]:
+    """
+    Code accuracy (DPO) pooled over a set of graded rows: correct codes over
+    all codes, never an average of chart percentages. Parts that never
+    applied come back None, so they print NA rather than 0%. DRG accuracy is
+    its own line (inpatient), counted per chart and kept out of the overall.
+    """
+    c = {p: 0 for p in DPO_PARTS}
+    n = {p: 0 for p in DPO_PARTS}
+    drg_ok = drg_n = 0
+    seen = False
+    for r in results:
+        for p in DPO_PARTS:
+            tot = getattr(r, f"dpo_{p}_total", None)
+            if tot is not None:
+                seen = True
+                n[p] += tot
+                c[p] += getattr(r, f"dpo_{p}_correct", None) or 0
+        if is_ip and r.total_score is not None:
+            # An unflagged chart had nothing that could move its DRG, so it
+            # counts as right; a pending one counts nowhere until decided.
+            drg_ok += 0 if (r.drg_reviewed and r.drg_override == "Y") else 1
+            drg_n += 1
+    if not seen:
+        return None
+    acc = lambda a, b: round(a / b * 100, 1) if b else None
+    out = {f"{p}_accuracy": acc(c[p], n[p]) for p in DPO_PARTS}
+    out.update({f"{p}_correct": c[p] for p in DPO_PARTS})
+    out.update({f"{p}_total": n[p] for p in DPO_PARTS})
+    out["drg_accuracy"] = acc(drg_ok, drg_n) if is_ip else None
+    out["drg_correct"], out["drg_total"] = drg_ok, drg_n
+    out["overall_accuracy"] = acc(sum(c.values()), sum(n.values()))
+    return out
 
 
 @router.get("/batches/{batch_id}/drg-review")
@@ -171,10 +215,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
                .join(Chart).all())
 
     is_ip = _is_ip(batch.specialty)
-    # Trainers always see Accuracy (DPO) where the specialty computes it (the
-    # user, 2026-12). The batch switch decides only what the CODER sees.
-    use_dpo = _uses_dpo(batch.specialty)          # computed and shown to trainers
+    # Trainers see code accuracy (DPO) unless the batch switched it off
+    # (dpo_reports, default on); use_dpo decides only what the CODER sees.
+    use_dpo = dpo_reported(batch)
     dpo_to_coders = bool(getattr(batch, "use_dpo", False) and use_dpo)
+    mark = pass_mark(db, batch.specialty)
 
     coder_map: dict[str, dict] = {}
     for r in results:
@@ -184,12 +229,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
                 "coder_name": name, "chart_count": 0,
                 "pdx_sum": 0, "sdx_sum": 0, "pcs_sum": 0,
                 "cpt_sum": 0, "drg_sum": 0, "total_sum": 0, "total_cnt": 0,
-                "pass_count": 0, "charts": [],
-                # Raw DPO counts for correct cumulative (sum not avg-of-avgs)
-                "dpo_dx_correct": 0, "dpo_dx_total": 0,
-                "dpo_poa_correct": 0, "dpo_poa_total": 0,
-                "dpo_proc_correct": 0, "dpo_proc_total": 0,
-                "drg_correct": 0, "drg_total": 0,
+                "pass_count": 0, "charts": [], "rows": [],
             }
         d = coder_map[name]
         d["chart_count"] += 1
@@ -203,18 +243,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
             d["total_cnt"] += 1
         if r.pass_fail and r.pass_fail.value == "PASS":
             d["pass_count"] += 1
-        if use_dpo and r.dpo_dx_total is not None:
-            d["dpo_dx_correct"] += r.dpo_dx_correct or 0
-            d["dpo_dx_total"] += r.dpo_dx_total
-        if use_dpo and r.dpo_poa_total is not None:
-            d["dpo_poa_correct"] += r.dpo_poa_correct or 0
-            d["dpo_poa_total"] += r.dpo_poa_total
-        if use_dpo and r.dpo_proc_total is not None:
-            d["dpo_proc_correct"] += r.dpo_proc_correct or 0
-            d["dpo_proc_total"] += r.dpo_proc_total
-        if use_dpo and is_ip and r.drg_score is not None:
-            d["drg_correct"] += 1 if (r.drg_score or 0) > 0 else 0
-            d["drg_total"] += 1
+        d["rows"].append(r)
 
         d["charts"].append({
             "chart_number": r.chart.chart_number,
@@ -235,6 +264,7 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
             "dpo_poa_accuracy": r.dpo_poa_accuracy if use_dpo else None,
             "dpo_proc_accuracy": r.dpo_proc_accuracy if use_dpo else None,
             "dpo_overall_accuracy": r.dpo_overall_accuracy if use_dpo else None,
+            "dpo_em_accuracy": r.dpo_em_accuracy if use_dpo else None,
             "feedback": [
                 {"section": f.section.value, "issue_type": f.issue_type.value,
                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
@@ -242,25 +272,13 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
             ],
         })
 
-    def _dpo_acc(correct, total):
-        if not total:
-            return None
-        return round(correct / total * 100, 1)
-
     coder_summaries = []
     for d in coder_map.values():
         cnt = d["chart_count"] or 1
-        scored_cnt = d["total_cnt"] or 1
-        total_avg = round(d["total_sum"] / scored_cnt, 1)
-
-        # Cumulative DPO: sum raw counts then compute accuracy
-        dx_acc = _dpo_acc(d["dpo_dx_correct"], d["dpo_dx_total"])
-        poa_acc = _dpo_acc(d["dpo_poa_correct"], d["dpo_poa_total"])
-        proc_acc = _dpo_acc(d["dpo_proc_correct"], d["dpo_proc_total"])
-        drg_acc = _dpo_acc(d["drg_correct"], d["drg_total"])
-        total_opp = d["dpo_dx_total"] + d["dpo_poa_total"] + d["dpo_proc_total"]
-        total_correct = d["dpo_dx_correct"] + d["dpo_poa_correct"] + d["dpo_proc_correct"]
-        overall_acc = _dpo_acc(total_correct, total_opp)
+        total_avg = round(d["total_sum"] / d["total_cnt"], 1) if d["total_cnt"] else None
+        # Pooled over the coder's charts: correct codes over all codes.
+        cum = pool_dpo(d["rows"], is_ip) if use_dpo else None
+        g = (cum or {}).get
 
         coder_summaries.append({
             "coder_name": d["coder_name"],
@@ -268,24 +286,13 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
             "charts_scored": d["total_cnt"],
             "charts_passed": d["pass_count"],
             "avg_total": total_avg,
-            "pass_fail": coder_verdict(d["pass_count"], d["total_cnt"]),
-            # Cumulative DPO (correct methodology)
-            "cumulative_dpo": {
-                "dx_accuracy": dx_acc,
-                "poa_accuracy": poa_acc,
-                "proc_accuracy": proc_acc,
-                "drg_accuracy": drg_acc,
-                "overall_accuracy": overall_acc,
-                "dx_correct": d["dpo_dx_correct"], "dx_total": d["dpo_dx_total"],
-                "poa_correct": d["dpo_poa_correct"], "poa_total": d["dpo_poa_total"],
-                "proc_correct": d["dpo_proc_correct"], "proc_total": d["dpo_proc_total"],
-                "drg_correct": d["drg_correct"], "drg_total": d["drg_total"],
-            } if d["dpo_dx_total"] or d["dpo_proc_total"] else None,
-            # Keep legacy per-chart DPO fields for existing chart-level display
-            "dpo_dx_accuracy": dx_acc,
-            "dpo_poa_accuracy": poa_acc,
-            "dpo_proc_accuracy": proc_acc,
-            "dpo_overall_accuracy": overall_acc,
+            "pass_fail": coder_verdict(total_avg, mark),
+            "cumulative_dpo": cum,
+            # Legacy flat fields, read by existing chart-level displays
+            "dpo_dx_accuracy": g("dx_accuracy"),
+            "dpo_poa_accuracy": g("poa_accuracy"),
+            "dpo_proc_accuracy": g("proc_accuracy"),
+            "dpo_overall_accuracy": g("overall_accuracy"),
             "charts": d["charts"],
         })
 
@@ -318,6 +325,8 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
         "use_dpo": dpo_to_coders,
         "dpo_to_coders": dpo_to_coders,
         "dpo_shown": use_dpo,
+        "dpo_supported": _uses_dpo(batch.specialty),
+        "dpo_reports": getattr(batch, "dpo_reports", True) is not False,
         # Whether DPO figures EXIST for this batch, which is not the same
         # question as whether they are being shown. They are computed for every
         # chart whose specialty supports it, whatever the batch flag says — so
@@ -334,10 +343,11 @@ def get_batch_results(batch_id: int, db: Session = Depends(get_db)):
             # stated rather than left to be inferred from context.
             "pass_rate": round(passed_coders / total_coders * 100, 1) if total_coders else 0,
             "pass_rate_basis": "coder",
-            # A coder passes the batch by passing MORE THAN HALF their charts —
-            # a majority rule, not a score threshold. Stated because it is a
-            # third distinct meaning of "pass" and appears nowhere in the UI.
-            "coder_pass_rule": "majority of charts passed",
+            # A coder passes the batch when their average score reaches the
+            # pass mark (user, 2026-12; it was a majority of charts before).
+            "coder_pass_rule": "average score at or above the pass mark",
+            "pass_mark": mark,
+            "dpo": pool_dpo(results, is_ip) if use_dpo else None,
             "avg_score": round(sum(all_totals) / len(all_totals), 1) if all_totals else 0,
             "top_missed_codes": [{"code": c, "count": n} for c, n in top_missed],
             "error_type_counts": error_type_counts,
@@ -357,6 +367,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
                .filter(GradingResult.batch_id == batch_id)
                .join(Chart).all())
 
+    show_dpo = dpo_reported(batch)
     rows = []
     for r in results:
         rows.append({
@@ -370,6 +381,7 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
             "drg_score": r.drg_score,
             "total_score": r.total_score,
             "pass_fail": getattr(r.pass_fail, "value", r.pass_fail),
+            "dpo": pool_dpo([r], _is_ip(batch.specialty)) if show_dpo else None,
             "feedback": [
                 {"section": f.section.value, "issue_type": f.issue_type.value,
                  "ak_code": f.ak_code, "coder_code": f.coder_code, "detail": f.detail}
@@ -381,7 +393,6 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
     # configuration the grader used; and the review sheet is the classified
     # side-by-side the review screens show, built once per submitted session.
     from services.grading_engine import cfg_from_db, DEFAULT_IP_CFG, DEFAULT_OP_CFG
-    from .shared import _is_ip
     kind = "IP" if _is_ip(batch.specialty) else "OP"
     cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == kind).first()
     cfg = cfg_from_db(cfg_row) if cfg_row else (DEFAULT_IP_CFG if kind == "IP" else DEFAULT_OP_CFG)
@@ -406,8 +417,17 @@ def export_results(batch_id: int, db: Session = Depends(get_db)):
 
     for row in rows:
         row["coder_notes"] = notes.get((row["coder_name"], row["chart_number"]), "")
+    dpo = None
+    if show_dpo:
+        by_coder: dict = {}
+        for r in results:
+            by_coder.setdefault(r.coder_name, []).append(r)
+        is_ip = _is_ip(batch.specialty)
+        dpo = {"batch": pool_dpo(results, is_ip),
+               "coders": {n: pool_dpo(rs, is_ip) for n, rs in by_coder.items()}}
     excel_bytes = export_batch_results(batch.name, rows, weights=weights, review=review,
-                                       pass_mark=getattr(cfg, "pass_threshold", None))
+                                       pass_mark=pass_mark(db, batch.specialty),
+                                       specialty=batch.specialty.value, dpo=dpo)
     return StreamingResponse(
         io.BytesIO(excel_bytes),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -438,10 +458,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
 
     is_ip = _is_ip(batch.specialty)
 
-    # Load configured pass threshold for this specialty
-    specialty_type = "IP" if is_ip else "OP"
-    cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == specialty_type).first()
-    pass_threshold = (cfg_row.pass_threshold or 80) if cfg_row else 80
+    # The specialty's own pass mark — this once read IP or OP only, so E/M
+    # and ED Single Path batches were judged on the OP mark.
+    pass_threshold = pass_mark(db, batch.specialty)
 
     scores = [r.total_score for r in results]
     n_passed = sum(1 for r in results if r.pass_fail and r.pass_fail.value == "PASS")
@@ -451,7 +470,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
     # A batch is a cohort, so its headline rate is the share of CODERS who
     # passed. The chart rate is still computed above and still reported, but it
     # belongs to a coder's own report, where charts are what is being discussed.
-    coders_passed, coders_scored = coders_passing(results)
+    coders_passed, coders_scored = coders_passing(results, pass_threshold)
     coder_pass_rate = round(coders_passed / coders_scored * 100, 1) if coders_scored else 0
 
     prior = (db.query(Batch)
@@ -473,7 +492,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
             # The comparison has to be on the basis being shown, or a batch
             # would be judged better or worse than the last one by a figure the
             # screen never displays.
-            _pp, _ps = coders_passing(prior_res)
+            _pp, _ps = coders_passing(prior_res, pass_threshold)
             if _ps:
                 prior_coder_rate = round(_pp / _ps * 100, 1)
             prior_name = prior.name
@@ -483,6 +502,8 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
     issue_counts = Counter(f.issue_type.value for f in all_fb)
     section_counts = Counter(f.section.value for f in all_fb)
     missed_counts = Counter(f.ak_code for f in all_fb if f.issue_type.value == "Missed" and f.ak_code)
+    missed_sections = {f.ak_code: f.section for f in all_fb
+                       if f.issue_type.value == "Missed" and f.ak_code}
 
     by_issue_type = [
         {"type": t, "count": c, "pct": round(c / total_fb * 100, 1) if total_fb else 0}
@@ -492,7 +513,10 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
         {"section": s, "count": c, "pct": round(c / total_fb * 100, 1) if total_fb else 0}
         for s, c in sorted(section_counts.items(), key=lambda x: -x[1])
     ]
-    top_missed_codes = [{"code": c, "count": n} for c, n in missed_counts.most_common(7)]
+    # Described the same way as the coder report: the batch PDF printed
+    # "What it is" and "Chapter" columns that nothing ever filled.
+    from .analytics import _described_missed
+    top_missed_codes = _described_missed(db, missed_counts, missed_sections, top=7)
 
     cat_map: dict = {}
     for r in results:
@@ -556,7 +580,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
     for r in results:
         cn = r.coder_name
         if cn not in coder_results:
-            coder_results[cn] = {"scores": [], "passed": 0, "total": 0, "feedback": [], "section_errors": {}}
+            coder_results[cn] = {"scores": [], "passed": 0, "total": 0, "feedback": [],
+                                 "section_errors": {}, "rows": []}
+        coder_results[cn]["rows"].append(r)
         coder_results[cn]["scores"].append(r.total_score)
         coder_results[cn]["total"] += 1
         if r.pass_fail and r.pass_fail.value == "PASS":
@@ -572,6 +598,7 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
             if r.total_score is not None:
                 prior_coder_scores.setdefault(r.coder_name, []).append(r.total_score)
 
+    show_dpo = dpo_reported(batch)
     n_coders = len(coder_results)
     n_distinct_charts = len(set(r.chart_id for r in results))
 
@@ -608,6 +635,8 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
             "section_errors": d["section_errors"],
             "top_missed_codes": [c for c, _ in missed_c.most_common(3)],
             "total_feedback_items": total_coder_fb,
+            "pass_fail": coder_verdict(coder_avg, pass_threshold),
+            "dpo": pool_dpo(d["rows"], is_ip) if show_dpo else None,
         })
 
     ranked_coders = sorted(coder_insights, key=lambda x: -x["avg_score"])
@@ -647,6 +676,9 @@ def get_batch_insights(batch_id: int, db: Session = Depends(get_db)):
         "specialty": batch.specialty.value,
         "is_ip": is_ip,
         "pass_threshold": pass_threshold,
+        # Code accuracy (DPO) pooled over the batch, or None when the batch
+        # has it switched off or the specialty does not compute it.
+        "dpo": pool_dpo(results, is_ip) if show_dpo else None,
         "batch_summary": {
             "total_graded": len(results),
             "n_coders": n_coders,

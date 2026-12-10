@@ -4,7 +4,7 @@ The single-specialty deep dive behind Tab 2.
 It is the only place that puts library capacity, participation and outcome in
 one payload, so the things worth pinning are the ones that come from combining
 them: readiness counts charts with a key (and knows which table the key lives
-in), a coder "clears" by a majority rule rather than an average, and a chart is
+in), a coder "clears" on their average score against the pass mark, and a chart is
 only called easy or hard once enough people have attempted it.
 """
 from datetime import datetime
@@ -103,22 +103,23 @@ class TestLibrary:
 
 
 class TestOutcome:
-    def test_coder_clear_rate_is_a_majority_rule_not_an_average(self, client, db):
+    def test_coder_clear_rate_is_the_average_rule(self, client, db):
         """
-        One coder, three charts, two passed. Their AVERAGE (60) is well under
-        the 80 pass mark, yet they cleared — because clearing means passing
-        more charts than not. The two figures disagree by design, so the
-        payload names the rule it used.
+        One coder, three charts, two passed. Their AVERAGE (60) is under the
+        80 pass mark, so they did not clear: a coder passes on the average
+        score they can see (user, 2026-12), not on passing most charts. The
+        chart rate and the coder rate still differ, so the payload names the
+        rule it used.
         """
         b = _batch(db, "B1")
         for n, score in (("IP710", 90), ("IP711", 90), ("IP712", 0)):
             _result(db, b, _chart(db, n, key=True), "Asha R", "E1", score)
         body = client.get(URL, params={"specialty": "IP-DRG"}).json()
         perf = body["performance"]
-        assert perf["coder_clear_rate"] == 100.0
+        assert perf["coder_clear_rate"] == 0.0
         assert perf["chart_pass_rate"] == pytest.approx(66.7, abs=0.1)
         assert perf["avg_score"] == 60.0
-        assert perf["coder_clear_rule"] == "majority of charts passed"
+        assert perf["coder_clear_rule"] == "average score at or above the pass mark"
 
     def test_emp_id_is_the_coder_identity(self, client, db):
         """Two spellings of one person must not become two coders."""
@@ -238,7 +239,7 @@ class TestCoderPassRateBySpecialty:
     describes the work; "3 of 8 coders passed" describes the people you would
     put in a room, which is what an attention banner is for.
 
-    A coder passes by passing MORE THAN HALF their charts — the same majority
+    A coder passes when their AVERAGE score reaches the pass mark — the same
     rule the batch results screen uses.
     """
 
@@ -249,9 +250,9 @@ class TestCoderPassRateBySpecialty:
 
     def test_the_two_rates_can_disagree(self, client, db):
         """
-        One coder passing 2 of 3 charts: 66.7% of charts, but 100% of coders.
-        Reporting the chart figure as though it were people is the error this
-        exists to prevent.
+        One coder passing 2 of 3 charts but averaging 63.3: 66.7% of charts,
+        0% of coders. Reporting the chart figure as though it were people is
+        the error this exists to prevent.
         """
         b = _batch(db, "B")
         _result(db, b, _chart(db, "IPB1", key=True), "Asha R", "E1", 90)
@@ -259,10 +260,10 @@ class TestCoderPassRateBySpecialty:
         _result(db, b, _chart(db, "IPB3", key=True), "Asha R", "E1", 10)
         row = self._row(client)
         assert row["pass_rate"] == pytest.approx(66.7, abs=0.1)
-        assert row["coder_pass_rate"] == 100.0
-        assert row["coders_passed"] == 1 and row["coders"] == 1
+        assert row["coder_pass_rate"] == 0.0
+        assert row["coders_passed"] == 0 and row["coders"] == 1
 
-    def test_a_coder_failing_the_majority_does_not_pass(self, client, db):
+    def test_a_coder_averaging_under_the_mark_does_not_pass(self, client, db):
         b = _batch(db, "B")
         _result(db, b, _chart(db, "IPB4", key=True), "A", "E1", 90)
         _result(db, b, _chart(db, "IPB5", key=True), "A", "E1", 10)
@@ -271,7 +272,7 @@ class TestCoderPassRateBySpecialty:
         assert row["coders_passed"] == 0
         assert row["coder_pass_rate"] == 0.0
 
-    def test_exactly_half_is_not_a_majority(self, client, db):
+    def test_half_the_charts_passed_but_average_under_the_mark(self, client, db):
         b = _batch(db, "B")
         _result(db, b, _chart(db, "IPB7", key=True), "A", "E1", 90)
         _result(db, b, _chart(db, "IPB8", key=True), "A", "E1", 10)
@@ -288,7 +289,7 @@ class TestCoderPassRateBySpecialty:
     def test_the_rule_is_named_in_the_payload(self, client, db):
         b = _batch(db, "B")
         _result(db, b, _chart(db, "IPB11", key=True), "A", "E1", 90)
-        assert self._row(client)["coder_pass_rule"] == "majority of charts passed"
+        assert self._row(client)["coder_pass_rule"] == "average score at or above the pass mark"
 
     def test_several_coders_are_tallied_independently(self, client, db):
         b = _batch(db, "B")

@@ -44,6 +44,9 @@ DPO_SPECIALTIES = {
     Specialty.SURGERY,
     Specialty.ANCILLARY,
     Specialty.ED_SINGLE_PATH,
+    # E/M code, Dx and Procedure, counted the DPO way (2026-12).
+    Specialty.EM,
+    Specialty.ED_PROFEE,
 }
 
 MASTER_PASSPHRASE = settings.MASTER_ADMIN_PASSPHRASE
@@ -80,6 +83,18 @@ def _uses_units(specialty: Specialty) -> bool:
 
 def _uses_dpo(specialty: Specialty) -> bool:
     return specialty in DPO_SPECIALTIES
+
+
+def dpo_reported(batch) -> bool:
+    """
+    Whether a batch's code accuracy (DPO) appears in trainer screens, PDFs,
+    Excel and analytics: the specialty computes it AND the batch has it on
+    (dpo_reports, default on). It is always computed and stored, so switching
+    it back on loses nothing. Whether the CODER sees it is batch.use_dpo.
+    """
+    if batch is None or not _uses_dpo(getattr(batch, "specialty", None)):
+        return False
+    return getattr(batch, "dpo_reports", True) is not False
 
 
 def _find_chart(db: Session, chart_number: str):

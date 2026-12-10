@@ -101,6 +101,9 @@ class Batch(Base):
     status = Column(SAEnum(BatchStatus, native_enum=False), default=BatchStatus.OPEN, nullable=False, index=True)
     use_weighted = Column(Boolean, nullable=False, default=True)
     use_dpo = Column(Boolean, nullable=False, default=False)
+    # Code accuracy (DPO) in this batch's trainer reports, PDFs, Excel and
+    # analytics. On by default; use_dpo above says whether CODERS see it.
+    dpo_reports = Column(Boolean, nullable=False, default=True)
     is_direct_assignment = Column(Boolean, nullable=False, default=False)
     closed_at = Column(DateTime(timezone=True), nullable=True)
     closed_by = Column(String(100), nullable=True)
@@ -269,6 +272,10 @@ class GradingResult(Base):
     dpo_poa_total = Column(Integer, nullable=True)
     dpo_proc_correct = Column(Integer, nullable=True)
     dpo_proc_total = Column(Integer, nullable=True)
+    # E/M and ED Profee only: the visit code as one opportunity (2026-12).
+    dpo_em_accuracy = Column(Float, nullable=True)
+    dpo_em_correct = Column(Integer, nullable=True)
+    dpo_em_total = Column(Integer, nullable=True)
 
     batch = relationship("Batch", back_populates="results")
     submission = relationship("Submission", back_populates="result")

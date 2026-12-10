@@ -481,6 +481,70 @@ def extra_code_deduction(extra: int, cfg: Optional[dict],
     return min(cap, pts * extra)
 
 
+def em_dpo_counts(ak_code, ak_mod, sub_code, sub_mod, patient_type_ok,
+                  ak_dx, sub_dx, ak_cpt_rows, sub_cpt_rows, overcoding_penalty=True) -> dict:
+    """
+    Code accuracy (DPO) for an E/M or ED Profee chart: every code is one
+    opportunity, the same counting IP and OP use (user, 2026-12). Independent
+    of the points rules — no partial credit, no extra-code setting.
+
+    - E/M code: one opportunity, right only when the code, its modifier and
+      the patient type all match the key.
+    - Dx: one per key code, order-blind; each extra code beyond the key's
+      count is one more opportunity and one defect when over-coding counts.
+    - Procedure: one per key CPT line, right only on code AND modifier; extras
+      as for Dx.
+    MDM reasoning is not code accuracy and stays in the points score only.
+    """
+    def part(correct, total):
+        return {"correct": correct, "total": total,
+                "accuracy": round(correct / total * 100, 1) if total else None}
+
+    em = part(1 if (ak_code and sub_code == ak_code and ak_mod == sub_mod and patient_type_ok) else 0,
+              1) if ak_code else part(0, 0)
+
+    remaining = list(sub_dx)
+    dx_ok = 0
+    for c in ak_dx:
+        if c in remaining:
+            remaining.remove(c)
+            dx_ok += 1
+    dx_extra = max(0, len(sub_dx) - len(ak_dx)) if overcoding_penalty else 0
+    dx = part(dx_ok, len(ak_dx) + dx_extra)
+
+    used = [False] * len(sub_cpt_rows)
+    cpt_ok = 0
+    for a in ak_cpt_rows:
+        for i, s in enumerate(sub_cpt_rows):
+            if not used[i] and s["code"] == a["code"] and s["modifier"] == a["modifier"]:
+                used[i] = True
+                cpt_ok += 1
+                break
+    cpt_extra = max(0, len(sub_cpt_rows) - len(ak_cpt_rows)) if overcoding_penalty else 0
+    proc = part(cpt_ok, len(ak_cpt_rows) + cpt_extra)
+
+    total = em["total"] + dx["total"] + proc["total"]
+    correct = em["correct"] + dx["correct"] + proc["correct"]
+    return {"em": em, "dx": dx, "proc": proc,
+            "overall": round(correct / total * 100, 1) if total else None}
+
+
+def dpo_result_fields(dpo: Optional[dict]) -> dict:
+    """The grading_results columns an E/M chart's DPO is stored in."""
+    if not dpo or dpo.get("overall") is None:
+        return {}
+    return {
+        "dpo_dx_accuracy": dpo["dx"]["accuracy"], "dpo_dx_correct": dpo["dx"]["correct"],
+        "dpo_dx_total": dpo["dx"]["total"],
+        "dpo_proc_accuracy": dpo["proc"]["accuracy"], "dpo_proc_correct": dpo["proc"]["correct"],
+        "dpo_proc_total": dpo["proc"]["total"],
+        "dpo_em_accuracy": dpo["em"]["accuracy"], "dpo_em_correct": dpo["em"]["correct"],
+        "dpo_em_total": dpo["em"]["total"],
+        "dpo_poa_accuracy": None, "dpo_poa_correct": 0, "dpo_poa_total": 0,
+        "dpo_overall_accuracy": dpo["overall"],
+    }
+
+
 def score_em_dx(ak_dx: list, sub_dx: list, weight: float,
                 overcoding_penalty: bool = True, cfg: Optional[dict] = None) -> dict:
     """
@@ -790,6 +854,9 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
         risk_element_score = _element_score(risk_fields, ak, sub, weights.get("risk", 0.0))
         reasoning_accuracy_total = copa_element_score + dr_element_score + risk_element_score
 
+    dpo = em_dpo_counts(ak_code_n, ak_mod_n, sub_code_n, sub_mod_n, patient_type_ok,
+                        ak_dx, sub_dx, ak_cpt_rows, counted, overcoding_penalty)
+
     # Parts may go below zero on extra codes; the chart cannot.
     total_score = max(0.0, round(coding_accuracy_total + reasoning_accuracy_total, 1))
     pass_threshold = cfg.get("pass_threshold", 80.0)
@@ -811,6 +878,7 @@ def grade_em_chart(ak: dict, sub: dict, cfg: dict, overcoding_penalty: bool = Tr
         "critical_care_units_ok": cc_units_ok,
         "ak_critical_care_minutes": _minutes(ak.get("critical_care_minutes")),
         "sub_critical_care_minutes": _minutes(sub.get("sub_critical_care_minutes")),
+        "dpo": dpo,
         "pointer_errors": pointer_errors,
         "unit_errors": unit_errors,
         "modifier_errors": modifier_errors,

@@ -146,11 +146,16 @@ class TestDPOScope:
                      Specialty.SURGERY, Specialty.ANCILLARY, Specialty.ED_SINGLE_PATH):
             assert _uses_dpo(spec), spec
 
-    def test_mdm_and_rubric_specialties_do_not(self):
+    def test_rubric_specialties_do_not(self):
         from routers.practicelab_pkg.shared import _uses_dpo
-        for spec in (Specialty.EM, Specialty.ED_PROFEE,
-                     Specialty.EDITS, Specialty.DENIALS):
+        for spec in (Specialty.EDITS, Specialty.DENIALS):
             assert not _uses_dpo(spec), spec
+
+    def test_em_and_ed_profee_do(self):
+        """E/M code, Dx and Procedure, counted the DPO way (user, 2026-12)."""
+        from routers.practicelab_pkg.shared import _uses_dpo
+        for spec in (Specialty.EM, Specialty.ED_PROFEE):
+            assert _uses_dpo(spec), spec
 
     def test_both_grading_branches_gate_on_the_flag(self):
         """The IP branch used to compute DPO unconditionally."""
@@ -162,14 +167,15 @@ class TestDPOScope:
 
     def test_batch_creation_refuses_dpo_for_a_non_dpo_specialty(self, client, db):
         r = client.post("/practicelab/batches", json={
-            "name": "EM DPO", "specialty": "E/M", "categories": [], "difficulties": [],
+            "name": "Edits DPO", "specialty": "Edits", "categories": [], "difficulties": [],
             "charts_per_coder": 1, "coders": [{"name": "A", "emp_id": "E1"}],
             "created_by": "t", "use_weighted": True, "use_dpo": True,
         })
         # Either rejected outright, or accepted with DPO forced off — never on.
         if r.status_code == 200:
             bid = r.json().get("batch_id") or r.json().get("id")
-            assert db.query(Batch).filter(Batch.id == bid).first().use_dpo is False
+            b = db.query(Batch).filter(Batch.id == bid).first()
+            assert b.use_dpo is False and b.dpo_reports is False
 
 
 class TestOverviewScope:
@@ -320,7 +326,7 @@ class TestPassRateTerminology:
         _result(db, b, _chart(db, "SDS300"), "A", 100)
         bs = client.get(f"/practicelab/batches/{b.id}/results").json()["batch_summary"]
         assert bs["pass_rate_basis"] == "coder"
-        assert "majority" in bs["coder_pass_rule"]
+        assert "average" in bs["coder_pass_rule"]
 
     def test_insights_summary_declares_a_chart_basis(self, client, db):
         """
@@ -334,19 +340,19 @@ class TestPassRateTerminology:
 
     def test_the_two_rates_genuinely_differ(self, client, db):
         """
-        One coder, three charts, two passed. Chart pass rate is 66.7%; the coder
-        passed on the majority rule, so coder pass rate is 100%. Same batch,
-        same data, two very different numbers under one old label.
+        One coder, three charts, two passed. Chart pass rate is 66.7%; the
+        coder's average (91.7) clears the pass mark, so coder pass rate is
+        100%. Same batch, same data, two very different numbers.
         """
         b = _batch(db, "Diverge", direct=False)
         _result(db, b, _chart(db, "SDS310"), "Solo", 100)
         _result(db, b, _chart(db, "SDS311"), "Solo", 100)
-        _result(db, b, _chart(db, "SDS312"), "Solo", 0)
+        _result(db, b, _chart(db, "SDS312"), "Solo", 75)
 
         coder_rate = client.get(f"/practicelab/batches/{b.id}/results").json()["batch_summary"]["pass_rate"]
         chart_row = next(r for r in client.get("/practicelab/analytics/by-specialty").json()
                          if r["specialty"] == "SDS")
-        assert coder_rate == 100.0, "the one coder passed 2 of 3 — a majority"
+        assert coder_rate == 100.0, "the one coder averaged above the pass mark"
         assert chart_row["pass_rate"] == 66.7, "2 of 3 charts passed"
 
     def test_ui_never_colours_a_rate_with_the_score_helper(self):

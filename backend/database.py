@@ -179,6 +179,7 @@ def _run_migrations():
     # ── batches — additive columns ────────────────────────────────────────────
     _add_col("batches", "use_weighted", "BOOLEAN NOT NULL DEFAULT TRUE")
     _add_col("batches", "use_dpo",      "BOOLEAN NOT NULL DEFAULT FALSE")
+    _add_col("batches", "dpo_reports",  "BOOLEAN NOT NULL DEFAULT TRUE")
     _add_col("batches", "closed_at",    "TIMESTAMPTZ",  "TIMESTAMP")
     _add_col("batches", "closed_by",    "VARCHAR(100)")
     _add_col("batches", "force_closed", "BOOLEAN NOT NULL DEFAULT FALSE")
@@ -233,6 +234,9 @@ def _run_migrations():
     _add_col("grading_results", "dpo_poa_total",    "INTEGER")
     _add_col("grading_results", "dpo_proc_correct", "INTEGER")
     _add_col("grading_results", "dpo_proc_total",   "INTEGER")
+    _add_col("grading_results", "dpo_em_accuracy",  "FLOAT")
+    _add_col("grading_results", "dpo_em_correct",   "INTEGER")
+    _add_col("grading_results", "dpo_em_total",     "INTEGER")
 
     # ── batch_allocation_cycles (must exist before batch_charts FK ref) ───────
     _run("""CREATE TABLE IF NOT EXISTS batch_allocation_cycles (
@@ -304,7 +308,8 @@ def _run_migrations():
             WHERE CAST(specialty AS TEXT)
                   NOT IN ('IP-DRG', 'IP_DRG', 'ED Facility', 'ED_FACILITY', 'SDS',
                           'Surgery', 'SURGERY', 'Ancillary', 'ANCILLARY',
-                          'ED Single Path', 'ED_SINGLE_PATH')""")
+                          'ED Single Path', 'ED_SINGLE_PATH',
+                          'E/M', 'EM', 'ED Profee', 'ED_PROFEE')""")
 
     # ── self_practice tables ──────────────────────────────────────────────────
     _run("""CREATE TABLE IF NOT EXISTS self_practice_submissions (

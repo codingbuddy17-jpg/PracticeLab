@@ -25,10 +25,12 @@ def test_practicelab_batch_results_layout():
         weights={"pdx": 20, "sdx": 20, "pcs": 20, "drg": 40})))
     for ws in wb.worksheets:
         _check(ws)
-    coder = wb["Results by Coder"]
-    heads = [c.value for c in coder[3]]
+    chart = wb["Results by Chart"]
+    heads = [c.value for c in chart[3]]
     assert "DRG points (of 40)" in heads, "a component names what it is out of"
-    assert coder.cell(row=4, column=heads.index("DRG points (of 40)") + 1).value == "NA"
+    assert chart.cell(row=4, column=heads.index("DRG points (of 40)") + 1).value == "NA"
+    coder = wb["Coder Scores"]
+    assert [c.value for c in coder[3]][:4] == ["Coder", "Charts coded", "Average score %", "Result"]
 
 
 def test_auditor_and_practicelab_files_share_the_layout():

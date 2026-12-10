@@ -14,7 +14,7 @@ from services.code_enrichment import (axis_themes, ccmcc_label, chapter_label,
                                       enrich_codes, is_licensed_cpt, lookup,
                                       pcs_axis_labels)
 from services.pdf_report_service import generate_coder_report_pdf
-from .shared import _uses_dpo
+from .shared import _uses_dpo, dpo_reported
 from services.download_headers import content_disposition
 
 router = APIRouter()
@@ -316,15 +316,16 @@ def analytics_by_specialty(
     # and the banner needs the second: "50% of charts passed" describes the
     # work, "3 of 8 coders passed" describes the people you would train.
     #
-    # A coder passes by passing MORE THAN HALF their charts — the same majority
-    # rule the batch results screen uses. Grouped in SQL by coder identity, so
-    # this stays one query rather than loading every result.
+    # A coder passes when their AVERAGE score reaches the specialty's pass mark
+    # — the rule every screen uses (coder_verdict). Grouped in SQL by coder
+    # identity, so this stays one query rather than loading every result.
+    from .grading import coder_verdict
+    marks = _pass_thresholds(db)
     ident = func.coalesce(GradingResult.emp_id, GradingResult.coder_name)
     per_coder = (base.with_entities(
                      GradingResult.specialty,
                      ident.label("cid"),
-                     func.count(GradingResult.id).label("n"),
-                     func.sum(func.cast(GradingResult.pass_fail == PassFail.PASS, Integer)).label("p"),
+                     func.avg(GradingResult.total_score).label("avg"),
                  )
                  .group_by(GradingResult.specialty, ident)
                  .all())
@@ -334,7 +335,7 @@ def analytics_by_specialty(
             continue
         t = coder_tally.setdefault(r.specialty.value, {"coders": 0, "passed": 0})
         t["coders"] += 1
-        if (r.p or 0) > (r.n or 0) / 2:
+        if coder_verdict(r.avg, marks.get(r.specialty.value, 80)) == "PASS":
             t["passed"] += 1
     return [
         {
@@ -352,7 +353,7 @@ def analytics_by_specialty(
                       / coder_tally[r.specialty.value]["coders"] * 100, 1)
                 if coder_tally.get(r.specialty.value, {}).get("coders") else 0
             ),
-            "coder_pass_rule": "majority of charts passed",
+            "coder_pass_rule": "average score at or above the pass mark",
         }
         for r in rows
     ]
@@ -433,10 +434,12 @@ def specialty_profile(
     coders: dict[str, list] = {}
     for r in results:
         coders.setdefault(r.emp_id or r.coder_name, []).append(r)
-    # A coder "clears" by passing MORE THAN HALF their charts. This is the same
-    # majority rule batch results use; it is not an average-score comparison.
+    # A coder clears when their average score reaches the pass mark — the
+    # same rule batch results use (coder_verdict).
+    from .grading import coder_verdict
     cleared = sum(1 for rs in coders.values()
-                  if sum(1 for r in rs if r.pass_fail == PassFail.PASS) > len(rs) / 2)
+                  if coder_verdict(sum(r.total_score or 0 for r in rs) / len(rs),
+                                   pass_threshold or 80) == "PASS")
 
     # Per chart, so "where are people struggling" is about charts, not coders.
     per_chart: dict[int, list] = {}
@@ -506,7 +509,7 @@ def specialty_profile(
             "coders_cleared": cleared,
             "pass_rate_basis": "chart",
             "clear_rate_basis": "coder",
-            "coder_clear_rule": "majority of charts passed",
+            "coder_clear_rule": "average score at or above the pass mark",
         },
         "standing": {
             "peers": len(peers),
@@ -805,47 +808,18 @@ def build_coder_summary(results, coder_name: str, db: Session):
     charts_passed = sum(1 for r in scored if r.pass_fail and r.pass_fail.value == "PASS")
     weighted_accuracy = round(sum(r.total_score for r in scored) / len(scored), 1) if scored else None
 
-    # ── Cumulative DPO (sum counts, not avg-of-avgs) ────────────────────────
-    dx_correct = dx_total = poa_correct = poa_total = proc_correct = proc_total = 0
-    drg_correct = drg_total = 0
-    has_dpo = False
-    for r in results:
-        batch = getattr(r, "batch", None)
-        # Analytics and the reports a trainer reads always carry DPO where the
-        # specialty computes it (2026-12); the batch switch governs only what
-        # the coder is shown.
-        dpo_allowed = bool(batch and _uses_dpo(getattr(batch, "specialty", None)))
-        if not dpo_allowed:
-            continue
-        if r.dpo_dx_total is not None:
-            has_dpo = True
-            dx_correct += r.dpo_dx_correct or 0
-            dx_total += r.dpo_dx_total
-        if r.dpo_poa_total is not None:
-            poa_correct += r.dpo_poa_correct or 0
-            poa_total += r.dpo_poa_total
-        if r.dpo_proc_total is not None:
-            proc_correct += r.dpo_proc_correct or 0
-            proc_total += r.dpo_proc_total
-        if getattr(r, "specialty", None) == Specialty.IP_DRG and r.drg_score is not None:
-            drg_correct += 1 if (r.drg_score or 0) > 0 else 0
-            drg_total += 1
-
-    def _acc(c, t): return round(c / t * 100, 1) if t else None
-
-    cumulative_dpo = {
-        "dx_accuracy": _acc(dx_correct, dx_total),
-        "poa_accuracy": _acc(poa_correct, poa_total),
-        "proc_accuracy": _acc(proc_correct, proc_total),
-        "drg_accuracy": _acc(drg_correct, drg_total),
-        "overall_accuracy": _acc(dx_correct + poa_correct + proc_correct, dx_total + poa_total + proc_total),
-        # The counts behind each rate, so a report can print its basis
-        # ("rates must ship their denominator"). DPO POOLS opportunities.
-        "dx_correct": dx_correct, "dx_total": dx_total,
-        "poa_correct": poa_correct, "poa_total": poa_total,
-        "proc_correct": proc_correct, "proc_total": proc_total,
-        "drg_correct": drg_correct, "drg_total": drg_total,
-    } if has_dpo else None
+    # ── Cumulative DPO (pooled counts, not avg-of-avgs) ─────────────────────
+    # Only batches that report DPO (dpo_reports, default on) count, so a batch
+    # a trainer chose not to measure on DPO neither lifts nor drags the figure.
+    from .grading import pool_dpo
+    dpo_rows = [r for r in results if dpo_reported(getattr(r, "batch", None))]
+    cumulative_dpo = pool_dpo(dpo_rows, False)
+    if cumulative_dpo is not None:
+        ip_rows = [r for r in dpo_rows if getattr(r, "specialty", None) == Specialty.IP_DRG]
+        drg = pool_dpo(ip_rows, True) if ip_rows else None
+        cumulative_dpo["drg_accuracy"] = drg["drg_accuracy"] if drg else None
+        cumulative_dpo["drg_correct"] = drg["drg_correct"] if drg else 0
+        cumulative_dpo["drg_total"] = drg["drg_total"] if drg else 0
 
     # ── Error pattern across all of this coder's work ───────────────────────
     all_feedback = [f for r in results for f in r.feedback]
@@ -936,10 +910,15 @@ def build_coder_summary(results, coder_name: str, db: Session):
         for d in batch_map.values()
     ]
 
-    # Pass threshold from active scoring config (IP if any IP result exists, else OP)
-    has_ip = any(r.specialty and r.specialty.value == "IP-DRG" for r in results)
-    cfg_row = db.query(ScoringConfig).filter(ScoringConfig.specialty_type == ("IP" if has_ip else "OP")).first()
-    pass_threshold = (cfg_row.pass_threshold or 80) if cfg_row else 80
+    # The pass mark of the specialty this coder mostly worked in — the same
+    # marks the batch screens use. It once picked IP or OP only, so an E/M
+    # coder's report judged them on the OP mark while their batch did not.
+    marks = _pass_thresholds(db)
+    spec_n = Counter(r.specialty.value for r in results if r.specialty)
+    main_spec = spec_n.most_common(1)[0][0] if spec_n else None
+    pass_threshold = marks.get(main_spec, 80)
+    for b in batches:
+        b["pass_mark"] = marks.get(b["specialty"], pass_threshold)
 
     # ── What this coder actually works on ────────────────────────────────────
     # Reports headed "All practice & batch work" said nothing a reader could
@@ -951,16 +930,9 @@ def build_coder_summary(results, coder_name: str, db: Session):
     graded_dates = [r.graded_at for r in results if r.graded_at]
     last_activity = max(graded_dates).isoformat() if graded_dates else None
 
-    # PCS and CPT are different code sets, and a trainer reads "Procedure
-    # accuracy" as whichever their specialty uses. Name it when unambiguous.
-    ip_specs = {"IP-DRG"}
-    mix = set(spec_counts)
-    if mix and mix <= ip_specs:
-        proc_label = "PCS accuracy"
-    elif mix and not (mix & ip_specs):
-        proc_label = "CPT accuracy"
-    else:
-        proc_label = "Procedure accuracy (PCS + CPT)"
+    # One name in every specialty (user, 2026-12): PCS on inpatient, CPT
+    # elsewhere, "Procedure" on every screen and report.
+    proc_label = "Procedure accuracy"
 
     return {
         "specialty_mix": specialty_mix,
@@ -3053,8 +3025,12 @@ def coder_performance_export(
             "pdx_score": r.pdx_score, "sdx_score": r.sdx_score,
             "pcs_score": r.pcs_score, "cpt_score": r.cpt_score,
             "drg_score": r.drg_score,
-            "dpo_dx": r.dpo_dx_accuracy, "dpo_poa": r.dpo_poa_accuracy,
-            "dpo_proc": r.dpo_proc_accuracy, "dpo_overall": r.dpo_overall_accuracy,
+            **({"dpo_dx": r.dpo_dx_accuracy, "dpo_poa": r.dpo_poa_accuracy,
+                "dpo_proc": r.dpo_proc_accuracy, "dpo_em": r.dpo_em_accuracy,
+                "dpo_overall": r.dpo_overall_accuracy}
+               if dpo_reported(r.batch) else
+               {"dpo_dx": None, "dpo_poa": None, "dpo_proc": None, "dpo_em": None,
+                "dpo_overall": None}),
         })
         for f in r.feedback:
             feedback_rows.append({

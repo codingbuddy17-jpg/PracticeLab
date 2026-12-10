@@ -49,8 +49,9 @@ class BatchCreate(BaseModel):
     charts_per_coder: int = 5
     coders: list[CoderEntry]
     created_by: str
-    use_weighted: bool = True
-    use_dpo: bool = False
+    use_weighted: bool = True     # no longer read; kept so older clients still post
+    use_dpo: bool = False         # show code accuracy (DPO) to CODERS
+    dpo_reports: bool = True      # code accuracy (DPO) in trainer reports
     is_direct_assignment: bool = False
 
 
@@ -85,14 +86,11 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid specialty: {payload.specialty}")
 
-    use_weighted = payload.use_weighted
-    use_dpo = payload.use_dpo
-    if not _uses_dpo(specialty):
-        use_weighted = True
-        use_dpo = False
-
-    if not use_weighted and not use_dpo:
-        raise HTTPException(status_code=400, detail="At least one scoring method must be selected")
+    # The score always runs. DPO is shown in reports unless switched off, and
+    # to coders only when both switches are on.
+    use_weighted = True
+    dpo_reports = bool(payload.dpo_reports) and _uses_dpo(specialty)
+    use_dpo = bool(payload.use_dpo) and dpo_reports
 
     if not payload.coders:
         raise HTTPException(status_code=400, detail="At least one coder is required")
@@ -134,6 +132,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
         status=BatchStatus.OPEN,
         use_weighted=use_weighted,
         use_dpo=use_dpo,
+        dpo_reports=dpo_reports,
         is_direct_assignment=payload.is_direct_assignment,
         notes=[],
         tags=[],
@@ -417,8 +416,9 @@ def close_batch(batch_id: int, payload: BatchClose, db: Session = Depends(get_db
 
 
 class BatchScoring(BaseModel):
-    use_weighted: bool
-    use_dpo: bool
+    use_weighted: bool = True       # no longer read
+    use_dpo: bool = False           # show DPO to coders
+    dpo_reports: Optional[bool] = None   # DPO in trainer reports; None = unchanged
 
 
 @router.patch("/batches/{batch_id}/scoring")
@@ -439,18 +439,17 @@ def set_batch_scoring(batch_id: int, payload: BatchScoring,
     batch = db.query(Batch).filter(Batch.id == batch_id).first()
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
-    use_weighted, use_dpo = payload.use_weighted, payload.use_dpo
-    if not _uses_dpo(batch.specialty):
-        # The same rule creation applies, so the two cannot disagree.
-        use_weighted, use_dpo = True, False
-    if not use_weighted and not use_dpo:
-        raise HTTPException(status_code=400,
-                            detail="At least one scoring method must be selected")
-    batch.use_weighted = use_weighted
+    supported = _uses_dpo(batch.specialty)
+    # The same rule creation applies, so the two cannot disagree.
+    dpo_reports = (getattr(batch, "dpo_reports", True) is not False
+                   if payload.dpo_reports is None else bool(payload.dpo_reports)) and supported
+    use_dpo = bool(payload.use_dpo) and dpo_reports
+    batch.use_weighted = True
     batch.use_dpo = use_dpo
+    batch.dpo_reports = dpo_reports
     db.commit()
-    return {"batch_id": batch_id, "use_weighted": use_weighted, "use_dpo": use_dpo,
-            "dpo_supported": _uses_dpo(batch.specialty)}
+    return {"batch_id": batch_id, "use_weighted": True, "use_dpo": use_dpo,
+            "dpo_reports": dpo_reports, "dpo_supported": supported}
 
 
 @router.post("/batches/{batch_id}/force-close")
@@ -674,6 +673,7 @@ def list_batches(
             "force_closed": b.force_closed,
             "use_weighted": bool(getattr(b, "use_weighted", True)),
             "use_dpo": bool(getattr(b, "use_dpo", False)),
+            "dpo_reports": getattr(b, "dpo_reports", True) is not False,
             "tags": b.tags or [],
             "is_direct_assignment": b.is_direct_assignment,
             # Drives whether a performance report can be offered at all. A
@@ -870,6 +870,8 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
         "created_at": batch.created_at.isoformat() if batch.created_at else None,
         "use_weighted": getattr(batch, "use_weighted", True),
         "use_dpo": bool(getattr(batch, "use_dpo", False) and _uses_dpo(batch.specialty)),
+        "dpo_reports": getattr(batch, "dpo_reports", True) is not False,
+        "dpo_supported": _uses_dpo(batch.specialty),
         "closed_at": batch.closed_at.isoformat() if batch.closed_at else None,
         "closed_by": batch.closed_by,
         "force_closed": batch.force_closed,

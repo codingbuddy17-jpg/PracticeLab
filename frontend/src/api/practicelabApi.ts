@@ -137,7 +137,7 @@ export async function searchChartsForBatch(specialty: string, q?: string, catego
 export async function createBatch(payload: {
   name: string; specialty: string; categories: string[]; difficulties: string[];
   charts_per_coder: number; coders: { name: string; emp_id: string }[]; created_by: string;
-  use_weighted?: boolean; use_dpo?: boolean; is_direct_assignment?: boolean;
+  use_weighted?: boolean; use_dpo?: boolean; dpo_reports?: boolean; is_direct_assignment?: boolean;
 }) {
   const { data } = await api.post('/practicelab/batches', payload)
   return data as { batch_id: number; name: string; warning?: string; skipped_duplicates?: string[] }
@@ -208,11 +208,14 @@ export async function submitDRGDecision(resultId: number, drgError: boolean, rev
  * who meant to enable it and did not has the numbers already; this reveals
  * them without re-grading anything.
  */
-export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean) {
+export async function setBatchScoring(batchId: number, useWeighted: boolean, useDpo: boolean,
+                                      dpoReports?: boolean) {
   const { data } = await api.patch(`/practicelab/batches/${batchId}/scoring`, {
     use_weighted: useWeighted, use_dpo: useDpo,
+    ...(dpoReports === undefined ? {} : { dpo_reports: dpoReports }),
   })
-  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_supported: boolean }
+  return data as { batch_id: number; use_weighted: boolean; use_dpo: boolean; dpo_reports: boolean;
+                   dpo_supported: boolean }
 }
 
 export async function getBatchResults(batchId: number) {

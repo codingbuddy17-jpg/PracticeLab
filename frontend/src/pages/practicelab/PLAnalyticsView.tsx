@@ -884,7 +884,7 @@ export function PLAnalyticsView({ onOpenBatch }: { onOpenBatch?: (batchId: numbe
                   // Coders, not charts. "50% of charts passed" describes the
                   // work; "3 of 8 coders passed" describes the people you would
                   // put in a room — which is what an attention banner is for.
-                  // A coder passes by passing more than half their charts.
+                  // A coder passes when their average score reaches the pass mark.
                   if (s.coders > 0 && s.coder_pass_rate < PASS_RATE_TARGET) {
                     out.push(`only ${s.coders_passed} of ${s.coders} coders passed (${s.coder_pass_rate}%)`)
                   }

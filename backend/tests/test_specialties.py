@@ -69,12 +69,13 @@ class TestSpecialtyWiring:
     @pytest.mark.parametrize("spec", [
         Specialty.IP_DRG, Specialty.ED_FACILITY, Specialty.SDS,
         Specialty.SURGERY, Specialty.ANCILLARY, Specialty.ED_SINGLE_PATH,
+        Specialty.EM, Specialty.ED_PROFEE,
     ])
     def test_dpo_eligible_specialties(self, spec):
         assert _uses_dpo(spec)
 
     @pytest.mark.parametrize("spec", [
-        Specialty.ED_PROFEE, Specialty.EM, Specialty.EDITS, Specialty.DENIALS,
+        Specialty.EDITS, Specialty.DENIALS,
     ])
     def test_non_dpo_specialties(self, spec):
         assert not _uses_dpo(spec)
