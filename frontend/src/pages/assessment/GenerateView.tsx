@@ -394,7 +394,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
               onChange={e => setPassThreshold(Math.min(100, Math.max(1, Number(e.target.value) || 1)))} />
           </div>
           <div style={styles.formGroup}>
-            <label style={styles.label}>Show score to coder</label>
+            <label style={styles.label} title="Each coder sees their score and the questions they got wrong, with the correct answers, as soon as they submit">Release results on submit</label>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
               <div
                 onClick={() => setShowResults(r => !r)}
@@ -410,7 +410,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
                 }} />
               </div>
               <span style={{ fontSize: 13, color: '#6b7280' }}>
-                {showResults ? 'Mark shown on submit' : 'Trainer shares results'}
+                {showResults ? 'On: each coder sees their results on submitting' : 'Off: release later from Sessions'}
               </span>
             </div>
           </div>

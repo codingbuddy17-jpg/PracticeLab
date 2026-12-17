@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from services import session_claim
+from services import assessment_release
 from models import (
     AssessmentSession, AssessmentResponse, AssessmentResult,
     GeneratedAssessment, GeneratedAssessmentStudent,
@@ -25,17 +26,16 @@ router = APIRouter()
 
 def _coder_score(s: AssessmentSession, db: Session) -> Optional[dict]:
     """
-    The score this coder is allowed to see, or None.
+    The result this coder is allowed to see, or None.
 
-    Gated on the paper's own show_results_to_coder, which is off unless the
-    trainer turned it on. Returns the mark and the paper's own bar — never the
-    questions, never which ones were wrong: the point of the switch is to hand
-    back a result, and an MCQ paper is reused, so the answers are not the
-    coder's to keep.
+    Nothing until the trainer releases results — on submit, chosen at
+    generation, or later from the Sessions tab (services/assessment_release).
+    Released, the score stays for good; the review of wrong answers names the
+    correct ones and papers are reused, so it shows only within its window.
     """
     paper = db.query(GeneratedAssessment).filter(
         GeneratedAssessment.id == s.assessment_id).first()
-    if not paper or not paper.show_results_to_coder:
+    if assessment_release.visible_from(paper, s) is None:
         return None
     res = db.query(AssessmentResult).filter(
         AssessmentResult.session_id == s.id).first()
@@ -52,6 +52,22 @@ def _coder_score(s: AssessmentSession, db: Session) -> Optional[dict]:
         # NA, not False, when the paper never set a bar. A missing threshold
         # is an unanswered question, and rendering it as a fail is a lie.
         "passed": None if threshold is None else pct >= threshold,
+        **_review(s, paper, db),
+    }
+
+
+def _review(s: AssessmentSession, paper: GeneratedAssessment, db: Session) -> dict:
+    """The wrong-answer review while its window is open; empty once it closes."""
+    until = assessment_release.review_until(paper, s)
+    if not assessment_release.review_open(paper, s):
+        return {"review": None, "review_until": None,
+                "review_closed": until is not None}
+    responses = db.query(AssessmentResponse).filter(
+        AssessmentResponse.session_id == s.id).all()
+    return {
+        "review": assessment_release.wrong_answers(_questions_for_session(s, db), responses),
+        "review_until": until.isoformat(),
+        "review_closed": False,
     }
 
 

@@ -132,7 +132,14 @@ class GeneratedAssessment(Base):
     # buzzer is a mark, not coaching, and the trainer is the one who knows
     # whether this paper is a checkpoint or a diagnostic. PracticeLab and the
     # auditor module both gate their results the same way.
+    # "Release results on submit": each coder sees their result, and the
+    # review of what they got wrong, the moment they submit.
     show_results_to_coder = Column(Boolean, nullable=False, default=False)
+    # "Release results" pressed later, from the Sessions tab — usually once the
+    # sitting is over, whether or not everyone turned up. NULL = not released.
+    # services/assessment_release is the one reader of both switches.
+    results_released_at = Column(DateTime(timezone=True), nullable=True)
+    results_released_by = Column(String(100), nullable=True)
 
     config = relationship("AssessmentConfig", back_populates="assessments")
     students = relationship("GeneratedAssessmentStudent", back_populates="assessment", cascade="all, delete-orphan")

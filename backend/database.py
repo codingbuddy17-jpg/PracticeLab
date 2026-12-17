@@ -420,6 +420,9 @@ def _run_migrations():
     # was one whose coders were shown nothing, so FALSE is the truthful
     # backfill, not merely the safe one.
     _add_col("generated_assessments", "show_results_to_coder", "BOOLEAN NOT NULL DEFAULT FALSE")
+    # Release results later, from the Sessions tab (CR-023-Dec).
+    _add_col("generated_assessments", "results_released_at", "TIMESTAMPTZ", "TIMESTAMP")
+    _add_col("generated_assessments", "results_released_by", "VARCHAR(100)")
     # Force-close on audit batches. PracticeLab batches have had these for a
     # long time; the auditor module had no way to close a batch with an
     # unsubmitted session at all.

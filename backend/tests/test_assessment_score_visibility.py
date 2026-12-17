@@ -110,14 +110,17 @@ def test_reopening_shows_nothing_when_the_switch_is_off(client, db):
     assert info.get("result") is None
 
 
-def test_the_answers_never_travel_with_the_score(client, db):
+def test_only_wrong_answers_carry_the_key(client, db):
     """
-    The mark, not the paper. Questions are reused across cohorts, so a coder
-    who can read the key from their own result screen breaks every later sitting.
+    Released results show the questions the coder got WRONG with the right
+    answer (user, 2026-12). A coder who got everything right is sent no key at
+    all: nothing about a question they answered correctly travels, because
+    papers are reused across cohorts.
     """
     _, out, _ = _sit(client, db, show=True)
     blob = json.dumps(out)
-    assert "correct_answer" not in blob
     assert "option_a" not in blob
+    assert out["result"]["review"] == []
     assert set(out["result"].keys()) == {
-        "score_pct", "correct_count", "total_questions", "pass_threshold", "passed"}
+        "score_pct", "correct_count", "total_questions", "pass_threshold", "passed",
+        "review", "review_until", "review_closed"}

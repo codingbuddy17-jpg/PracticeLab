@@ -279,7 +279,31 @@ export async function listAssessmentSessions(assessmentId: number, params?: {
     page: number
     page_size: number
     status_counts?: { pending: number; in_progress: number; submitted: number; expired: number; auto_submitted?: number }
+    results?: ResultsRelease
   }
+}
+
+/** Whether coders can see their results, and how many have submitted. */
+export interface ResultsRelease {
+  /** "Release results on submit", chosen when the paper was generated. */
+  on_submit: boolean
+  released_at: string | null
+  released_by: string | null
+  submitted: number
+  not_submitted: number
+  review_days: number
+}
+
+/** Let everyone who has submitted see their score and wrong answers; later submitters see theirs on submit. */
+export async function releaseAssessmentResults(assessmentId: number, trainerName: string) {
+  const { data } = await api.post(`/assessment/${assessmentId}/release-results`, { trainer_name: trainerName })
+  return data as { released_at: string; released_by: string; submitted: number; not_submitted: number }
+}
+
+/** Hide results again, however they were released. */
+export async function withdrawAssessmentResults(assessmentId: number, trainerName: string) {
+  const { data } = await api.post(`/assessment/${assessmentId}/withdraw-results`, { trainer_name: trainerName })
+  return data
 }
 
 /** Per-question responses for every coder. */
@@ -326,6 +350,8 @@ export interface SessionRow {
   correct_count: number | null
   total_questions: number | null
   time_taken_seconds: number | null
+  /** When this coder's wrong-answer review stops showing; null while results are not released to them. */
+  review_until?: string | null
 }
 
 /** Let go of the browser holding a paper. Answers and the clock are untouched. */

@@ -12,7 +12,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, func
 from sqlalchemy.orm import Session
 
 import openpyxl
@@ -24,7 +24,7 @@ from models import (
     GeneratedAssessment, GeneratedAssessmentStudent, AssessmentSession,
     AssessmentResult, AssessmentResponse,
 )
-from services import session_claim, session_events
+from services import session_claim, session_events, assessment_release
 from routers.assessment_pkg.security import require_passphrase
 
 router = APIRouter()
@@ -228,6 +228,8 @@ def list_sessions(assessment_id: int,
         .distinct().all()
     }
 
+    paper = db.query(GeneratedAssessment).filter(
+        GeneratedAssessment.id == assessment_id).first()
     rows = []
     # One query for the page rather than one per session.
     results_by_session = {r.session_id: r for r in db.query(AssessmentResult)
@@ -246,6 +248,7 @@ def list_sessions(assessment_id: int,
         ) else s.status
 
         result = results_by_session.get(s.id)
+        until = assessment_release.review_until(paper, s)
         rows.append({
             "session_id": s.id,
             "session_token": s.session_token,
@@ -268,13 +271,15 @@ def list_sessions(assessment_id: int,
                     and not session_claim.is_stale(s.last_seen_at, now),
             "held_minutes_ago": (max(0, int((now - as_utc(s.last_seen_at)).total_seconds() // 60))
                                  if s.last_seen_at else None),
+            # When this coder's wrong-answer review stops showing; None while
+            # results are not released to them.
+            "review_until": until.isoformat() if until else None,
         })
 
     # The bar this paper was judged against, so the screen colours scores
     # against the real mark instead of a hardcoded 80/90 that may belong to a
     # different assessment entirely.
-    assessment = db.query(GeneratedAssessment).filter(
-        GeneratedAssessment.id == assessment_id).first()
+    assessment = paper
     pass_threshold = float(assessment.pass_threshold) if (
         assessment and assessment.pass_threshold) else 90.0
 
@@ -303,7 +308,86 @@ def list_sessions(assessment_id: int,
         "page": page or 1,
         "page_size": page_size,
         "status_counts": status_counts,
+        "results": _release_state(paper, status_counts),
     }
+
+
+def _release_state(paper, status_counts: dict) -> dict:
+    """Whether coders can see their results, and how many have submitted."""
+    submitted = status_counts.get("submitted", 0) + status_counts.get("auto_submitted", 0)
+    return {
+        "on_submit": bool(paper and paper.show_results_to_coder),
+        "released_at": (paper.results_released_at.isoformat()
+                        if paper and paper.results_released_at else None),
+        "released_by": paper.results_released_by if paper else None,
+        "submitted": submitted,
+        "not_submitted": sum(status_counts.values()) - submitted,
+        "review_days": assessment_release.REVIEW_DAYS,
+    }
+
+
+class ResultsRelease(BaseModel):
+    trainer_name: str = ""
+
+
+def _paper_or_404(assessment_id: int, db: Session) -> GeneratedAssessment:
+    paper = db.query(GeneratedAssessment).filter(
+        GeneratedAssessment.id == assessment_id).first()
+    if not paper:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+    return paper
+
+
+def _counts(assessment_id: int, db: Session) -> dict:
+    rows = db.query(AssessmentSession.status, func.count(AssessmentSession.id)).filter(
+        AssessmentSession.assessment_id == assessment_id).group_by(AssessmentSession.status).all()
+    out = {"submitted": 0, "other": 0}
+    for st, n in rows:
+        out["submitted" if st in assessment_release.SUBMITTED else "other"] += n
+    return out
+
+
+@router.post("/{assessment_id}/release-results")
+def release_results(assessment_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """
+    Let everyone who has submitted see their score and the questions they got
+    wrong, with the correct answers. Never waits for the whole batch: anyone
+    submitting afterwards sees theirs on submitting. No passphrase, as for the
+    other access actions; the trainer's name is logged.
+    """
+    paper = _paper_or_404(assessment_id, db)
+    now = datetime.now(timezone.utc)
+    paper.results_released_at = now
+    paper.results_released_by = (payload.trainer_name or "").strip() or "Trainer"
+    c = _counts(assessment_id, db)
+    session_events.record(
+        db, "assessment", assessment_id, "results-release", actor=payload.trainer_name,
+        details=(f"Results released to {c['submitted']} submitted"
+                 f" ({c['other']} not yet submitted). Review open for "
+                 f"{assessment_release.REVIEW_DAYS} days."))
+    db.commit()
+    return {"released_at": now.isoformat(), "released_by": paper.results_released_by,
+            "submitted": c["submitted"], "not_submitted": c["other"]}
+
+
+@router.post("/{assessment_id}/withdraw-results")
+def withdraw_results(assessment_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """
+    Hide results again, at once — the score and the review. Also turns off
+    "release on submit", since a trainer withdrawing means nobody should see
+    them, however they were released.
+    """
+    paper = _paper_or_404(assessment_id, db)
+    paper.results_released_at = None
+    paper.results_released_by = None
+    was_on_submit = bool(paper.show_results_to_coder)
+    paper.show_results_to_coder = False
+    session_events.record(
+        db, "assessment", assessment_id, "results-withdraw", actor=payload.trainer_name,
+        details="Results withdrawn; coders no longer see their score or review."
+                + (" Release on submit turned off." if was_on_submit else ""))
+    db.commit()
+    return {"withdrawn": True}
 
 
 class ReleaseSession(BaseModel):

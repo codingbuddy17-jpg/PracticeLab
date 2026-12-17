@@ -7,7 +7,8 @@ import {
   overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, reactivateAssessmentSession, addLateCandidates,
   downloadAssessmentResponsesXlsx,
   exportAssessmentPDF, exportAnswerKey,
-  SessionRow,
+  releaseAssessmentResults, withdrawAssessmentResults,
+  SessionRow, ResultsRelease,
 } from '../../api'
 import api from '../../api/client'
 import { errorMessage } from '../../api/errors'
@@ -16,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
 /** Whoever is signed in on this browser, for the audit trail. */
 const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
 import { AddLatePerson } from '../../components/AddLatePerson'
+import { ReleaseResults } from '../../components/ReleaseResults'
 import { SessionActivity } from '../../components/SessionActivity'
 import { JoinPanel } from '../../components/JoinPanel'
 import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
@@ -79,6 +81,7 @@ export function SessionsView() {
   const [sessionPage, setSessionPage] = useState(1)
   const [sessionTotal, setSessionTotal] = useState(0)
   const [sessionCounts, setSessionCounts] = useState(EMPTY_COUNTS)
+  const [release, setRelease] = useState<ResultsRelease | null>(null)
 
   /** Colour a SCORE against this paper's own mark. */
   function scoreColour(pct: number | null): string {
@@ -124,6 +127,7 @@ export function SessionsView() {
       setSessionTotal(data.total ?? data.sessions.length)
       setSessionPage(data.page ?? targetPage)
       setSessionCounts({ ...EMPTY_COUNTS, ...(data.status_counts || {}) })
+      setRelease(data.results ?? null)
       setLastRefreshed(new Date())
     } catch (e) { toast.error(errorMessage(e, 'Failed to load sessions')) }
     finally { setLoadingSessions(false) }
@@ -370,6 +374,12 @@ export function SessionsView() {
                   <button style={s.btnOutline} onClick={downloadResponsesExcel} title="Download full per-question breakdown as Excel">
                     <Download size={13} /> Responses (.xlsx)
                   </button>
+                  {release && selectedId && (
+                    <ReleaseResults state={release} people="coder"
+                      sees={`their score, and the questions they got wrong with the correct answers for ${release.review_days} days`}
+                      onRelease={async () => { await releaseAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }}
+                      onWithdraw={async () => { await withdrawAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }} />
+                  )}
                   {/* These lived on History, which is a read-only record and
                       the wrong place to act from. Here the assessment is
                       already chosen and the other downloads sit alongside. */}
@@ -538,6 +548,14 @@ export function SessionsView() {
                           >
                             Reactivate
                           </button>
+                        )}
+                        {row.review_until && (
+                          <div style={{ fontSize: 10, color: '#6b7280', marginTop: 3, whiteSpace: 'nowrap' }}
+                            title="The score stays visible; the review of wrong answers closes on this date">
+                            {new Date(row.review_until) > new Date()
+                              ? `Review open until ${new Date(row.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`
+                              : 'Review closed · score visible'}
+                          </div>
                         )}
                       </td>
                       <td style={{ ...s.td, fontWeight: 700, color: scoreColour(row.score_pct) }}>

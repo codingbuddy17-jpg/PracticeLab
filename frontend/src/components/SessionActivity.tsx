@@ -26,6 +26,8 @@ const LABEL: Record<string, { text: string; colour: string }> = {
   'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
   drg_decision: { text: 'DRG decision', colour: '#7c3aed' },
   rescore: { text: 'Re-scored', colour: '#0f766e' },
+  'results-release': { text: 'Results released', colour: '#047857' },
+  'results-withdraw': { text: 'Results withdrawn', colour: '#b91c1c' },
 }
 
 const PAGE = 20

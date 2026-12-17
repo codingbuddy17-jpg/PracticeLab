@@ -38,9 +38,8 @@ export function TakeAssessmentSession() {
   // is what the confirmation is really about.
   const [confirmingFinal, setConfirmingFinal] = useState(false)
   const saveQueueRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
-  // Present only when the trainer turned "Show score to coder" on for this
-  // paper. Null is the normal case and means the done screen says what it
-  // always said.
+  // Present only once the trainer releases results — on submit, or later
+  // from the Sessions tab. Null means the done screen says what it always said.
   const [result, setResult] = useState<CoderResult | null>(null)
 
   type CoderResult = {
@@ -50,6 +49,19 @@ export function TakeAssessmentSession() {
   pass_threshold: number | null
   // null when the paper never set a bar — rendered as NA, never as a fail.
   passed: boolean | null
+  // The questions they got wrong, with the correct answer, while the review
+  // window is open; null once it has closed (review_closed) — the score stays.
+  review?: WrongAnswer[] | null
+  review_until?: string | null
+  review_closed?: boolean
+}
+
+type WrongAnswer = {
+  number: number
+  question_text: string
+  topic: string | null
+  your_answer: string | null
+  correct_answer: string | null
 }
 
 // ── Load session info on mount ───────────────────────────────────────────────
@@ -249,9 +261,7 @@ export function TakeAssessmentSession() {
             {!result && <><br />Your trainer will share your results.</>}
           </div>
 
-          {/* Only when the trainer enabled it on this paper. The mark and the
-              bar, and nothing else — the questions are reused, so which ones
-              were wrong is not the coder's to take away. */}
+          {/* Only once the trainer releases results. */}
           {result && (
             <div style={{
               marginTop: 4, padding: '18px 26px', borderRadius: 12, textAlign: 'center',
@@ -281,6 +291,45 @@ export function TakeAssessmentSession() {
                 )}
               </div>
             </div>
+          )}
+          {result?.review && result.review.length > 0 && (
+            <div style={{ width: '100%', textAlign: 'left' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 8 }}>
+                <span style={{ fontSize: 14, fontWeight: 800, color: '#111' }}>
+                  Questions to review ({result.review.length})
+                </span>
+                {result.review_until && (
+                  <span style={{ fontSize: 11, color: '#6b7280' }}>
+                    Available until {new Date(result.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
+                  </span>
+                )}
+              </div>
+              {/* Bounded: a long paper must not grow the page. */}
+              <div style={{ maxHeight: '48vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }}>
+                {result.review.map(q => (
+                  <div key={q.number} style={{ flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: 10, padding: '12px 14px' }}>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginBottom: 6 }}>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: '#7c3aed' }}>Q{q.number}</span>
+                      {q.topic && (
+                        <span style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', background: '#f3f4f6', padding: '1px 7px', borderRadius: 999 }}>
+                          {q.topic}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 13, color: '#111', lineHeight: 1.5, marginBottom: 8 }}>{q.question_text}</div>
+                    <div style={{ fontSize: 12, color: '#b91c1c', marginBottom: 3 }}>
+                      <strong>Your answer:</strong> {q.your_answer ?? 'Not answered'}
+                    </div>
+                    <div style={{ fontSize: 12, color: '#15803d' }}>
+                      <strong>Correct answer:</strong> {q.correct_answer ?? '—'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {result?.review_closed && (
+            <div style={{ fontSize: 12, color: '#6b7280' }}>The review of your answers is no longer available.</div>
           )}
           <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>You may close this window.</div>
         </div>
@@ -544,7 +593,7 @@ const s: Record<string, React.CSSProperties> = {
   optLetter: { width: 32, height: 32, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 14, flexShrink: 0 },
   navBtn: { display: 'flex', alignItems: 'center', gap: 5, padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: 'rgba(255,255,255,0.7)', cursor: 'pointer', fontSize: 13, fontWeight: 600, color: '#374151' },
   errorCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 400, textAlign: 'center' },
-  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 420, textAlign: 'center' },
+  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 640, textAlign: 'center' },
   lobbyCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 18, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 460, width: '100%' },
   logoArea: { width: 60, height: 60, borderRadius: 16, background: 'linear-gradient(135deg, #ede9fe, #dbeafe)', display: 'flex', alignItems: 'center', justifyContent: 'center' },
   infoGrid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, width: '100%' },
