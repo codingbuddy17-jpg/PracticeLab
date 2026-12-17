@@ -22,7 +22,7 @@ from models import (
 from services.grading_engine import (
     grade_ip, grade_op, cfg_from_db,
     IPAnswerKey, OPAnswerKey, IPSubmission, OPSubmission,
-    DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units,
+    DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units, _half_up,
 )
 from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
 from services import session_claim, session_events
@@ -195,7 +195,10 @@ def _grade_em_entry(db, chart_id: int, em_data):
     scoring = grade_em_chart(em_ak, _em_submission_dict(em_data),
                              em_cfg, em_cfg["overcoding_penalty"])
     # The grader's own total: a hand-rolled sum of components dropped TIME.
-    total = round(scoring["total_score"], 1)
+    # A whole number, half-up: total_score is an INTEGER column, so PostgreSQL
+    # rounded 89.6 to 90 on write while PASS/FAIL was decided on 89.6, and a
+    # re-score compared the stored 90 with 89.6 and never settled.
+    total = _half_up(scoring["total_score"])
     result_kwargs = {
         "weighted_score": total,
         "pass_fail": "PASS" if total >= em_cfg["pass_threshold"] else "FAIL",
@@ -751,7 +754,7 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
             # so every time-levelled chart was graded ~30 points low: a chart
             # with the right level, the right time and 2 of 3 diagnoses stored
             # 58 instead of 88.
-            total = round(scoring["total_score"], 1)
+            total = _half_up(scoring["total_score"])   # see _grade_em_entry
             pf = "PASS" if total >= cfg["pass_threshold"] else "FAIL"
             # Build feedback items from scoring breakdown for results display
             em_feedback = _em_feedback_items(scoring, ak, em, cfg)

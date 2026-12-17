@@ -160,3 +160,22 @@ def test_rescore_moves_stored_results_onto_the_rules(client, db):
         "SELECT details FROM session_events WHERE batch_id=:b AND action='rescore'"),
         {"b": s["batch_id"]}).scalars().all()
     assert logged and "E/M rules" in logged[0]
+
+
+@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.value)
+def test_the_total_is_a_whole_number_and_a_rescore_settles(client, db, spec):
+    """
+    practice_results.total_score is INTEGER. PostgreSQL rounded a fractional
+    E/M total on write, while PASS/FAIL was decided on the fraction and the
+    re-score compared stored with unrounded, so it reported the same results
+    as changed on every run, even straight after an Apply.
+    """
+    # One of two diagnoses missed: the grader's raw total is 88.3.
+    chart, s, res = _submit(client, db, spec, f"EMRINT{spec.name[:3]}",
+                            entry_changes={"em_dx": [{"code": "E11.9"}]})
+    assert res["total_score"] == 88
+    assert _total(db, s, chart) == 88
+    preview = client.post("/practicelab/config/scoring/rescore-em",
+                          json={"include_closed": True, "apply": False}).json()
+    mine = next(b for b in preview["batches"] if b["batch_id"] == s["batch_id"])
+    assert mine["changed"] == 0
