@@ -494,3 +494,15 @@ export async function setAuditBatchDpo(batchId: number, useDpo: boolean) {
   const { data } = await api.patch(`/auditor/batches/${batchId}/dpo`, { use_dpo: useDpo })
   return data as { batch_id: number; use_dpo: boolean }
 }
+
+/** Release results to every auditor in the batch, submitted now or later. */
+export async function releaseAuditResults(batchId: number, trainerName: string) {
+  const { data } = await api.post(`/auditor/batches/${batchId}/release-results`, { trainer_name: trainerName })
+  return data
+}
+
+/** Hide results again, however they were released. */
+export async function withdrawAuditResults(batchId: number, trainerName: string) {
+  const { data } = await api.post(`/auditor/batches/${batchId}/withdraw-results`, { trainer_name: trainerName })
+  return data
+}

@@ -25,7 +25,7 @@ from services.grading_engine import (
     DEFAULT_IP_CFG, DEFAULT_OP_CFG, DEFAULT_EDSP_CFG, norm_units, _half_up,
 )
 from .em_grading import _LEVEL_ORDER, derive_mdm_level, em_code_to_level, normalise_cpts
-from services import session_claim, session_events
+from services import session_claim, session_events, results_release
 from services.session_view_window import assert_view_open
 from .shared import _is_ip, _is_ed, MASTER_PASSPHRASE, assert_batch_open
 from .em_grading import _is_em
@@ -461,7 +461,8 @@ def get_practice_session(token: str, device: str = Query(default=""),
     try:
         sess = db.execute(text(
             "SELECT id, batch_id, coder_name, specialty, chart_ids, "
-            "show_results_to_coder, status, active_device, last_seen_at, submitted_at "
+            "show_results_to_coder, status, active_device, last_seen_at, submitted_at, "
+            "(SELECT results_released_at FROM batches WHERE batches.id = practice_sessions.batch_id) "
             "FROM practice_sessions WHERE token=:t"
         ), {"t": token}).fetchone()
     except Exception as exc:
@@ -470,9 +471,13 @@ def get_practice_session(token: str, device: str = Query(default=""),
     if not sess:
         raise HTTPException(status_code=404, detail="Practice session not found — check your access code")
 
-    sess_id, batch_id, coder_name, specialty, chart_ids_raw, show_results, status, active_device, last_seen, submitted_at = sess
-    # A submitted code opens for a few days, then not at all (session_view_window).
-    assert_view_open(status, submitted_at)
+    (sess_id, batch_id, coder_name, specialty, chart_ids_raw, on_submit, status,
+     active_device, last_seen, submitted_at, released_at) = sess
+    # Released on submit, or by the trainer later (services/results_release).
+    show_results = results_release.visible(on_submit, released_at)
+    # A submitted code opens for a few days, then not at all (session_view_window)
+    # — counted from a later release, so it cannot close before results arrive.
+    assert_view_open(status, results_release.view_start(on_submit, released_at, submitted_at))
 
     # A submitted session is a record to read, not work to hold, so it is not
     # claimed — two people looking at a finished result harm nothing, and
@@ -652,7 +657,8 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
 
     sess = db.execute(text(
         "SELECT id, batch_id, coder_name, specialty, show_results_to_coder, status, "
-        "active_device, last_seen_at FROM practice_sessions WHERE id=:s"
+        "active_device, last_seen_at, (SELECT results_released_at FROM batches WHERE batches.id = practice_sessions.batch_id) "
+        "FROM practice_sessions WHERE id=:s"
     ), {"s": session_id}).fetchone()
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -676,7 +682,9 @@ def submit_practice_session(session_id: int, payload: SubmitPracticeSession, db:
     # training loss, not a security gain.
     assert_batch_open(db, sess[1], "submit this session")
 
-    sess_id, batch_id, coder_name, specialty_str, show_results = sess[:5]
+    sess_id, batch_id, coder_name, specialty_str, on_submit = sess[:5]
+    # A batch already released shows a late submitter their results at once.
+    show_results = results_release.visible(on_submit, sess[8])
     specialty = Specialty(specialty_str)
 
     # Save final drafts
@@ -1214,7 +1222,69 @@ def list_practice_sessions(batch_id: int, cycle_id: Optional[int] = None, db: Se
             "held_minutes_ago": _minutes_since(r[8]),
         }
         for r in rows
-    ]}
+    ], "results": _release_state(db, batch_id)}
+
+
+def _release_state(db, batch_id: int) -> dict:
+    """Whether this batch's coders can see their results, and who has submitted."""
+    from sqlalchemy import text
+    b = db.execute(text("SELECT results_released_at, results_released_by FROM batches WHERE id=:b"),
+                   {"b": batch_id}).fetchone()
+    on_submit, submitted, total = db.execute(text(
+        "SELECT MAX(CASE WHEN show_results_to_coder THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END), COUNT(*) "
+        "FROM practice_sessions WHERE batch_id=:b"), {"b": batch_id}).fetchone()
+    return {
+        "on_submit": bool(on_submit),
+        "released_at": _iso(b[0]) if b else None,
+        "released_by": b[1] if b else None,
+        "submitted": int(submitted or 0),
+        "not_submitted": int((total or 0) - (submitted or 0)),
+    }
+
+
+class ResultsRelease(BaseModel):
+    trainer_name: str = ""
+
+
+@router.post("/practice-sessions/batch/{batch_id}/release-results")
+def release_batch_results(batch_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """
+    Let every coder who has submitted see their results; anyone submitting
+    afterwards sees theirs on submitting. Never waits for the whole batch, and
+    works on a closed batch — most releases come after closing. No passphrase,
+    as for the other access actions; the trainer's name is logged.
+    """
+    from sqlalchemy import text
+    from datetime import datetime, timezone
+    if not db.execute(text("SELECT 1 FROM batches WHERE id=:b"), {"b": batch_id}).fetchone():
+        raise HTTPException(status_code=404, detail="Batch not found")
+    now = datetime.now(timezone.utc)
+    who = (payload.trainer_name or "").strip() or "Trainer"
+    db.execute(text("UPDATE batches SET results_released_at=:t, results_released_by=:w WHERE id=:b"),
+               {"t": now, "w": who, "b": batch_id})
+    st = _release_state(db, batch_id)
+    session_events.record(
+        db, "practicelab", batch_id, "results-release", actor=who,
+        details=f"Results released to {st['submitted']} submitted ({st['not_submitted']} not yet submitted).")
+    db.commit()
+    return _release_state(db, batch_id)
+
+
+@router.post("/practice-sessions/batch/{batch_id}/withdraw-results")
+def withdraw_batch_results(batch_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """Hide results again at once, however they were released — one statement for the batch."""
+    from sqlalchemy import text
+    if not db.execute(text("SELECT 1 FROM batches WHERE id=:b"), {"b": batch_id}).fetchone():
+        raise HTTPException(status_code=404, detail="Batch not found")
+    db.execute(text("UPDATE batches SET results_released_at=NULL, results_released_by=NULL WHERE id=:b"),
+               {"b": batch_id})
+    db.execute(text("UPDATE practice_sessions SET show_results_to_coder=FALSE WHERE batch_id=:b"),
+               {"b": batch_id})
+    session_events.record(db, "practicelab", batch_id, "results-withdraw", actor=payload.trainer_name,
+                          details="Results withdrawn; coders no longer see them.")
+    db.commit()
+    return _release_state(db, batch_id)
 
 
 class ReleaseSession(BaseModel):
@@ -1360,14 +1430,15 @@ def export_review_coder(token: str, db: Session = Depends(get_db)):
     """
     from sqlalchemy import text
     row = db.execute(text(
-        "SELECT id, status, show_results_to_coder, submitted_at FROM practice_sessions WHERE token=:t"
+        "SELECT id, status, show_results_to_coder, submitted_at, (SELECT results_released_at FROM batches WHERE batches.id = practice_sessions.batch_id) "
+        "FROM practice_sessions WHERE token=:t"
     ), {"t": token}).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Practice session not found")
-    assert_view_open(row[1], row[3])
+    assert_view_open(row[1], results_release.view_start(row[2], row[4], row[3]))
     if row[1] != "submitted":
         raise HTTPException(status_code=400, detail="Session not yet submitted")
-    if not row[2]:
+    if not results_release.visible(row[2], row[4]):
         raise HTTPException(status_code=403, detail="Results have not been released")
     return _review_xlsx_response(row[0], db)
 

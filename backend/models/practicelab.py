@@ -105,6 +105,10 @@ class Batch(Base):
     # analytics. On by default; use_dpo above says whether CODERS see it.
     dpo_reports = Column(Boolean, nullable=False, default=True)
     is_direct_assignment = Column(Boolean, nullable=False, default=False)
+    # Results released to coders by the trainer after the codes were issued
+    # (services/results_release); NULL = not released this way.
+    results_released_at = Column(DateTime(timezone=True), nullable=True)
+    results_released_by = Column(String(100), nullable=True)
     closed_at = Column(DateTime(timezone=True), nullable=True)
     closed_by = Column(String(100), nullable=True)
     force_closed = Column(Boolean, default=False, nullable=False)

@@ -11,6 +11,7 @@ import {
   getAuditPlantings,
   downloadAuditBatchReportPdf, downloadAuditBatchResults, listAuditBatches, regenerateAssignment,
   addAuditorsToBatch, releaseAuditSession, reissueAuditSession, reopenAuditBatch, runAuditAllocation,
+  releaseAuditResults, withdrawAuditResults,
 } from '../../api/auditorApi'
 import {
   downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
@@ -19,6 +20,7 @@ import { CoderPicker } from '../../components/CoderPicker'
 import { AddLatePerson } from '../../components/AddLatePerson'
 import { SessionActivity } from '../../components/SessionActivity'
 import { JoinPanel } from '../../components/JoinPanel'
+import { ReleaseResults } from '../../components/ReleaseResults'
 import { DIFFICULTIES } from '../practicelab/shared'
 import s from './styles'
 import { AUDITABLE } from './constants'
@@ -615,12 +617,12 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
           <input type="checkbox" checked={showResults}
             onChange={e => setShowResults(e.target.checked)} />
-          Show auditors their own results after submitting
+          Release results on submit
         </label>
         <div style={s.note}>
-          Off by default, as for coders. Seeing what you missed is most of the learning;
-          leave it off if you plan to reuse these charts soon, since the missed-error list
-          describes what was in the chart.
+          Off: release later from the batch, once the sitting is over. Leave it off if you
+          plan to reuse these charts soon, since the missed-error list describes what was
+          in the chart.
         </div>
       </div>
 
@@ -1263,6 +1265,12 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
       {codes.length > 0 && (
         <Panel title="Access code distribution"
           right={<div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {batch.results && (
+              <ReleaseResults state={batch.results} people="auditor"
+                sees="their score and the review of their findings against the planted errors"
+                onRelease={async () => { await releaseAuditResults(batchId, trainer); await load() }}
+                onWithdraw={async () => { await withdrawAuditResults(batchId, trainer); await load() }} />
+            )}
             <AddLatePerson what="auditor" onAdd={addLate} disabled={batch.status !== 'Open'}
               disabledReason="Reopen the batch to add an auditor" />
             <button style={s.linkBtn} onClick={copyAllAccessCodes}>

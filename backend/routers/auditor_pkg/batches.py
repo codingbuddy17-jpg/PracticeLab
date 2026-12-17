@@ -306,6 +306,7 @@ def get_batch(batch_id: int, db: Session = Depends(get_db)):
         "difficulty_tier": batch.difficulty_tier,
         "show_results_to_auditor": bool(batch.show_results_to_auditor),
         "use_dpo": bool(getattr(batch, "use_dpo", False)),
+        "results": _release_counts(db, batch),
         "categories": batch.categories or [], "difficulties": batch.difficulties or [],
         "auditors": [{"name": a.auditor_name, "emp_id": a.emp_id} for a in auditors],
         "assignments": by_auditor,
@@ -849,6 +850,62 @@ def set_batch_dpo(batch_id: int, payload: BatchDpo, db: Session = Depends(get_db
     batch.use_dpo = bool(payload.use_dpo)
     db.commit()
     return {"batch_id": batch.id, "use_dpo": batch.use_dpo}
+
+
+def _release_counts(db: Session, batch: AuditBatch) -> dict:
+    """Whether this batch's auditors can see their results, and who has submitted."""
+    rows = (db.query(AuditSession.status, func.count(AuditSession.id))
+            .filter(AuditSession.batch_id == batch.id)
+            .group_by(AuditSession.status).all())
+    total = sum(n for _s, n in rows)
+    submitted = sum(n for s_, n in rows if s_ == "submitted")
+    rel = batch.results_released_at
+    return {
+        "on_submit": bool(batch.show_results_to_auditor),
+        "released_at": rel.isoformat() if rel else None,
+        "released_by": batch.results_released_by,
+        "submitted": submitted, "not_submitted": total - submitted,
+    }
+
+
+class ResultsRelease(BaseModel):
+    trainer_name: str = ""
+
+
+@router.post("/batches/{batch_id}/release-results")
+def release_batch_results(batch_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """
+    Let every auditor who has submitted see their results; anyone submitting
+    afterwards sees theirs on submitting. Never waits for the whole batch and
+    works on a closed batch. No passphrase; the trainer's name is logged.
+    """
+    from datetime import timezone
+    batch = get_batch_or_404(db, batch_id)
+    who = (payload.trainer_name or "").strip() or "Trainer"
+    batch.results_released_at = datetime.now(timezone.utc)
+    batch.results_released_by = who
+    db.flush()
+    st = _release_counts(db, batch)
+    session_events.record(
+        db, "auditor", batch_id, "results-release", actor=who,
+        details=f"Results released to {st['submitted']} submitted ({st['not_submitted']} not yet submitted).")
+    db.commit()
+    return _release_counts(db, batch)
+
+
+@router.post("/batches/{batch_id}/withdraw-results")
+def withdraw_batch_results(batch_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
+    """Hide results again at once, however they were released — one statement for the sessions."""
+    batch = get_batch_or_404(db, batch_id)
+    batch.results_released_at = None
+    batch.results_released_by = None
+    batch.show_results_to_auditor = False
+    (db.query(AuditSession).filter(AuditSession.batch_id == batch_id)
+     .update({AuditSession.show_results_to_auditor: False}, synchronize_session=False))
+    session_events.record(db, "auditor", batch_id, "results-withdraw", actor=payload.trainer_name,
+                          details="Results withdrawn; auditors no longer see them.")
+    db.commit()
+    return _release_counts(db, batch)
 
 
 class BatchClose(BaseModel):

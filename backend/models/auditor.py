@@ -147,6 +147,10 @@ class AuditBatch(Base):
     # half of the Audit Score the verdict is decided on; this only decides
     # whether the auditor sees it as its own figure.
     use_dpo = Column(Boolean, nullable=False, default=False)
+    # Results released after the event, by the trainer, for everyone in the
+    # batch — submitted already or later. NULL means not released.
+    results_released_at = Column(DateTime(timezone=True), nullable=True)
+    results_released_by = Column(String(100), nullable=True)
 
     created_by = Column(String(100), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

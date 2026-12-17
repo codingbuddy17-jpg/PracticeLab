@@ -187,6 +187,9 @@ def _run_migrations():
     _add_col("batches", "notes", "JSONB DEFAULT '[]'", "TEXT DEFAULT '[]'")
     _add_col("batches", "tags",  "JSONB DEFAULT '[]'", "TEXT DEFAULT '[]'")
     _add_col("batches", "is_direct_assignment", "BOOLEAN NOT NULL DEFAULT FALSE")
+    # Release results later, from the batch screen (CR-024-Dec).
+    _add_col("batches", "results_released_at", "TIMESTAMPTZ", "TIMESTAMP")
+    _add_col("batches", "results_released_by", "VARCHAR(100)")
 
     # ── batches — status normalisation ────────────────────────────────────────
     # PostgreSQL only: convert any lingering native-enum column to plain VARCHAR.
@@ -685,6 +688,8 @@ def _run_migrations():
     # results names the errors that were in the charts they just saw.
     _add_col("audit_batches", "show_results_to_auditor",
              "BOOLEAN DEFAULT FALSE", "BOOLEAN DEFAULT FALSE")
+    _add_col("audit_batches", "results_released_at", "TIMESTAMPTZ", "TIMESTAMP")
+    _add_col("audit_batches", "results_released_by", "VARCHAR(100)")
     _add_col("audit_scoring_configs", "observed_share_pct",
              "INTEGER DEFAULT 100", "INTEGER DEFAULT 100")
     _add_col("audit_scoring_configs", "mix_substitute_pcs",

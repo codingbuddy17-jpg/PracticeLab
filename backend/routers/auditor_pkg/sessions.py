@@ -20,7 +20,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from database import get_db
-from services import session_claim, session_events
+from services import results_release, session_claim, session_events
 from services.session_view_window import assert_view_open
 from models import (
     AuditAssignment, AuditBatch, AuditBatchAuditor, AuditChartDraft,
@@ -91,7 +91,8 @@ def open_session(token: str, device: str = Query(default=""),
     if not sess:
         raise HTTPException(404, "Access code not recognised")
     # A submitted code opens for a few days, then not at all (session_view_window).
-    assert_view_open(sess.status, sess.submitted_at)
+    # A release after submission starts that window from the release.
+    assert_view_open(sess.status, _view_start(db, sess))
 
     # A submitted session is a record to read, not work to hold.
     if sess.status != "submitted":
@@ -123,7 +124,7 @@ def open_session(token: str, device: str = Query(default=""),
         summary = (_session_summary(score_session([_score_from_row(r) for r in rows],
                                                   scoring_config(db))) if rows else None)
         summary, results = _for_auditor(db, sess, summary, _auditor_results(db, sess))
-        return {**_session_header(sess),
+        return {**_session_header(sess, _shows(db, sess)),
                 "pass_threshold": scoring_config(db).pass_threshold,
                 "summary": summary, "charts": [], "results": results}
 
@@ -131,7 +132,7 @@ def open_session(token: str, device: str = Query(default=""),
               .filter(AuditChartDraft.session_id == sess.id).all()}
 
     return {
-        **_session_header(sess),
+        **_session_header(sess, _shows(db, sess)),
         "form": form_spec(sess.specialty),
         "charts": [{
             "chart_id": a.chart_id,
@@ -160,7 +161,22 @@ def open_session(token: str, device: str = Query(default=""),
     }
 
 
-def _session_header(sess: AuditSession) -> dict:
+def _released_at(db: Session, sess: AuditSession):
+    b = db.query(AuditBatch).filter(AuditBatch.id == sess.batch_id).first()
+    return getattr(b, "results_released_at", None)
+
+
+def _shows(db: Session, sess: AuditSession) -> bool:
+    """Results show when set at issue, or once the trainer releases the batch."""
+    return results_release.visible(sess.show_results_to_auditor, _released_at(db, sess))
+
+
+def _view_start(db: Session, sess: AuditSession):
+    return results_release.view_start(sess.show_results_to_auditor,
+                                      _released_at(db, sess), sess.submitted_at)
+
+
+def _session_header(sess: AuditSession, shows: bool = False) -> dict:
     return {
         "session_id": sess.id,
         "auditor_name": sess.auditor_name,
@@ -168,7 +184,7 @@ def _session_header(sess: AuditSession) -> dict:
         "specialty": sess.specialty.value,
         "status": sess.status,
         "supports_query": sess.specialty in QUERY_SPECIALTIES,
-        "show_results": bool(sess.show_results_to_auditor),
+        "show_results": shows,
         "submitted_at": (sess.submitted_at.isoformat()
                          if sess.submitted_at else None),
     }
@@ -398,7 +414,7 @@ def submit_session(session_id: int, payload: SubmitSession, db: Session = Depend
 
     return {
         "submitted": True,
-        "show_results": bool(sess.show_results_to_auditor),
+        "show_results": _shows(db, sess),
         # The configured pass line, so the screen never hard-codes one.
         "pass_threshold": cfg.pass_threshold,
         **dict(zip(("summary", "results"), _for_auditor(
@@ -552,7 +568,7 @@ def _for_auditor(db: Session, sess: AuditSession, summary: Optional[dict], resul
     the submit response used to send regardless — and no Accuracy (DPO) unless
     the batch shows it. The trainer's own views are unaffected.
     """
-    if not sess.show_results_to_auditor:
+    if not _shows(db, sess):
         return None, []
     if not _dpo_shown(db, sess):
         if summary:
@@ -802,15 +818,6 @@ def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
         headers=content_disposition(f"AuditReview_{safe}.xlsx", "AuditReview.xlsx"))
 
 
-@router.get("/sessions/{session_id}/review/export")
-def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
-    """The trainer's line-by-line workbook for one audit session."""
-    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
-    if not sess:
-        raise HTTPException(404, "Session not found")
-    return _review_xlsx(db, sess, trainer=True)
-
-
 @router.get("/sessions/by-token/{token}/review/export")
 def export_review_auditor(token: str, db: Session = Depends(get_db)):
     """
@@ -820,10 +827,19 @@ def export_review_auditor(token: str, db: Session = Depends(get_db)):
     sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
     if not sess:
         raise HTTPException(404, "Access code not recognised")
-    assert_view_open(sess.status, sess.submitted_at)
-    if not sess.show_results_to_auditor:
+    assert_view_open(sess.status, _view_start(db, sess))
+    if not _shows(db, sess):
         raise HTTPException(403, "Results for this session have not been released")
     return _review_xlsx(db, sess, trainer=False)
+
+
+@router.get("/sessions/{session_id}/review/export")
+def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
+    """The trainer's line-by-line workbook for one audit session."""
+    sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
+    if not sess:
+        raise HTTPException(404, "Session not found")
+    return _review_xlsx(db, sess, trainer=True)
 
 
 @router.get("/sessions/{session_id}/report.pdf")

@@ -237,7 +237,9 @@ def chart_regrade_impact(db, chart_id: int) -> dict:
     released = db.execute(text("""
         SELECT COUNT(*) FROM practice_results pr
         JOIN practice_sessions ps ON ps.id = pr.session_id
-        WHERE pr.chart_id = :c AND ps.show_results_to_coder = TRUE
+        JOIN batches b ON b.id = ps.batch_id
+        WHERE pr.chart_id = :c
+          AND (ps.show_results_to_coder = TRUE OR b.results_released_at IS NOT NULL)
     """), {"c": chart_id}).fetchone()
     released_count = (released[0] if released else 0) or 0
 

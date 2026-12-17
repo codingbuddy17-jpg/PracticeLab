@@ -17,6 +17,7 @@ import { SPECIALTY_COLORS } from '../../theme'
 import { trainerName } from './shared'
 import { SessionActivity } from '../../components/SessionActivity'
 import { JoinPanel } from '../../components/JoinPanel'
+import { ReleaseResults, type ReleaseState } from '../../components/ReleaseResults'
 import { InsightsPanel } from './InsightsPanel'
 import styles from './styles'
 import { vocab } from './directVocab'
@@ -921,10 +922,12 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
   const [reviewLoading, setReviewLoading] = useState(false)
   // The list grows with the batch: a search past a dozen, and its own scroll.
   const [who, setWho] = useState('')
+  const [release, setRelease] = useState<ReleaseState | null>(null)
 
   const loadSessions = useCallback(() => {
     api.get(`/practicelab/practice-sessions/batch/${batchId}`).then(res => {
       setExisting(res.data.sessions || [])
+      setRelease(res.data.results || null)
       if ((res.data.sessions || []).length) setExpanded(true)
     }).catch(() => {})
   }, [batchId])
@@ -942,6 +945,7 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
       // Refresh existing list
       const listRes = await api.get(`/practicelab/practice-sessions/batch/${batchId}`)
       setExisting(listRes.data.sessions || [])
+      setRelease(listRes.data.results || null)
       setExpanded(true)
       toast.success(`${res.data.tokens.length} practice session${res.data.tokens.length !== 1 ? 's' : ''} generated`)
     } catch (e: any) {
@@ -1040,24 +1044,26 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {/* Fixed at issue time. The coder's session reads this flag when it
-              renders, so flipping it afterwards would retroactively reveal — or
-              hide — results for someone who has already submitted. It was also
-              simply ignored: the value is written on insert and there is no
-              update path, so a trainer ticking it here changed nothing and was
-              told nothing. Locked and explained beats silently inert. */}
-          <label
-            title={existing.length > 0
-              ? 'Fixed when the codes were issued — changing it now would alter what coders who have already submitted can see.'
-              : 'Whether coders see their score after submitting. Fixed once codes are issued.'}
-            style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12,
-              color: existing.length > 0 ? '#9ca3af' : '#6b7280',
-              cursor: existing.length > 0 ? 'not-allowed' : 'pointer' }}>
-            <input type="checkbox" checked={showResults} disabled={existing.length > 0}
-              onChange={e => setShowResults(e.target.checked)} />
-            Show results to coder
-            {existing.length > 0 && <span style={{ fontSize: 10 }}>(set at issue)</span>}
-          </label>
+          {/* Before codes exist: whether coders see results on submitting.
+              Afterwards: release later (or withdraw) for the whole batch. */}
+          {existing.length > 0 && release ? (
+            <ReleaseResults state={release} people="coder"
+              sees="their score and the review of what they coded against the key"
+              onRelease={async () => {
+                await api.post(`/practicelab/practice-sessions/batch/${batchId}/release-results`, { trainer_name: trainerName() })
+                loadSessions()
+              }}
+              onWithdraw={async () => {
+                await api.post(`/practicelab/practice-sessions/batch/${batchId}/withdraw-results`, { trainer_name: trainerName() })
+                loadSessions()
+              }} />
+          ) : (
+            <label title="On: each coder sees their results on submitting. Off: release later from here."
+              style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#6b7280', cursor: 'pointer' }}>
+              <input type="checkbox" checked={showResults} onChange={e => setShowResults(e.target.checked)} />
+              Release results on submit
+            </label>
+          )}
           {/* The single button for this. It grows a ring while it is the
               outstanding step, rather than being duplicated by a second one. */}
           {/* Codes are not issued for a closed batch: a coder who received one
