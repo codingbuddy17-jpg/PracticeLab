@@ -3,7 +3,7 @@ import { deviceId } from '../hooks/useDeviceId'
 import { GradingFeedback } from '../components/GradingFeedback'
 import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
 import { PoaSelect } from '../components/PoaSelect'
-import { DpoStrip, TypedNotes, SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
+import { DpoStrip, TypedNotes, SubmissionReview, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
 import { checkCpt, checkDx, checkModifier, checkPcs } from '../codeFormat'
 import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
 import { CodeSuggest } from '../components/CodeSuggest'
@@ -1819,7 +1819,6 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
               : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
           </div>
         </div>
-        {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {results.map((r, i) => {

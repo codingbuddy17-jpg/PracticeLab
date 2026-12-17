@@ -94,21 +94,11 @@ def test_trainer_review_workbook_lists_every_introduced_error(client, db):
     assert "Chart type" in [c.value for c in load_content(r.content)["Summary"][1]]
 
 
-def test_auditor_workbook_hides_correct_finds_and_trainer_vocabulary(client, db):
+def test_auditor_has_no_export_of_their_own(client, db):
+    """An auditor never downloads the planted errors against their work (CR-025-Dec)."""
     opened, sess = _submitted(client, db, 22, perfect=True)
-    r = client.get(f"/auditor/sessions/by-token/{sess.token}/review/export")
-    assert r.status_code == 200, r.text
-    wb = load_content(r.content)
-    assert [row for row in wb["Lines"].iter_rows(min_row=2, values_only=True) if row[0]] == []
-    heads = {c.value for ws in wb.worksheets for c in ws[1]}
-    assert not heads & {"Chart type", "Source", "DRG impact"}
-
-
-def test_auditor_workbook_is_refused_until_results_are_released(client, db):
-    opened, sess = _submitted(client, db, 23)
-    sess.show_results_to_auditor = False
-    db.commit()
-    assert client.get(f"/auditor/sessions/by-token/{sess.token}/review/export").status_code == 403
+    assert client.get(f"/auditor/sessions/by-token/{sess.token}/review/export").status_code == 404
+    assert client.get(f"/auditor/sessions/{sess.id}/review/export").status_code == 200
 
 
 def test_session_pdf_states_the_pass_mark_and_coder_scale(client, db, monkeypatch):
@@ -218,9 +208,7 @@ def test_the_auditors_notes_reach_their_results_and_exports(client, db):
     r = client.post(f"/auditor/sessions/{opened['session_id']}/submit", json=work).json()
     assert r["results"][0]["auditor_notes"] == "Checked the op note twice"
     from models import AuditSession
-    token = db.query(AuditSession).get(opened["session_id"]).token
-    for url, sheet in ((f"/auditor/sessions/by-token/{token}/review/export", "Summary"),
-                       (f"/auditor/sessions/{opened['session_id']}/review/export", "Summary"),
+    for url, sheet in ((f"/auditor/sessions/{opened['session_id']}/review/export", "Summary"),
                        (f"/auditor/batches/{opened['batch_id']}/export", "Chart Results")):
         wb = load_content(client.get(url).content)
         assert "Checked the op note twice" in [v for row in wb[sheet].iter_rows(values_only=True) for v in row], url

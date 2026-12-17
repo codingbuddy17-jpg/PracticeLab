@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 import {
   AuditChart, AuditResultRow, AuditSessionData, AuditSummary, ChartWork,
-  Finding, SectionSpec, downloadAuditSessionReviewByToken, openAuditSession, saveAuditDraft, submitAuditSession,
+  Finding, SectionSpec, openAuditSession, saveAuditDraft, submitAuditSession,
 } from '../api/auditorApi'
 import { ISSUE_COLORS } from './practicelab/shared'
 import { checkField, isBlocking } from '../codeFormat'
@@ -1151,13 +1151,6 @@ function SubmittedView({ outcome, name, token }: {
         </div>
       ) : null}
       {summary?.verdict_withheld_reason && <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>}
-      {(outcome?.results.length || 0) > 0 && token && (
-        <button onClick={() => downloadAuditSessionReviewByToken(token, name).catch(() => {})}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff',
-                   color: '#9333ea', border: '1.5px solid #c084fc', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
-          <Download size={14} /> Export to Excel
-        </button>
-      )}
       {(outcome?.results.length || 0) > 0 && (
         <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {outcome!.results.map(r => <AuditResultCard key={r.chart_id} r={r} passLine={passLine} />)}

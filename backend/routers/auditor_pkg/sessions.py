@@ -797,7 +797,8 @@ def _session_charts(db: Session, sess: AuditSession) -> list[dict]:
     } for r, c in rows]
 
 
-def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
+def _review_xlsx(db: Session, sess: AuditSession):
+    """Trainer only: an auditor gets no file of the key against their work (CR-025-Dec)."""
     import io
     from fastapi.responses import StreamingResponse
     from services.audit_export import export_session_review
@@ -809,28 +810,12 @@ def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
     from services.practice_review import describe_review
     charts = _session_charts(db, sess)
     describe_review(db, charts)
-    data = export_session_review(header, charts, trainer=trainer,
-                                 show_dpo=trainer or _dpo_shown(db, sess))
+    data = export_session_review(header, charts, trainer=True, show_dpo=True)
     safe = "".join(ch if ch.isalnum() else "_" for ch in (sess.auditor_name or "auditor"))
     return StreamingResponse(
         io.BytesIO(data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=content_disposition(f"AuditReview_{safe}.xlsx", "AuditReview.xlsx"))
-
-
-@router.get("/sessions/by-token/{token}/review/export")
-def export_review_auditor(token: str, db: Session = Depends(get_db)):
-    """
-    The auditor's own workbook — refused until results are released, as their
-    results screen is, and carrying only what that screen shows.
-    """
-    sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
-    if not sess:
-        raise HTTPException(404, "Access code not recognised")
-    assert_view_open(sess.status, _view_start(db, sess))
-    if not _shows(db, sess):
-        raise HTTPException(403, "Results for this session have not been released")
-    return _review_xlsx(db, sess, trainer=False)
 
 
 @router.get("/sessions/{session_id}/review/export")
@@ -839,7 +824,7 @@ def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
     sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
     if not sess:
         raise HTTPException(404, "Session not found")
-    return _review_xlsx(db, sess, trainer=True)
+    return _review_xlsx(db, sess)
 
 
 @router.get("/sessions/{session_id}/report.pdf")

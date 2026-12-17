@@ -1421,27 +1421,6 @@ def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
     return _review_xlsx_response(session_id, db)
 
 
-@router.get("/practice-sessions/by-token/{token}/review/export")
-def export_review_coder(token: str, db: Session = Depends(get_db)):
-    """
-    The coder's own results as a workbook. Gated exactly as the results screen
-    is: submitted, and released to the coder. A coder whose trainer has not
-    released results must not get them by downloading instead.
-    """
-    from sqlalchemy import text
-    row = db.execute(text(
-        "SELECT id, status, show_results_to_coder, submitted_at, (SELECT results_released_at FROM batches WHERE batches.id = practice_sessions.batch_id) "
-        "FROM practice_sessions WHERE token=:t"
-    ), {"t": token}).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Practice session not found")
-    assert_view_open(row[1], results_release.view_start(row[2], row[4], row[3]))
-    if row[1] != "submitted":
-        raise HTTPException(status_code=400, detail="Session not yet submitted")
-    if not results_release.visible(row[2], row[4]):
-        raise HTTPException(status_code=403, detail="Results have not been released")
-    return _review_xlsx_response(row[0], db)
-
 # ── Trainer-facing: batch grid view ──────────────────────────────────────────
 
 @router.get("/practice-sessions/batch/{batch_id}/grid")

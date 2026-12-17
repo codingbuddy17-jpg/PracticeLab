@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Download, Flag } from 'lucide-react'
 import { REVIEW_STATUS, passFailStyle, reviewScoreColor } from '../theme'
 import { useState } from 'react'
 import toast from 'react-hot-toast'
-import { downloadPracticeReview, downloadPracticeReviewByToken } from '../api/practicelabApi'
+import { downloadPracticeReview } from '../api/practicelabApi'
 
 /**
  * The post-submit review of one chart: every line the key and the coder
@@ -243,12 +243,12 @@ function CodeCell({ code, desc, weight }: { code: string; desc?: string; weight?
 }
 
 /**
- * Download the review as a formatted workbook. Two URLs: the trainer's by
- * session, the coder's by their own access code (refused until results are
- * released, as the results screen is).
+ * Download the review as a formatted workbook — trainer only. A coder or
+ * auditor never gets a file of the key against their work (CR-025-Dec): it
+ * outlives the view window and travels by email.
  */
-export function ReviewExportButton({ sessionId, token, coderName }: {
-  sessionId?: number; token?: string; coderName?: string
+export function ReviewExportButton({ sessionId, coderName }: {
+  sessionId: number; coderName?: string
 }) {
   const [busy, setBusy] = useState(false)
   const safe = (coderName || 'coder').replace(/[^A-Za-z0-9]+/g, '_')
@@ -256,8 +256,7 @@ export function ReviewExportButton({ sessionId, token, coderName }: {
     setBusy(true)
     try {
       const name = `PracticeReview_${safe}.xlsx`
-      if (token) await downloadPracticeReviewByToken(token, name)
-      else if (sessionId) await downloadPracticeReview(sessionId, name)
+      await downloadPracticeReview(sessionId, name)
     } catch (e: any) {
       toast.error(e?.message || 'Export failed')
     }

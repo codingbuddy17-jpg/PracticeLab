@@ -459,12 +459,6 @@ export function downloadAuditSessionReview(sessionId: number, auditorName: strin
     `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
 }
 
-/** The auditor's own workbook, by access code — refused until results are released. */
-export function downloadAuditSessionReviewByToken(token: string, auditorName: string) {
-  return downloadFile(`/auditor/sessions/by-token/${token}/review/export`,
-    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
-}
-
 /** One audit session as a PDF report. */
 export function downloadAuditSessionReportPdf(sessionId: number, auditorName: string) {
   return downloadFile(`/auditor/sessions/${sessionId}/report.pdf`,

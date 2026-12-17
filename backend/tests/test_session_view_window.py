@@ -53,8 +53,6 @@ def test_practicelab_code_ends_after_window(client, db):
     sid = _practice(db, "submitted", datetime.utcnow() - timedelta(days=VIEW_DAYS, hours=1), "PRC-VIEW0002")
     r = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002")
     assert r.status_code == 410 and r.json()["detail"] == ENDED
-    ex = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002/review/export")
-    assert ex.status_code == 410
     # Reissue does not restart the window: it keys on the submission, not the code.
     new = client.post(f"/practicelab/practice-sessions/{sid}/reissue", json={"reissued_by": "T"}).json()["token"]
     assert client.get(f"/practicelab/practice-sessions/by-token/{new}").status_code == 410
@@ -80,6 +78,5 @@ def test_auditor_code_ends_after_window(client, db):
     db.commit()
     r = client.get(f"/auditor/sessions/by-token/{token}")
     assert r.status_code == 410 and r.json()["detail"] == ENDED
-    assert client.get(f"/auditor/sessions/by-token/{token}/review/export").status_code == 410
     # The trainer's own view of the same session is untouched.
     assert client.get(f"/auditor/batches/{opened['batch_id']}").status_code == 200

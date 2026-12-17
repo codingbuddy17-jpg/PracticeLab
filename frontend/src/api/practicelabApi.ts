@@ -385,17 +385,6 @@ export async function downloadPracticeReview(sessionId: number, filename: string
   }
 }
 
-/** The coder's own copy, by access code. Refused until results are released. */
-export async function downloadPracticeReviewByToken(token: string, filename: string) {
-  try {
-    const res = await api.get(`/practicelab/practice-sessions/by-token/${token}/review/export`,
-                              { responseType: 'blob' })
-    saveBlob(res.data as Blob, filename)
-  } catch (e) {
-    throw new Error(await detailOf(e))
-  }
-}
-
 export async function getPLAnalyticsByCategory(f: PLFilters = {}, scope: 'formal' | 'direct' | 'all' = 'formal') {
   const { data } = await api.get('/practicelab/analytics/by-category', { params: { ...fp(f), scope } })
   return data as { team: any[]; coder_category: any[] }

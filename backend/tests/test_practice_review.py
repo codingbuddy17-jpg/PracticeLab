@@ -297,26 +297,17 @@ def test_trainer_export_is_a_two_sheet_workbook_with_every_line(client, db):
     assert any(r[9] == "Correct" for r in review) and any(r[9] == "Missed" for r in review)
 
 
-def test_coder_export_needs_results_released(client, db):
-    chart = make_chart(db, specialty=Specialty.SDS.value, chart_number="RVW-SDS-1")
-    _add_answer_key(db, chart, Specialty.SDS)
-    session = _coder_session(client, Specialty.SDS, chart.id, show_results=False)
-    url = f"/practicelab/practice-sessions/by-token/{session['token']}/review/export"
-    assert client.get(url).status_code == 400            # not submitted yet
-    client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
-                json={"entries": [_entry(chart.id, Specialty.SDS)]})
-    assert client.get(url).status_code == 403            # submitted, not released
-
-
-def test_coder_export_works_once_released(client, db):
+def test_coder_has_no_export_of_their_own(client, db):
+    """A coder never downloads the key against their work, released or not (CR-025-Dec)."""
     chart = make_chart(db, specialty=Specialty.SDS.value, chart_number="RVW-SDS-2")
     _add_answer_key(db, chart, Specialty.SDS)
     session = _coder_session(client, Specialty.SDS, chart.id, show_results=True)
     client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
                 json={"entries": [_entry(chart.id, Specialty.SDS)]})
-    res = client.get(f"/practicelab/practice-sessions/by-token/{session['token']}/review/export")
-    assert res.status_code == 200
-    assert load_content(res.content).sheetnames == ["Summary", "Review"]
+    assert client.get(f"/practicelab/practice-sessions/by-token/{session['token']}/review/export").status_code == 404
+    # The trainer's copy is unchanged.
+    res = client.get(f"/practicelab/practice-sessions/{session['session_id']}/review/export")
+    assert res.status_code == 200 and load_content(res.content).sheetnames == ["Summary", "Review"]
 
 
 def test_trainer_export_refuses_an_unsubmitted_session(client, db):
