@@ -1,0 +1,953 @@
+From f90975e0b3c386377cb9d438d94ec78cde90f483 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:17:35 +0000
+Subject: [PATCH] CR-023-Dec: Release assessment results after the sitting
+
+A trainer can release results from the Sessions tab at any time, whoever is
+still to submit; anyone submitting later sees theirs on submitting. A coder
+re-entering their code sees their score and, for 3 days, the questions they
+got wrong with the correct answers (option text, voids skipped, corrections
+applied). Withdraw hides them again. Both are logged. "Show score to coder"
+becomes "Release results on submit". Two columns on generated_assessments.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/database.py                           |   3 +
+ backend/models/assessment.py                  |   7 +
+ backend/routers/assessment_pkg/sessions.py    |  92 +++++++-
+ backend/routers/assessment_pkg/take.py        |  30 ++-
+ backend/services/assessment_release.py        |  94 ++++++++
+ .../tests/test_assessment_release_results.py  | 202 ++++++++++++++++++
+ .../tests/test_assessment_score_visibility.py |  13 +-
+ frontend/src/api/assessmentApi.ts             |  26 +++
+ frontend/src/components/ReleaseResults.tsx    |  88 ++++++++
+ frontend/src/components/SessionActivity.tsx   |   2 +
+ frontend/src/pages/TakeAssessmentSession.tsx  |  63 +++++-
+ .../src/pages/assessment/GenerateView.tsx     |   4 +-
+ .../src/pages/assessment/SessionsView.tsx     |  20 +-
+ 13 files changed, 618 insertions(+), 26 deletions(-)
+ create mode 100644 backend/services/assessment_release.py
+ create mode 100644 backend/tests/test_assessment_release_results.py
+ create mode 100644 frontend/src/components/ReleaseResults.tsx
+
+diff --git a/backend/database.py b/backend/database.py
+index 98c80de..cfef15f 100644
+--- a/backend/database.py
++++ b/backend/database.py
+@@ -420,6 +420,9 @@ def _run_migrations():
+     # was one whose coders were shown nothing, so FALSE is the truthful
+     # backfill, not merely the safe one.
+     _add_col("generated_assessments", "show_results_to_coder", "BOOLEAN NOT NULL DEFAULT FALSE")
++    # Release results later, from the Sessions tab (CR-023-Dec).
++    _add_col("generated_assessments", "results_released_at", "TIMESTAMPTZ", "TIMESTAMP")
++    _add_col("generated_assessments", "results_released_by", "VARCHAR(100)")
+     # Force-close on audit batches. PracticeLab batches have had these for a
+     # long time; the auditor module had no way to close a batch with an
+     # unsubmitted session at all.
+diff --git a/backend/models/assessment.py b/backend/models/assessment.py
+index 2f25369..95071d2 100644
+--- a/backend/models/assessment.py
++++ b/backend/models/assessment.py
+@@ -132,7 +132,14 @@ class GeneratedAssessment(Base):
+     # buzzer is a mark, not coaching, and the trainer is the one who knows
+     # whether this paper is a checkpoint or a diagnostic. PracticeLab and the
+     # auditor module both gate their results the same way.
++    # "Release results on submit": each coder sees their result, and the
++    # review of what they got wrong, the moment they submit.
+     show_results_to_coder = Column(Boolean, nullable=False, default=False)
++    # "Release results" pressed later, from the Sessions tab — usually once the
++    # sitting is over, whether or not everyone turned up. NULL = not released.
++    # services/assessment_release is the one reader of both switches.
++    results_released_at = Column(DateTime(timezone=True), nullable=True)
++    results_released_by = Column(String(100), nullable=True)
+ 
+     config = relationship("AssessmentConfig", back_populates="assessments")
+     students = relationship("GeneratedAssessmentStudent", back_populates="assessment", cascade="all, delete-orphan")
+diff --git a/backend/routers/assessment_pkg/sessions.py b/backend/routers/assessment_pkg/sessions.py
+index 13602e1..73cba74 100644
+--- a/backend/routers/assessment_pkg/sessions.py
++++ b/backend/routers/assessment_pkg/sessions.py
+@@ -12,7 +12,7 @@ from typing import List, Optional
+ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+ from fastapi.responses import StreamingResponse
+ from pydantic import BaseModel
+-from sqlalchemy import and_, or_
++from sqlalchemy import and_, or_, func
+ from sqlalchemy.orm import Session
+ 
+ import openpyxl
+@@ -24,7 +24,7 @@ from models import (
+     GeneratedAssessment, GeneratedAssessmentStudent, AssessmentSession,
+     AssessmentResult, AssessmentResponse,
+ )
+-from services import session_claim, session_events
++from services import session_claim, session_events, assessment_release
+ from routers.assessment_pkg.security import require_passphrase
+ 
+ router = APIRouter()
+@@ -228,6 +228,8 @@ def list_sessions(assessment_id: int,
+         .distinct().all()
+     }
+ 
++    paper = db.query(GeneratedAssessment).filter(
++        GeneratedAssessment.id == assessment_id).first()
+     rows = []
+     # One query for the page rather than one per session.
+     results_by_session = {r.session_id: r for r in db.query(AssessmentResult)
+@@ -246,6 +248,7 @@ def list_sessions(assessment_id: int,
+         ) else s.status
+ 
+         result = results_by_session.get(s.id)
++        until = assessment_release.review_until(paper, s)
+         rows.append({
+             "session_id": s.id,
+             "session_token": s.session_token,
+@@ -268,13 +271,15 @@ def list_sessions(assessment_id: int,
+                     and not session_claim.is_stale(s.last_seen_at, now),
+             "held_minutes_ago": (max(0, int((now - as_utc(s.last_seen_at)).total_seconds() // 60))
+                                  if s.last_seen_at else None),
++            # When this coder's wrong-answer review stops showing; None while
++            # results are not released to them.
++            "review_until": until.isoformat() if until else None,
+         })
+ 
+     # The bar this paper was judged against, so the screen colours scores
+     # against the real mark instead of a hardcoded 80/90 that may belong to a
+     # different assessment entirely.
+-    assessment = db.query(GeneratedAssessment).filter(
+-        GeneratedAssessment.id == assessment_id).first()
++    assessment = paper
+     pass_threshold = float(assessment.pass_threshold) if (
+         assessment and assessment.pass_threshold) else 90.0
+ 
+@@ -303,9 +308,88 @@ def list_sessions(assessment_id: int,
+         "page": page or 1,
+         "page_size": page_size,
+         "status_counts": status_counts,
++        "results": _release_state(paper, status_counts),
++    }
++
++
++def _release_state(paper, status_counts: dict) -> dict:
++    """Whether coders can see their results, and how many have submitted."""
++    submitted = status_counts.get("submitted", 0) + status_counts.get("auto_submitted", 0)
++    return {
++        "on_submit": bool(paper and paper.show_results_to_coder),
++        "released_at": (paper.results_released_at.isoformat()
++                        if paper and paper.results_released_at else None),
++        "released_by": paper.results_released_by if paper else None,
++        "submitted": submitted,
++        "not_submitted": sum(status_counts.values()) - submitted,
++        "review_days": assessment_release.REVIEW_DAYS,
+     }
+ 
+ 
++class ResultsRelease(BaseModel):
++    trainer_name: str = ""
++
++
++def _paper_or_404(assessment_id: int, db: Session) -> GeneratedAssessment:
++    paper = db.query(GeneratedAssessment).filter(
++        GeneratedAssessment.id == assessment_id).first()
++    if not paper:
++        raise HTTPException(status_code=404, detail="Assessment not found")
++    return paper
++
++
++def _counts(assessment_id: int, db: Session) -> dict:
++    rows = db.query(AssessmentSession.status, func.count(AssessmentSession.id)).filter(
++        AssessmentSession.assessment_id == assessment_id).group_by(AssessmentSession.status).all()
++    out = {"submitted": 0, "other": 0}
++    for st, n in rows:
++        out["submitted" if st in assessment_release.SUBMITTED else "other"] += n
++    return out
++
++
++@router.post("/{assessment_id}/release-results")
++def release_results(assessment_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
++    """
++    Let everyone who has submitted see their score and the questions they got
++    wrong, with the correct answers. Never waits for the whole batch: anyone
++    submitting afterwards sees theirs on submitting. No passphrase, as for the
++    other access actions; the trainer's name is logged.
++    """
++    paper = _paper_or_404(assessment_id, db)
++    now = datetime.now(timezone.utc)
++    paper.results_released_at = now
++    paper.results_released_by = (payload.trainer_name or "").strip() or "Trainer"
++    c = _counts(assessment_id, db)
++    session_events.record(
++        db, "assessment", assessment_id, "results-release", actor=payload.trainer_name,
++        details=(f"Results released to {c['submitted']} submitted"
++                 f" ({c['other']} not yet submitted). Review open for "
++                 f"{assessment_release.REVIEW_DAYS} days."))
++    db.commit()
++    return {"released_at": now.isoformat(), "released_by": paper.results_released_by,
++            "submitted": c["submitted"], "not_submitted": c["other"]}
++
++
++@router.post("/{assessment_id}/withdraw-results")
++def withdraw_results(assessment_id: int, payload: ResultsRelease, db: Session = Depends(get_db)):
++    """
++    Hide results again, at once — the score and the review. Also turns off
++    "release on submit", since a trainer withdrawing means nobody should see
++    them, however they were released.
++    """
++    paper = _paper_or_404(assessment_id, db)
++    paper.results_released_at = None
++    paper.results_released_by = None
++    was_on_submit = bool(paper.show_results_to_coder)
++    paper.show_results_to_coder = False
++    session_events.record(
++        db, "assessment", assessment_id, "results-withdraw", actor=payload.trainer_name,
++        details="Results withdrawn; coders no longer see their score or review."
++                + (" Release on submit turned off." if was_on_submit else ""))
++    db.commit()
++    return {"withdrawn": True}
++
++
+ class ReleaseSession(BaseModel):
+     released_by: str = ""
+ 
+diff --git a/backend/routers/assessment_pkg/take.py b/backend/routers/assessment_pkg/take.py
+index 87e426b..a90a912 100644
+--- a/backend/routers/assessment_pkg/take.py
++++ b/backend/routers/assessment_pkg/take.py
+@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
+ 
+ from database import get_db
+ from services import session_claim
++from services import assessment_release
+ from models import (
+     AssessmentSession, AssessmentResponse, AssessmentResult,
+     GeneratedAssessment, GeneratedAssessmentStudent,
+@@ -25,17 +26,16 @@ router = APIRouter()
+ 
+ def _coder_score(s: AssessmentSession, db: Session) -> Optional[dict]:
+     """
+-    The score this coder is allowed to see, or None.
++    The result this coder is allowed to see, or None.
+ 
+-    Gated on the paper's own show_results_to_coder, which is off unless the
+-    trainer turned it on. Returns the mark and the paper's own bar — never the
+-    questions, never which ones were wrong: the point of the switch is to hand
+-    back a result, and an MCQ paper is reused, so the answers are not the
+-    coder's to keep.
++    Nothing until the trainer releases results — on submit, chosen at
++    generation, or later from the Sessions tab (services/assessment_release).
++    Released, the score stays for good; the review of wrong answers names the
++    correct ones and papers are reused, so it shows only within its window.
+     """
+     paper = db.query(GeneratedAssessment).filter(
+         GeneratedAssessment.id == s.assessment_id).first()
+-    if not paper or not paper.show_results_to_coder:
++    if assessment_release.visible_from(paper, s) is None:
+         return None
+     res = db.query(AssessmentResult).filter(
+         AssessmentResult.session_id == s.id).first()
+@@ -52,6 +52,22 @@ def _coder_score(s: AssessmentSession, db: Session) -> Optional[dict]:
+         # NA, not False, when the paper never set a bar. A missing threshold
+         # is an unanswered question, and rendering it as a fail is a lie.
+         "passed": None if threshold is None else pct >= threshold,
++        **_review(s, paper, db),
++    }
++
++
++def _review(s: AssessmentSession, paper: GeneratedAssessment, db: Session) -> dict:
++    """The wrong-answer review while its window is open; empty once it closes."""
++    until = assessment_release.review_until(paper, s)
++    if not assessment_release.review_open(paper, s):
++        return {"review": None, "review_until": None,
++                "review_closed": until is not None}
++    responses = db.query(AssessmentResponse).filter(
++        AssessmentResponse.session_id == s.id).all()
++    return {
++        "review": assessment_release.wrong_answers(_questions_for_session(s, db), responses),
++        "review_until": until.isoformat(),
++        "review_closed": False,
+     }
+ 
+ 
+diff --git a/backend/services/assessment_release.py b/backend/services/assessment_release.py
+new file mode 100644
+index 0000000..c21e675
+--- /dev/null
++++ b/backend/services/assessment_release.py
+@@ -0,0 +1,94 @@
++"""
++What a coder may see of their own assessment once they have submitted.
++
++Two ways a trainer releases results, and this module is the one reader of
++both, so the take screen, the submit response and the trainer's Sessions tab
++cannot disagree:
++
++* "Release results on submit" (GeneratedAssessment.show_results_to_coder),
++  chosen when the paper is generated: each coder sees theirs on submitting.
++* "Release results" pressed later on the Sessions tab
++  (GeneratedAssessment.results_released_at): everyone who has submitted sees
++  theirs, and anyone submitting afterwards sees theirs on submitting. It never
++  waits for the whole batch — absentees must not hold everyone else back.
++
++Released, a coder sees their score and a review of the questions they got
++wrong: the question, its topic, what they answered and the correct answer.
++Questions they got right are counted, not listed.
++
++The score stays visible for good, as it always has: it carries no answers.
++The review names the correct answer, and papers are reused, so it is open for
++REVIEW_DAYS from when it became visible to that coder (their submission, or
++the release if that came later) — the same window PracticeLab and Auditor
++codes have. Withdrawing hides both at once.
++"""
++from datetime import datetime, timedelta
++from typing import List, Optional
++
++from services.assessment_scoring import effective_correct, is_voided
++from services.session_view_window import VIEW_DAYS
++from services.timeutil import as_utc, utc_now
++
++REVIEW_DAYS = VIEW_DAYS
++
++SUBMITTED = ("submitted", "auto_submitted")
++
++
++def visible_from(paper, session) -> Optional[datetime]:
++    """When this coder's result became visible to them, or None if it is not."""
++    if paper is None or session is None or session.status not in SUBMITTED:
++        return None
++    submitted = as_utc(session.submitted_at)
++    if paper.show_results_to_coder:
++        return submitted
++    released = as_utc(getattr(paper, "results_released_at", None))
++    if released is None:
++        return None
++    if submitted is None:
++        return released
++    return max(submitted, released)
++
++
++def review_until(paper, session) -> Optional[datetime]:
++    """When the wrong-answer review stops showing, or None if never shown."""
++    start = visible_from(paper, session)
++    return None if start is None else start + timedelta(days=REVIEW_DAYS)
++
++
++def review_open(paper, session, now: Optional[datetime] = None) -> bool:
++    end = review_until(paper, session)
++    return end is not None and (now or utc_now()) < end
++
++
++def _option_text(q: dict, letter: Optional[str]) -> Optional[str]:
++    if not letter:
++        return None
++    return q.get(f"option_{letter.lower()}") or None
++
++
++def wrong_answers(questions: List[dict], responses) -> List[dict]:
++    """
++    The questions this coder got wrong, in the order they sat them.
++
++    Options are shuffled per coder, so answers are given as TEXT from the
++    coder's own paper, never as a letter. A voided question counts for no one
++    and is left out; a trainer's override and a re-key both apply, so the
++    coder sees the key as it stands now, not as it stood at the buzzer.
++    An unanswered question is listed: it cost them the mark just the same.
++    """
++    by_index = {r.question_index: r for r in responses}
++    out = []
++    for i, q in enumerate(questions):
++        if is_voided(q):
++            continue
++        r = by_index.get(i)
++        if r is not None and effective_correct(r):
++            continue
++        out.append({
++            "number": i + 1,
++            "question_text": q.get("question_text", ""),
++            "topic": q.get("topic") or None,
++            "your_answer": _option_text(q, r.selected_answer if r else None),
++            "correct_answer": _option_text(q, q.get("correct_answer")),
++        })
++    return out
+diff --git a/backend/tests/test_assessment_release_results.py b/backend/tests/test_assessment_release_results.py
+new file mode 100644
+index 0000000..764b5ac
+--- /dev/null
++++ b/backend/tests/test_assessment_release_results.py
+@@ -0,0 +1,202 @@
++"""
++Release results later, from the Sessions tab (CR-023-Dec).
++
++Before this, whether a coder saw their mark was fixed when the paper was
++generated, and nothing could change it afterwards. Now a trainer can release
++results at any point — usually once the sitting is over, never waiting on
++absentees — and withdraw them again.
++
++Released, a coder sees their score and the questions they got wrong with the
++correct answer, given as option TEXT from their own shuffled paper. The score
++stays for good; the review closes REVIEW_DAYS after it became visible to that
++coder, because papers are reused and the review names the key.
++"""
++import json
++from datetime import timedelta
++
++import pytest
++from sqlalchemy import text
++from sqlalchemy.orm.attributes import flag_modified
++
++from conftest import seed_question_pool
++from models import AssessmentSession, GeneratedAssessment, GeneratedAssessmentStudent
++from services import assessment_release
++from services.timeutil import utc_now
++
++
++def _paper(client, db, coders=("Alice",), show=False):
++    seed_question_pool(db)
++    gen = client.post("/assessment/generate", json={
++        "assessment_name": "Release", "batch_name": "W1",
++        "coders": [{"coder_name": c, "employee_id": f"E{i}"} for i, c in enumerate(coders)],
++        "duration_minutes": 30, "total_questions": 4,
++        "specialty_mix": [{"specialty": "IP-DRG", "pct": 1.0, "topic_filter": ""}],
++        "difficulty_mode": "auto", "generated_by": "t",
++        "save_config": False, "randomise": True, "pass_threshold": 75,
++        "show_results_to_coder": show,
++    }).json()
++    return gen["assessment_id"], [s["session_token"] for s in gen["sessions"]]
++
++
++def _frozen(db, token):
++    sess = db.query(AssessmentSession).filter(AssessmentSession.session_token == token).first()
++    slot = db.query(GeneratedAssessmentStudent).filter(
++        GeneratedAssessmentStudent.id == sess.student_slot_id).first()
++    qs = slot.questions_json
++    return sess, slot, (json.loads(qs) if isinstance(qs, str) else qs)
++
++
++def _sit(client, db, token, right=(0, 1)):
++    """Answer the questions at the indexes in `right` correctly, the rest wrongly."""
++    started = client.post(f"/assessment/take/{token}/start").json()
++    _, _, qs = _frozen(db, token)
++    for i, q in enumerate(started["questions"]):
++        key = qs[i]["correct_answer"]
++        pick = key if i in right else next(l for l in "ABCD" if l != key)
++        client.post(f"/assessment/take/{token}/answer", json={
++            "question_index": i, "question_id": q["question_id"], "selected_answer": pick})
++    return client.post(f"/assessment/take/{token}/submit", json={"auto_submitted": False}).json()
++
++
++def _release(client, aid, who="Harish"):
++    r = client.post(f"/assessment/{aid}/release-results", json={"trainer_name": who})
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def test_nothing_until_released_then_score_and_wrong_answers(client, db):
++    aid, (tok,) = _paper(client, db)
++    out = _sit(client, db, tok, right=(0, 1))
++    assert out["result"] is None
++    assert client.get(f"/assessment/take/{tok}").json()["result"] is None
++
++    _release(client, aid)
++    res = client.get(f"/assessment/take/{tok}").json()["result"]
++    assert res["score_pct"] == 50.0 and res["correct_count"] == 2
++    assert [r["number"] for r in res["review"]] == [3, 4]
++
++    _, _, qs = _frozen(db, tok)
++    for row in res["review"]:
++        q = qs[row["number"] - 1]
++        # Text from the coder's own shuffled paper, never a letter.
++        assert row["correct_answer"] == q["option_" + q["correct_answer"].lower()]
++        assert row["your_answer"] and row["your_answer"] != row["correct_answer"]
++        assert row["question_text"] == q["question_text"]
++        assert len(row["correct_answer"]) > 1
++    assert res["review_until"] and res["review_closed"] is False
++
++
++def test_release_does_not_wait_for_absentees(client, db):
++    aid, (a, b) = _paper(client, db, coders=("Alice", "Bob"))
++    _sit(client, db, a)
++    rel = _release(client, aid)
++    assert rel["submitted"] == 1 and rel["not_submitted"] == 1
++    assert client.get(f"/assessment/take/{a}").json()["result"] is not None
++    # Bob submits after the release and sees his result on submitting.
++    late = _sit(client, db, b, right=())
++    assert late["result"]["score_pct"] == 0.0 and len(late["result"]["review"]) == 4
++
++
++def test_the_review_closes_after_its_window_and_the_score_stays(client, db, monkeypatch):
++    aid, (tok,) = _paper(client, db)
++    _sit(client, db, tok)
++    _release(client, aid)
++    later = utc_now() + timedelta(days=assessment_release.REVIEW_DAYS, minutes=1)
++    monkeypatch.setattr(assessment_release, "utc_now", lambda: later)
++    res = client.get(f"/assessment/take/{tok}").json()["result"]
++    assert res["score_pct"] == 50.0
++    assert res["review"] is None and res["review_closed"] is True
++
++
++def test_a_late_release_starts_the_window_from_the_release(client, db):
++    """Submitted ten days ago, released today: the review is open now."""
++    aid, (tok,) = _paper(client, db)
++    _sit(client, db, tok)
++    sess, _, _ = _frozen(db, tok)
++    sess.submitted_at = utc_now() - timedelta(days=10)
++    db.commit()
++    _release(client, aid)
++    res = client.get(f"/assessment/take/{tok}").json()["result"]
++    assert res["review"] is not None and len(res["review"]) == 2
++
++
++def test_on_submit_counts_from_each_coders_own_submission(client, db, monkeypatch):
++    _, (tok,) = _paper(client, db, show=True)
++    out = _sit(client, db, tok)
++    assert len(out["result"]["review"]) == 2
++    later = utc_now() + timedelta(days=assessment_release.REVIEW_DAYS, minutes=1)
++    monkeypatch.setattr(assessment_release, "utc_now", lambda: later)
++    assert client.get(f"/assessment/take/{tok}").json()["result"]["review"] is None
++
++
++def test_withdraw_hides_everything_however_it_was_released(client, db):
++    aid, (tok,) = _paper(client, db, show=True)
++    _sit(client, db, tok)
++    _release(client, aid)
++    assert client.post(f"/assessment/{aid}/withdraw-results",
++                       json={"trainer_name": "Harish"}).status_code == 200
++    assert client.get(f"/assessment/take/{tok}").json()["result"] is None
++    db.expire_all()
++    paper = db.query(GeneratedAssessment).filter(GeneratedAssessment.id == aid).first()
++    assert paper.show_results_to_coder is False and paper.results_released_at is None
++
++
++def test_voided_and_overridden_questions_are_not_listed(client, db):
++    aid, (tok,) = _paper(client, db)
++    _sit(client, db, tok, right=())
++    sess, slot, qs = _frozen(db, tok)
++    qs[0]["voided"] = True
++    slot.questions_json = qs
++    flag_modified(slot, "questions_json")
++    db.execute(text("UPDATE assessment_responses SET override_is_correct = TRUE "
++                    "WHERE session_id = :s AND question_index = 1"), {"s": sess.id})
++    db.commit()
++    _release(client, aid)
++    res = client.get(f"/assessment/take/{tok}").json()["result"]
++    assert [r["number"] for r in res["review"]] == [3, 4]
++
++
++def test_an_unanswered_question_is_listed_with_no_answer(client, db):
++    aid, (tok,) = _paper(client, db)
++    client.post(f"/assessment/take/{tok}/start")
++    client.post(f"/assessment/take/{tok}/submit", json={"auto_submitted": False})
++    _release(client, aid)
++    rows = client.get(f"/assessment/take/{tok}").json()["result"]["review"]
++    assert len(rows) == 4 and all(r["your_answer"] is None and r["correct_answer"] for r in rows)
++
++
++def test_the_sitting_never_carries_the_key(client, db):
++    """Released or not, the paper sent to a coder still sitting has no answers."""
++    aid, (a, b) = _paper(client, db, coders=("Alice", "Bob"))
++    _sit(client, db, a)
++    _release(client, aid)
++    blob = json.dumps(client.post(f"/assessment/take/{b}/start").json())
++    assert "correct_answer" not in blob and "review" not in blob
++
++
++def test_sessions_list_reports_the_release_and_each_window(client, db):
++    aid, (a, b) = _paper(client, db, coders=("Alice", "Bob"))
++    _sit(client, db, a)
++    before = client.get(f"/assessment/{aid}/sessions").json()
++    assert before["results"]["released_at"] is None and before["results"]["on_submit"] is False
++    assert before["results"]["submitted"] == 1 and before["results"]["not_submitted"] == 1
++    _release(client, aid, who="Harish")
++    after = client.get(f"/assessment/{aid}/sessions").json()
++    assert after["results"]["released_by"] == "Harish" and after["results"]["released_at"]
++    until = {r["coder_name"]: r["review_until"] for r in after["sessions"]}
++    assert until["Alice"] and until["Bob"] is None
++
++
++def test_release_and_withdraw_are_logged_with_the_trainer(client, db):
++    aid, (tok,) = _paper(client, db)
++    _sit(client, db, tok)
++    _release(client, aid, who="Harish")
++    client.post(f"/assessment/{aid}/withdraw-results", json={"trainer_name": "Harish"})
++    ev = client.get(f"/assessment/{aid}/session-events").json()["events"]
++    acts = [(e["action"], e["actor"]) for e in ev]
++    assert ("results-release", "Harish") in acts and ("results-withdraw", "Harish") in acts
++    assert any("1 submitted" in (e["details"] or "") for e in ev)
++
++
++def test_unknown_assessment_is_404(client, db):
++    assert client.post("/assessment/999999/release-results", json={}).status_code == 404
+diff --git a/backend/tests/test_assessment_score_visibility.py b/backend/tests/test_assessment_score_visibility.py
+index 4a1b882..d589503 100644
+--- a/backend/tests/test_assessment_score_visibility.py
++++ b/backend/tests/test_assessment_score_visibility.py
+@@ -110,14 +110,17 @@ def test_reopening_shows_nothing_when_the_switch_is_off(client, db):
+     assert info.get("result") is None
+ 
+ 
+-def test_the_answers_never_travel_with_the_score(client, db):
++def test_only_wrong_answers_carry_the_key(client, db):
+     """
+-    The mark, not the paper. Questions are reused across cohorts, so a coder
+-    who can read the key from their own result screen breaks every later sitting.
++    Released results show the questions the coder got WRONG with the right
++    answer (user, 2026-12). A coder who got everything right is sent no key at
++    all: nothing about a question they answered correctly travels, because
++    papers are reused across cohorts.
+     """
+     _, out, _ = _sit(client, db, show=True)
+     blob = json.dumps(out)
+-    assert "correct_answer" not in blob
+     assert "option_a" not in blob
++    assert out["result"]["review"] == []
+     assert set(out["result"].keys()) == {
+-        "score_pct", "correct_count", "total_questions", "pass_threshold", "passed"}
++        "score_pct", "correct_count", "total_questions", "pass_threshold", "passed",
++        "review", "review_until", "review_closed"}
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index b638f4b..ea961b8 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -279,9 +279,33 @@ export async function listAssessmentSessions(assessmentId: number, params?: {
+     page: number
+     page_size: number
+     status_counts?: { pending: number; in_progress: number; submitted: number; expired: number; auto_submitted?: number }
++    results?: ResultsRelease
+   }
+ }
+ 
++/** Whether coders can see their results, and how many have submitted. */
++export interface ResultsRelease {
++  /** "Release results on submit", chosen when the paper was generated. */
++  on_submit: boolean
++  released_at: string | null
++  released_by: string | null
++  submitted: number
++  not_submitted: number
++  review_days: number
++}
++
++/** Let everyone who has submitted see their score and wrong answers; later submitters see theirs on submit. */
++export async function releaseAssessmentResults(assessmentId: number, trainerName: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/release-results`, { trainer_name: trainerName })
++  return data as { released_at: string; released_by: string; submitted: number; not_submitted: number }
++}
++
++/** Hide results again, however they were released. */
++export async function withdrawAssessmentResults(assessmentId: number, trainerName: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/withdraw-results`, { trainer_name: trainerName })
++  return data
++}
++
+ /** Per-question responses for every coder. */
+ export function downloadAssessmentResponsesXlsx(assessmentId: number) {
+   return downloadFile(`/assessment/${assessmentId}/export-responses.xlsx`,
+@@ -326,6 +350,8 @@ export interface SessionRow {
+   correct_count: number | null
+   total_questions: number | null
+   time_taken_seconds: number | null
++  /** When this coder's wrong-answer review stops showing; null while results are not released to them. */
++  review_until?: string | null
+ }
+ 
+ /** Let go of the browser holding a paper. Answers and the clock are untouched. */
+diff --git a/frontend/src/components/ReleaseResults.tsx b/frontend/src/components/ReleaseResults.tsx
+new file mode 100644
+index 0000000..34f6d46
+--- /dev/null
++++ b/frontend/src/components/ReleaseResults.tsx
+@@ -0,0 +1,88 @@
++import { useState } from 'react'
++import toast from 'react-hot-toast'
++import { CheckCircle, Send } from 'lucide-react'
++
++/**
++ * Release results after the event, or withdraw them — one control for the
++ * three modules. Always available once anyone has submitted: people who are
++ * absent must not hold back everyone else, and whoever submits later sees
++ * their results on submitting.
++ */
++export interface ReleaseState {
++  /** Results shown on submit, chosen when the codes or paper were made. */
++  on_submit: boolean
++  released_at: string | null
++  released_by: string | null
++  submitted: number
++  not_submitted: number
++}
++
++const btn = {
++  display: 'inline-flex', alignItems: 'center', gap: 5, padding: '6px 11px', borderRadius: 8,
++  background: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer',
++} as const
++
++export function ReleaseResults({ state, people, sees, onRelease, onWithdraw }: {
++  state: ReleaseState
++  /** "coder" or "auditor", for the wording. */
++  people: string
++  /** What each person sees, for the confirmation: "their score and …". */
++  sees: string
++  onRelease: () => Promise<unknown>
++  onWithdraw: () => Promise<unknown>
++}) {
++  const [busy, setBusy] = useState(false)
++
++  async function run(fn: () => Promise<unknown>, ok: string, fail: string) {
++    setBusy(true)
++    try { await fn(); toast.success(ok) }
++    catch { toast.error(fail) }
++    finally { setBusy(false) }
++  }
++
++  function release() {
++    const head = state.not_submitted > 0
++      ? `Release results to the ${state.submitted} who ${state.submitted === 1 ? 'has' : 'have'} submitted?\n\n` +
++        `${state.not_submitted} ${state.not_submitted === 1 ? 'has' : 'have'} not submitted yet. ` +
++        'They will see theirs when they submit — and anyone who has seen their results can share them with someone still to submit.'
++      : `Release results to all ${state.submitted}?`
++    if (!window.confirm(`${head}\n\nEach ${people} sees ${sees}. Withdraw hides them again.`)) return
++    run(onRelease, 'Results released', 'Could not release results')
++  }
++
++  function withdraw() {
++    if (!window.confirm(`Withdraw results? Every ${people} stops seeing them at once.`)) return
++    run(onWithdraw, 'Results withdrawn', 'Could not withdraw results')
++  }
++
++  if (state.released_at || state.on_submit) {
++    return (
++      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++        <span title={state.released_at ? `Released by ${state.released_by || 'Trainer'}`
++                                       : 'Released on submit, set when the codes were made'}
++          style={{ ...btn, cursor: 'default', background: '#ecfdf5', border: '1px solid #86efac',
++                   color: '#047857', fontWeight: 700 }}>
++          <CheckCircle size={13} />
++          {state.released_at
++            ? `Released ${new Date(state.released_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`
++            : 'Released on submit'}
++        </span>
++        <button style={{ ...btn, color: '#b91c1c', border: '1px solid #fca5a5' }}
++          onClick={withdraw} disabled={busy}>Withdraw</button>
++      </span>
++    )
++  }
++  return (
++    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++      <button style={{ ...btn, color: '#7c3aed', border: '1px solid #c4b5fd',
++                       opacity: busy || state.submitted === 0 ? 0.55 : 1 }}
++        onClick={release} disabled={busy || state.submitted === 0}
++        title={state.submitted === 0 ? 'Nobody has submitted yet' : `Each ${people} sees ${sees}`}>
++        <Send size={13} /> Release results
++      </button>
++      <span style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap' }}>
++        {state.submitted} submitted · {state.not_submitted} not yet
++      </span>
++    </span>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 6422325..d29dc34 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -26,6 +26,8 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
+   drg_decision: { text: 'DRG decision', colour: '#7c3aed' },
+   rescore: { text: 'Re-scored', colour: '#0f766e' },
++  'results-release': { text: 'Results released', colour: '#047857' },
++  'results-withdraw': { text: 'Results withdrawn', colour: '#b91c1c' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/TakeAssessmentSession.tsx b/frontend/src/pages/TakeAssessmentSession.tsx
+index 5f3a28f..87cd9d2 100644
+--- a/frontend/src/pages/TakeAssessmentSession.tsx
++++ b/frontend/src/pages/TakeAssessmentSession.tsx
+@@ -38,9 +38,8 @@ export function TakeAssessmentSession() {
+   // is what the confirmation is really about.
+   const [confirmingFinal, setConfirmingFinal] = useState(false)
+   const saveQueueRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
+-  // Present only when the trainer turned "Show score to coder" on for this
+-  // paper. Null is the normal case and means the done screen says what it
+-  // always said.
++  // Present only once the trainer releases results — on submit, or later
++  // from the Sessions tab. Null means the done screen says what it always said.
+   const [result, setResult] = useState<CoderResult | null>(null)
+ 
+   type CoderResult = {
+@@ -50,6 +49,19 @@ export function TakeAssessmentSession() {
+   pass_threshold: number | null
+   // null when the paper never set a bar — rendered as NA, never as a fail.
+   passed: boolean | null
++  // The questions they got wrong, with the correct answer, while the review
++  // window is open; null once it has closed (review_closed) — the score stays.
++  review?: WrongAnswer[] | null
++  review_until?: string | null
++  review_closed?: boolean
++}
++
++type WrongAnswer = {
++  number: number
++  question_text: string
++  topic: string | null
++  your_answer: string | null
++  correct_answer: string | null
+ }
+ 
+ // ── Load session info on mount ───────────────────────────────────────────────
+@@ -249,9 +261,7 @@ export function TakeAssessmentSession() {
+             {!result && <><br />Your trainer will share your results.</>}
+           </div>
+ 
+-          {/* Only when the trainer enabled it on this paper. The mark and the
+-              bar, and nothing else — the questions are reused, so which ones
+-              were wrong is not the coder's to take away. */}
++          {/* Only once the trainer releases results. */}
+           {result && (
+             <div style={{
+               marginTop: 4, padding: '18px 26px', borderRadius: 12, textAlign: 'center',
+@@ -282,6 +292,45 @@ export function TakeAssessmentSession() {
+               </div>
+             </div>
+           )}
++          {result?.review && result.review.length > 0 && (
++            <div style={{ width: '100%', textAlign: 'left' }}>
++              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 8 }}>
++                <span style={{ fontSize: 14, fontWeight: 800, color: '#111' }}>
++                  Questions to review ({result.review.length})
++                </span>
++                {result.review_until && (
++                  <span style={{ fontSize: 11, color: '#6b7280' }}>
++                    Available until {new Date(result.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
++                  </span>
++                )}
++              </div>
++              {/* Bounded: a long paper must not grow the page. */}
++              <div style={{ maxHeight: '48vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }}>
++                {result.review.map(q => (
++                  <div key={q.number} style={{ flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: 10, padding: '12px 14px' }}>
++                    <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginBottom: 6 }}>
++                      <span style={{ fontSize: 12, fontWeight: 800, color: '#7c3aed' }}>Q{q.number}</span>
++                      {q.topic && (
++                        <span style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', background: '#f3f4f6', padding: '1px 7px', borderRadius: 999 }}>
++                          {q.topic}
++                        </span>
++                      )}
++                    </div>
++                    <div style={{ fontSize: 13, color: '#111', lineHeight: 1.5, marginBottom: 8 }}>{q.question_text}</div>
++                    <div style={{ fontSize: 12, color: '#b91c1c', marginBottom: 3 }}>
++                      <strong>Your answer:</strong> {q.your_answer ?? 'Not answered'}
++                    </div>
++                    <div style={{ fontSize: 12, color: '#15803d' }}>
++                      <strong>Correct answer:</strong> {q.correct_answer ?? '—'}
++                    </div>
++                  </div>
++                ))}
++              </div>
++            </div>
++          )}
++          {result?.review_closed && (
++            <div style={{ fontSize: 12, color: '#6b7280' }}>The review of your answers is no longer available.</div>
++          )}
+           <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>You may close this window.</div>
+         </div>
+       </div>
+@@ -544,7 +593,7 @@ const s: Record<string, React.CSSProperties> = {
+   optLetter: { width: 32, height: 32, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 14, flexShrink: 0 },
+   navBtn: { display: 'flex', alignItems: 'center', gap: 5, padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: 'rgba(255,255,255,0.7)', cursor: 'pointer', fontSize: 13, fontWeight: 600, color: '#374151' },
+   errorCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 400, textAlign: 'center' },
+-  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 420, textAlign: 'center' },
++  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 640, textAlign: 'center' },
+   lobbyCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 18, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 460, width: '100%' },
+   logoArea: { width: 60, height: 60, borderRadius: 16, background: 'linear-gradient(135deg, #ede9fe, #dbeafe)', display: 'flex', alignItems: 'center', justifyContent: 'center' },
+   infoGrid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, width: '100%' },
+diff --git a/frontend/src/pages/assessment/GenerateView.tsx b/frontend/src/pages/assessment/GenerateView.tsx
+index fa60440..e8e7568 100644
+--- a/frontend/src/pages/assessment/GenerateView.tsx
++++ b/frontend/src/pages/assessment/GenerateView.tsx
+@@ -394,7 +394,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
+               onChange={e => setPassThreshold(Math.min(100, Math.max(1, Number(e.target.value) || 1)))} />
+           </div>
+           <div style={styles.formGroup}>
+-            <label style={styles.label}>Show score to coder</label>
++            <label style={styles.label} title="Each coder sees their score and the questions they got wrong, with the correct answers, as soon as they submit">Release results on submit</label>
+             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+               <div
+                 onClick={() => setShowResults(r => !r)}
+@@ -410,7 +410,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
+                 }} />
+               </div>
+               <span style={{ fontSize: 13, color: '#6b7280' }}>
+-                {showResults ? 'Mark shown on submit' : 'Trainer shares results'}
++                {showResults ? 'On: each coder sees their results on submitting' : 'Off: release later from Sessions'}
+               </span>
+             </div>
+           </div>
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index 4e3ff56..841aaab 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -7,7 +7,8 @@ import {
+   overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, reactivateAssessmentSession, addLateCandidates,
+   downloadAssessmentResponsesXlsx,
+   exportAssessmentPDF, exportAnswerKey,
+-  SessionRow,
++  releaseAssessmentResults, withdrawAssessmentResults,
++  SessionRow, ResultsRelease,
+ } from '../../api'
+ import api from '../../api/client'
+ import { errorMessage } from '../../api/errors'
+@@ -16,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ /** Whoever is signed in on this browser, for the audit trail. */
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
+ import { AddLatePerson } from '../../components/AddLatePerson'
++import { ReleaseResults } from '../../components/ReleaseResults'
+ import { SessionActivity } from '../../components/SessionActivity'
+ import { JoinPanel } from '../../components/JoinPanel'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+@@ -79,6 +81,7 @@ export function SessionsView() {
+   const [sessionPage, setSessionPage] = useState(1)
+   const [sessionTotal, setSessionTotal] = useState(0)
+   const [sessionCounts, setSessionCounts] = useState(EMPTY_COUNTS)
++  const [release, setRelease] = useState<ResultsRelease | null>(null)
+ 
+   /** Colour a SCORE against this paper's own mark. */
+   function scoreColour(pct: number | null): string {
+@@ -124,6 +127,7 @@ export function SessionsView() {
+       setSessionTotal(data.total ?? data.sessions.length)
+       setSessionPage(data.page ?? targetPage)
+       setSessionCounts({ ...EMPTY_COUNTS, ...(data.status_counts || {}) })
++      setRelease(data.results ?? null)
+       setLastRefreshed(new Date())
+     } catch (e) { toast.error(errorMessage(e, 'Failed to load sessions')) }
+     finally { setLoadingSessions(false) }
+@@ -370,6 +374,12 @@ export function SessionsView() {
+                   <button style={s.btnOutline} onClick={downloadResponsesExcel} title="Download full per-question breakdown as Excel">
+                     <Download size={13} /> Responses (.xlsx)
+                   </button>
++                  {release && selectedId && (
++                    <ReleaseResults state={release} people="coder"
++                      sees={`their score, and the questions they got wrong with the correct answers for ${release.review_days} days`}
++                      onRelease={async () => { await releaseAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }}
++                      onWithdraw={async () => { await withdrawAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }} />
++                  )}
+                   {/* These lived on History, which is a read-only record and
+                       the wrong place to act from. Here the assessment is
+                       already chosen and the other downloads sit alongside. */}
+@@ -539,6 +549,14 @@ export function SessionsView() {
+                             Reactivate
+                           </button>
+                         )}
++                        {row.review_until && (
++                          <div style={{ fontSize: 10, color: '#6b7280', marginTop: 3, whiteSpace: 'nowrap' }}
++                            title="The score stays visible; the review of wrong answers closes on this date">
++                            {new Date(row.review_until) > new Date()
++                              ? `Review open until ${new Date(row.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`
++                              : 'Review closed · score visible'}
++                          </div>
++                        )}
+                       </td>
+                       <td style={{ ...s.td, fontWeight: 700, color: scoreColour(row.score_pct) }}>
+                         {row.score_pct !== null ? `${row.score_pct}%` : '—'}
+-- 
+2.43.0
+

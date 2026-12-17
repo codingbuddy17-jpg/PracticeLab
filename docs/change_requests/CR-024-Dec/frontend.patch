@@ -1,0 +1,172 @@
+From cf164fe52929db0550f19d9e9088f7ce623030f6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:17:36 +0000
+Subject: [PATCH] CR-024-Dec: Release PracticeLab and Auditor results after the
+ batch
+
+The same Release results / Withdraw control as Assessment, on the batch's
+sessions card. Release works on a closed batch and never waits for absent
+people; a later submitter sees results on submitting. The 3-day reopen
+window counts from the later of submission and release. Withdraw clears the
+on-submit flags in one statement per batch. Both are logged. Two columns on
+batches and two on audit_batches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ frontend/src/api/auditorApi.ts                | 12 ++++++
+ frontend/src/pages/auditor/AuditBatches.tsx   | 16 +++++--
+ .../src/pages/practicelab/BatchDetailView.tsx | 42 +++++++++++--------
+ 3 files changed, 48 insertions(+), 22 deletions(-)
+
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index 4a0fe56..f6a9a61 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -494,3 +494,15 @@ export async function setAuditBatchDpo(batchId: number, useDpo: boolean) {
+   const { data } = await api.patch(`/auditor/batches/${batchId}/dpo`, { use_dpo: useDpo })
+   return data as { batch_id: number; use_dpo: boolean }
+ }
++
++/** Release results to every auditor in the batch, submitted now or later. */
++export async function releaseAuditResults(batchId: number, trainerName: string) {
++  const { data } = await api.post(`/auditor/batches/${batchId}/release-results`, { trainer_name: trainerName })
++  return data
++}
++
++/** Hide results again, however they were released. */
++export async function withdrawAuditResults(batchId: number, trainerName: string) {
++  const { data } = await api.post(`/auditor/batches/${batchId}/withdraw-results`, { trainer_name: trainerName })
++  return data
++}
+diff --git a/frontend/src/pages/auditor/AuditBatches.tsx b/frontend/src/pages/auditor/AuditBatches.tsx
+index b836c5a..7b900a4 100644
+--- a/frontend/src/pages/auditor/AuditBatches.tsx
++++ b/frontend/src/pages/auditor/AuditBatches.tsx
+@@ -11,6 +11,7 @@ import {
+   getAuditPlantings,
+   downloadAuditBatchReportPdf, downloadAuditBatchResults, listAuditBatches, regenerateAssignment,
+   addAuditorsToBatch, releaseAuditSession, reissueAuditSession, reopenAuditBatch, runAuditAllocation,
++  releaseAuditResults, withdrawAuditResults,
+ } from '../../api/auditorApi'
+ import {
+   downloadAuditBatchList, downloadCoderListTemplate, setAuditBatchDpo, getPoolPreview, parseCoderList, searchCharts,
+@@ -19,6 +20,7 @@ import { CoderPicker } from '../../components/CoderPicker'
+ import { AddLatePerson } from '../../components/AddLatePerson'
+ import { SessionActivity } from '../../components/SessionActivity'
+ import { JoinPanel } from '../../components/JoinPanel'
++import { ReleaseResults } from '../../components/ReleaseResults'
+ import { DIFFICULTIES } from '../practicelab/shared'
+ import s from './styles'
+ import { AUDITABLE } from './constants'
+@@ -615,12 +617,12 @@ function CreateAuditBatch({ trainer, onDone, onCancel }: {
+         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+           <input type="checkbox" checked={showResults}
+             onChange={e => setShowResults(e.target.checked)} />
+-          Show auditors their own results after submitting
++          Release results on submit
+         </label>
+         <div style={s.note}>
+-          Off by default, as for coders. Seeing what you missed is most of the learning;
+-          leave it off if you plan to reuse these charts soon, since the missed-error list
+-          describes what was in the chart.
++          Off: release later from the batch, once the sitting is over. Leave it off if you
++          plan to reuse these charts soon, since the missed-error list describes what was
++          in the chart.
+         </div>
+       </div>
+ 
+@@ -1263,6 +1265,12 @@ function AuditBatchDetail({ batchId, trainer, onBack, onReview }: {
+       {codes.length > 0 && (
+         <Panel title="Access code distribution"
+           right={<div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
++            {batch.results && (
++              <ReleaseResults state={batch.results} people="auditor"
++                sees="their score and the review of their findings against the planted errors"
++                onRelease={async () => { await releaseAuditResults(batchId, trainer); await load() }}
++                onWithdraw={async () => { await withdrawAuditResults(batchId, trainer); await load() }} />
++            )}
+             <AddLatePerson what="auditor" onAdd={addLate} disabled={batch.status !== 'Open'}
+               disabledReason="Reopen the batch to add an auditor" />
+             <button style={s.linkBtn} onClick={copyAllAccessCodes}>
+diff --git a/frontend/src/pages/practicelab/BatchDetailView.tsx b/frontend/src/pages/practicelab/BatchDetailView.tsx
+index e873c1b..a4c90a3 100644
+--- a/frontend/src/pages/practicelab/BatchDetailView.tsx
++++ b/frontend/src/pages/practicelab/BatchDetailView.tsx
+@@ -17,6 +17,7 @@ import { SPECIALTY_COLORS } from '../../theme'
+ import { trainerName } from './shared'
+ import { SessionActivity } from '../../components/SessionActivity'
+ import { JoinPanel } from '../../components/JoinPanel'
++import { ReleaseResults, type ReleaseState } from '../../components/ReleaseResults'
+ import { InsightsPanel } from './InsightsPanel'
+ import styles from './styles'
+ import { vocab } from './directVocab'
+@@ -921,10 +922,12 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+   const [reviewLoading, setReviewLoading] = useState(false)
+   // The list grows with the batch: a search past a dozen, and its own scroll.
+   const [who, setWho] = useState('')
++  const [release, setRelease] = useState<ReleaseState | null>(null)
+ 
+   const loadSessions = useCallback(() => {
+     api.get(`/practicelab/practice-sessions/batch/${batchId}`).then(res => {
+       setExisting(res.data.sessions || [])
++      setRelease(res.data.results || null)
+       if ((res.data.sessions || []).length) setExpanded(true)
+     }).catch(() => {})
+   }, [batchId])
+@@ -942,6 +945,7 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+       // Refresh existing list
+       const listRes = await api.get(`/practicelab/practice-sessions/batch/${batchId}`)
+       setExisting(listRes.data.sessions || [])
++      setRelease(listRes.data.results || null)
+       setExpanded(true)
+       toast.success(`${res.data.tokens.length} practice session${res.data.tokens.length !== 1 ? 's' : ''} generated`)
+     } catch (e: any) {
+@@ -1040,24 +1044,26 @@ function PracticeTokensSection({ batchId, isDirect, awaitingCodes, batchOpen = t
+           )}
+         </div>
+         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+-          {/* Fixed at issue time. The coder's session reads this flag when it
+-              renders, so flipping it afterwards would retroactively reveal — or
+-              hide — results for someone who has already submitted. It was also
+-              simply ignored: the value is written on insert and there is no
+-              update path, so a trainer ticking it here changed nothing and was
+-              told nothing. Locked and explained beats silently inert. */}
+-          <label
+-            title={existing.length > 0
+-              ? 'Fixed when the codes were issued — changing it now would alter what coders who have already submitted can see.'
+-              : 'Whether coders see their score after submitting. Fixed once codes are issued.'}
+-            style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12,
+-              color: existing.length > 0 ? '#9ca3af' : '#6b7280',
+-              cursor: existing.length > 0 ? 'not-allowed' : 'pointer' }}>
+-            <input type="checkbox" checked={showResults} disabled={existing.length > 0}
+-              onChange={e => setShowResults(e.target.checked)} />
+-            Show results to coder
+-            {existing.length > 0 && <span style={{ fontSize: 10 }}>(set at issue)</span>}
+-          </label>
++          {/* Before codes exist: whether coders see results on submitting.
++              Afterwards: release later (or withdraw) for the whole batch. */}
++          {existing.length > 0 && release ? (
++            <ReleaseResults state={release} people="coder"
++              sees="their score and the review of what they coded against the key"
++              onRelease={async () => {
++                await api.post(`/practicelab/practice-sessions/batch/${batchId}/release-results`, { trainer_name: trainerName() })
++                loadSessions()
++              }}
++              onWithdraw={async () => {
++                await api.post(`/practicelab/practice-sessions/batch/${batchId}/withdraw-results`, { trainer_name: trainerName() })
++                loadSessions()
++              }} />
++          ) : (
++            <label title="On: each coder sees their results on submitting. Off: release later from here."
++              style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#6b7280', cursor: 'pointer' }}>
++              <input type="checkbox" checked={showResults} onChange={e => setShowResults(e.target.checked)} />
++              Release results on submit
++            </label>
++          )}
+           {/* The single button for this. It grows a ring while it is the
+               outstanding step, rather than being duplicated by a second one. */}
+           {/* Codes are not issued for a closed batch: a coder who received one
+-- 
+2.43.0
+

@@ -606,9 +606,16 @@ built from the browser's own origin, so it follows whatever host serves the app.
 
 **A coder or auditor sees their own results only when the batch allows it —
 the user's standing rule (2026-12).** Two switches, the same for both roles:
-results are released per batch (`show_results_to_coder` on the access codes,
-`show_results_to_auditor`), and Accuracy (DPO) is shown to the person only when
-the batch's `use_dpo` is on. Until released, nothing leaves the server — not
+results are released per batch — on submit (`show_results_to_coder` on the
+access codes, `show_results_to_auditor`) or LATER by the trainer
+(`results_released_at` on `batches` / `audit_batches` / `generated_assessments`,
+CR-023/024-Dec; read only through `services/results_release` and
+`services/assessment_release`) — and Accuracy (DPO) is shown to the person only
+when the batch's `use_dpo` is on. A later release restarts nothing for scores
+but moves the 3-day reopen window to start at the release; an Assessment
+release shows wrong questions with the correct answer for 3 days, the score
+for good. Withdraw clears both kinds in one statement. A person never gets a
+FILE of the key against their work (CR-025-Dec): no coder or auditor export. Until released, nothing leaves the server — not
 the summary, not a figure the screen merely hides. **Trainer views, analytics
 and the reports a trainer reads always show DPO** wherever the specialty
 computes it; the batch switch never hides it from them. DPO is always
@@ -877,7 +884,7 @@ code set ("Procedure (PCS)") — `services/audit_export.procedure_label`.
 
 ## Where things stand (updated 2026-12-10)
 
-**Shipped to `main`, in apply order:** CR-001-Dec to CR-021-Dec. IT is sent a
+**Shipped to `main`, in apply order:** CR-001-Dec to CR-025-Dec. IT is sent a
 table of CR · Title · spec link · short commit link (`/commit/<7-char sha>`),
 plus the order and, per step, backend-first, schema change and score impact.
 The user wants exactly that format for every handover. CR-013-Dec deliberately
@@ -926,6 +933,13 @@ fix and the E/M key re-grade — although the second moves scores; the spec says
   level coded there costs nothing; Ancillary's CPT (weight 0) is not graded.
   Re-score for these is `rescore-op` (`OP_RESCORE_VALUES`; ED Profee re-scores
   on the E/M tab). Batch Excel headings use the batch specialty's weights.
+- **E/M totals are whole numbers (CR-022-Dec):** `total_score` is INTEGER, so
+  the E/M total is `_half_up` before storing AND before PASS/FAIL; a decimal
+  stored there made Re-score find a difference forever.
+- **Release results (CR-023/024-Dec):** one shared `components/ReleaseResults`
+  in all three modules, in the submissions area, active once anyone has
+  submitted, closed batches included. Optional: small batches get manual
+  feedback. Rationale per question was deliberately left out.
 
 **IT's environment (user, 2026-12-08):** IT built SSO and role-based access.
 Unconfirmed whether the API checks the ROLE on each request or only that the

@@ -55,6 +55,16 @@ def call(base, path, method="GET", body=None, headers=None):
         return 0, str(e)
 
 
+
+def _detail(body):
+    """FastAPI's "detail", whether the body arrived parsed or as raw error text."""
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return body
+    return body.get("detail", "") if isinstance(body, dict) else str(body)
+
 class Smoke:
     def __init__(self, base):
         self.base = base
@@ -200,7 +210,7 @@ def _app_404(s, label, path, says):
 
 def _december_checks(s):
     """
-    CR-005-Dec to CR-021-Dec, mostly with no data needed: id 0 never exists. The
+    CR-005-Dec to CR-025-Dec, mostly with no data needed: id 0 never exists. The
     session-event and join reads query the two NEW tables, so a 500 here means
     session_events or join_windows was not created.
     """
@@ -297,6 +307,29 @@ def _december_checks(s):
     detail = body.get("detail", "") if isinstance(body, dict) else str(body)
     s.expect("CR-020-Dec reactivate route", code == 404 and "Assessment session not found" in detail,
              "got %s %s" % (code, str(body)[:160]))
+
+    # CR-023-Dec / CR-024-Dec: Release and Withdraw exist in all three modules.
+    # A made-up id is refused with the route's own 404, so nothing is written.
+    for cr, path, own in (
+            ("CR-023-Dec", "/assessment/0/%s-results", None),
+            ("CR-024-Dec", "/practicelab/practice-sessions/batch/0/%s-results", "Batch not found"),
+            ("CR-024-Dec", "/auditor/batches/0/%s-results", None)):
+        for verb in ("release", "withdraw"):
+            code, body = call(s.base, path % verb, method="POST", body={"trainer_name": "smoke"})
+            detail = _detail(body)
+            s.expect("%s %s route (%s)" % (cr, verb, path.split("/")[1]),
+                     code == 404 and detail != "Not Found" and (own is None or own in detail),
+                     "got %s %s" % (code, str(body)[:160]))
+
+    # CR-025-Dec: no results workbook by access code. The old routes also
+    # answered 404 for an unknown code, but with their own message; a removed
+    # route answers FastAPI's plain "Not Found".
+    for path in ("/practicelab/practice-sessions/by-token/SMOKE-NONE/review/export",
+                 "/auditor/sessions/by-token/SMOKE-NONE/review/export"):
+        code, body = call(s.base, path)
+        detail = _detail(body)
+        s.expect("CR-025-Dec person's workbook route removed (%s)" % path.split("/")[1],
+                 code == 404 and detail == "Not Found", "got %s %s" % (code, str(body)[:160]))
 
 
 REVIEW_STATUSES = {"correct", "wrong", "missed", "extra", "different", "order", "info"}

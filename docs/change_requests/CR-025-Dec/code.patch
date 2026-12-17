@@ -1,0 +1,340 @@
+From 82d5d6b8e1bc6b3e2487ab53b1de3e40e2f70556 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:17:36 +0000
+Subject: [PATCH] CR-025-Dec: No results workbook for coders or auditors
+
+The coder and auditor results screens carried an Export to Excel button
+downloading the key against their own work: a file that outlives the view
+window and travels by email. The buttons and both by-token routes are
+removed; the trainer's per-session workbook is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ backend/routers/auditor_pkg/sessions.py       | 23 ++++---------------
+ .../practicelab_pkg/practice_sessions.py      | 21 -----------------
+ backend/tests/test_auditor_session_parity.py  | 22 ++++--------------
+ backend/tests/test_practice_review.py         | 21 +++++------------
+ backend/tests/test_session_view_window.py     |  3 ---
+ frontend/src/api/auditorApi.ts                |  6 -----
+ frontend/src/api/practicelabApi.ts            | 11 ---------
+ frontend/src/components/SubmissionReview.tsx  | 15 ++++++------
+ frontend/src/pages/AuditSession.tsx           |  9 +-------
+ frontend/src/pages/PracticeSession.tsx        |  3 +--
+ 10 files changed, 24 insertions(+), 110 deletions(-)
+
+diff --git a/backend/routers/auditor_pkg/sessions.py b/backend/routers/auditor_pkg/sessions.py
+index a8713d6..7f1fabc 100644
+--- a/backend/routers/auditor_pkg/sessions.py
++++ b/backend/routers/auditor_pkg/sessions.py
+@@ -797,7 +797,8 @@ def _session_charts(db: Session, sess: AuditSession) -> list[dict]:
+     } for r, c in rows]
+ 
+ 
+-def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
++def _review_xlsx(db: Session, sess: AuditSession):
++    """Trainer only: an auditor gets no file of the key against their work (CR-025-Dec)."""
+     import io
+     from fastapi.responses import StreamingResponse
+     from services.audit_export import export_session_review
+@@ -809,8 +810,7 @@ def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
+     from services.practice_review import describe_review
+     charts = _session_charts(db, sess)
+     describe_review(db, charts)
+-    data = export_session_review(header, charts, trainer=trainer,
+-                                 show_dpo=trainer or _dpo_shown(db, sess))
++    data = export_session_review(header, charts, trainer=True, show_dpo=True)
+     safe = "".join(ch if ch.isalnum() else "_" for ch in (sess.auditor_name or "auditor"))
+     return StreamingResponse(
+         io.BytesIO(data),
+@@ -818,28 +818,13 @@ def _review_xlsx(db: Session, sess: AuditSession, trainer: bool):
+         headers=content_disposition(f"AuditReview_{safe}.xlsx", "AuditReview.xlsx"))
+ 
+ 
+-@router.get("/sessions/by-token/{token}/review/export")
+-def export_review_auditor(token: str, db: Session = Depends(get_db)):
+-    """
+-    The auditor's own workbook — refused until results are released, as their
+-    results screen is, and carrying only what that screen shows.
+-    """
+-    sess = db.query(AuditSession).filter(AuditSession.token == token.strip()).first()
+-    if not sess:
+-        raise HTTPException(404, "Access code not recognised")
+-    assert_view_open(sess.status, _view_start(db, sess))
+-    if not _shows(db, sess):
+-        raise HTTPException(403, "Results for this session have not been released")
+-    return _review_xlsx(db, sess, trainer=False)
+-
+-
+ @router.get("/sessions/{session_id}/review/export")
+ def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
+     """The trainer's line-by-line workbook for one audit session."""
+     sess = db.query(AuditSession).filter(AuditSession.id == session_id).first()
+     if not sess:
+         raise HTTPException(404, "Session not found")
+-    return _review_xlsx(db, sess, trainer=True)
++    return _review_xlsx(db, sess)
+ 
+ 
+ @router.get("/sessions/{session_id}/report.pdf")
+diff --git a/backend/routers/practicelab_pkg/practice_sessions.py b/backend/routers/practicelab_pkg/practice_sessions.py
+index b4764c7..6206313 100644
+--- a/backend/routers/practicelab_pkg/practice_sessions.py
++++ b/backend/routers/practicelab_pkg/practice_sessions.py
+@@ -1421,27 +1421,6 @@ def export_review_trainer(session_id: int, db: Session = Depends(get_db)):
+     return _review_xlsx_response(session_id, db)
+ 
+ 
+-@router.get("/practice-sessions/by-token/{token}/review/export")
+-def export_review_coder(token: str, db: Session = Depends(get_db)):
+-    """
+-    The coder's own results as a workbook. Gated exactly as the results screen
+-    is: submitted, and released to the coder. A coder whose trainer has not
+-    released results must not get them by downloading instead.
+-    """
+-    from sqlalchemy import text
+-    row = db.execute(text(
+-        "SELECT id, status, show_results_to_coder, submitted_at, (SELECT results_released_at FROM batches WHERE batches.id = practice_sessions.batch_id) "
+-        "FROM practice_sessions WHERE token=:t"
+-    ), {"t": token}).fetchone()
+-    if not row:
+-        raise HTTPException(status_code=404, detail="Practice session not found")
+-    assert_view_open(row[1], results_release.view_start(row[2], row[4], row[3]))
+-    if row[1] != "submitted":
+-        raise HTTPException(status_code=400, detail="Session not yet submitted")
+-    if not results_release.visible(row[2], row[4]):
+-        raise HTTPException(status_code=403, detail="Results have not been released")
+-    return _review_xlsx_response(row[0], db)
+-
+ # ── Trainer-facing: batch grid view ──────────────────────────────────────────
+ 
+ @router.get("/practice-sessions/batch/{batch_id}/grid")
+diff --git a/backend/tests/test_auditor_session_parity.py b/backend/tests/test_auditor_session_parity.py
+index 5809f4c..081137b 100644
+--- a/backend/tests/test_auditor_session_parity.py
++++ b/backend/tests/test_auditor_session_parity.py
+@@ -94,21 +94,11 @@ def test_trainer_review_workbook_lists_every_introduced_error(client, db):
+     assert "Chart type" in [c.value for c in load_content(r.content)["Summary"][1]]
+ 
+ 
+-def test_auditor_workbook_hides_correct_finds_and_trainer_vocabulary(client, db):
++def test_auditor_has_no_export_of_their_own(client, db):
++    """An auditor never downloads the planted errors against their work (CR-025-Dec)."""
+     opened, sess = _submitted(client, db, 22, perfect=True)
+-    r = client.get(f"/auditor/sessions/by-token/{sess.token}/review/export")
+-    assert r.status_code == 200, r.text
+-    wb = load_content(r.content)
+-    assert [row for row in wb["Lines"].iter_rows(min_row=2, values_only=True) if row[0]] == []
+-    heads = {c.value for ws in wb.worksheets for c in ws[1]}
+-    assert not heads & {"Chart type", "Source", "DRG impact"}
+-
+-
+-def test_auditor_workbook_is_refused_until_results_are_released(client, db):
+-    opened, sess = _submitted(client, db, 23)
+-    sess.show_results_to_auditor = False
+-    db.commit()
+-    assert client.get(f"/auditor/sessions/by-token/{sess.token}/review/export").status_code == 403
++    assert client.get(f"/auditor/sessions/by-token/{sess.token}/review/export").status_code == 404
++    assert client.get(f"/auditor/sessions/{sess.id}/review/export").status_code == 200
+ 
+ 
+ def test_session_pdf_states_the_pass_mark_and_coder_scale(client, db, monkeypatch):
+@@ -218,9 +208,7 @@ def test_the_auditors_notes_reach_their_results_and_exports(client, db):
+     r = client.post(f"/auditor/sessions/{opened['session_id']}/submit", json=work).json()
+     assert r["results"][0]["auditor_notes"] == "Checked the op note twice"
+     from models import AuditSession
+-    token = db.query(AuditSession).get(opened["session_id"]).token
+-    for url, sheet in ((f"/auditor/sessions/by-token/{token}/review/export", "Summary"),
+-                       (f"/auditor/sessions/{opened['session_id']}/review/export", "Summary"),
++    for url, sheet in ((f"/auditor/sessions/{opened['session_id']}/review/export", "Summary"),
+                        (f"/auditor/batches/{opened['batch_id']}/export", "Chart Results")):
+         wb = load_content(client.get(url).content)
+         assert "Checked the op note twice" in [v for row in wb[sheet].iter_rows(values_only=True) for v in row], url
+diff --git a/backend/tests/test_practice_review.py b/backend/tests/test_practice_review.py
+index 2b793a3..dbe0d85 100644
+--- a/backend/tests/test_practice_review.py
++++ b/backend/tests/test_practice_review.py
+@@ -297,26 +297,17 @@ def test_trainer_export_is_a_two_sheet_workbook_with_every_line(client, db):
+     assert any(r[9] == "Correct" for r in review) and any(r[9] == "Missed" for r in review)
+ 
+ 
+-def test_coder_export_needs_results_released(client, db):
+-    chart = make_chart(db, specialty=Specialty.SDS.value, chart_number="RVW-SDS-1")
+-    _add_answer_key(db, chart, Specialty.SDS)
+-    session = _coder_session(client, Specialty.SDS, chart.id, show_results=False)
+-    url = f"/practicelab/practice-sessions/by-token/{session['token']}/review/export"
+-    assert client.get(url).status_code == 400            # not submitted yet
+-    client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
+-                json={"entries": [_entry(chart.id, Specialty.SDS)]})
+-    assert client.get(url).status_code == 403            # submitted, not released
+-
+-
+-def test_coder_export_works_once_released(client, db):
++def test_coder_has_no_export_of_their_own(client, db):
++    """A coder never downloads the key against their work, released or not (CR-025-Dec)."""
+     chart = make_chart(db, specialty=Specialty.SDS.value, chart_number="RVW-SDS-2")
+     _add_answer_key(db, chart, Specialty.SDS)
+     session = _coder_session(client, Specialty.SDS, chart.id, show_results=True)
+     client.post(f"/practicelab/practice-sessions/{session['session_id']}/submit",
+                 json={"entries": [_entry(chart.id, Specialty.SDS)]})
+-    res = client.get(f"/practicelab/practice-sessions/by-token/{session['token']}/review/export")
+-    assert res.status_code == 200
+-    assert load_content(res.content).sheetnames == ["Summary", "Review"]
++    assert client.get(f"/practicelab/practice-sessions/by-token/{session['token']}/review/export").status_code == 404
++    # The trainer's copy is unchanged.
++    res = client.get(f"/practicelab/practice-sessions/{session['session_id']}/review/export")
++    assert res.status_code == 200 and load_content(res.content).sheetnames == ["Summary", "Review"]
+ 
+ 
+ def test_trainer_export_refuses_an_unsubmitted_session(client, db):
+diff --git a/backend/tests/test_session_view_window.py b/backend/tests/test_session_view_window.py
+index 02311bf..5f2bb74 100644
+--- a/backend/tests/test_session_view_window.py
++++ b/backend/tests/test_session_view_window.py
+@@ -53,8 +53,6 @@ def test_practicelab_code_ends_after_window(client, db):
+     sid = _practice(db, "submitted", datetime.utcnow() - timedelta(days=VIEW_DAYS, hours=1), "PRC-VIEW0002")
+     r = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002")
+     assert r.status_code == 410 and r.json()["detail"] == ENDED
+-    ex = client.get("/practicelab/practice-sessions/by-token/PRC-VIEW0002/review/export")
+-    assert ex.status_code == 410
+     # Reissue does not restart the window: it keys on the submission, not the code.
+     new = client.post(f"/practicelab/practice-sessions/{sid}/reissue", json={"reissued_by": "T"}).json()["token"]
+     assert client.get(f"/practicelab/practice-sessions/by-token/{new}").status_code == 410
+@@ -80,6 +78,5 @@ def test_auditor_code_ends_after_window(client, db):
+     db.commit()
+     r = client.get(f"/auditor/sessions/by-token/{token}")
+     assert r.status_code == 410 and r.json()["detail"] == ENDED
+-    assert client.get(f"/auditor/sessions/by-token/{token}/review/export").status_code == 410
+     # The trainer's own view of the same session is untouched.
+     assert client.get(f"/auditor/batches/{opened['batch_id']}").status_code == 200
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index f6a9a61..6448c49 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -459,12 +459,6 @@ export function downloadAuditSessionReview(sessionId: number, auditorName: strin
+     `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+ }
+ 
+-/** The auditor's own workbook, by access code — refused until results are released. */
+-export function downloadAuditSessionReviewByToken(token: string, auditorName: string) {
+-  return downloadFile(`/auditor/sessions/by-token/${token}/review/export`,
+-    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+-}
+-
+ /** One audit session as a PDF report. */
+ export function downloadAuditSessionReportPdf(sessionId: number, auditorName: string) {
+   return downloadFile(`/auditor/sessions/${sessionId}/report.pdf`,
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 9b6de88..fe3502b 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -385,17 +385,6 @@ export async function downloadPracticeReview(sessionId: number, filename: string
+   }
+ }
+ 
+-/** The coder's own copy, by access code. Refused until results are released. */
+-export async function downloadPracticeReviewByToken(token: string, filename: string) {
+-  try {
+-    const res = await api.get(`/practicelab/practice-sessions/by-token/${token}/review/export`,
+-                              { responseType: 'blob' })
+-    saveBlob(res.data as Blob, filename)
+-  } catch (e) {
+-    throw new Error(await detailOf(e))
+-  }
+-}
+-
+ export async function getPLAnalyticsByCategory(f: PLFilters = {}, scope: 'formal' | 'direct' | 'all' = 'formal') {
+   const { data } = await api.get('/practicelab/analytics/by-category', { params: { ...fp(f), scope } })
+   return data as { team: any[]; coder_category: any[] }
+diff --git a/frontend/src/components/SubmissionReview.tsx b/frontend/src/components/SubmissionReview.tsx
+index 3da18e9..d511615 100644
+--- a/frontend/src/components/SubmissionReview.tsx
++++ b/frontend/src/components/SubmissionReview.tsx
+@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Download, Flag } from 'lucide-react'
+ import { REVIEW_STATUS, passFailStyle, reviewScoreColor } from '../theme'
+ import { useState } from 'react'
+ import toast from 'react-hot-toast'
+-import { downloadPracticeReview, downloadPracticeReviewByToken } from '../api/practicelabApi'
++import { downloadPracticeReview } from '../api/practicelabApi'
+ 
+ /**
+  * The post-submit review of one chart: every line the key and the coder
+@@ -243,12 +243,12 @@ function CodeCell({ code, desc, weight }: { code: string; desc?: string; weight?
+ }
+ 
+ /**
+- * Download the review as a formatted workbook. Two URLs: the trainer's by
+- * session, the coder's by their own access code (refused until results are
+- * released, as the results screen is).
++ * Download the review as a formatted workbook — trainer only. A coder or
++ * auditor never gets a file of the key against their work (CR-025-Dec): it
++ * outlives the view window and travels by email.
+  */
+-export function ReviewExportButton({ sessionId, token, coderName }: {
+-  sessionId?: number; token?: string; coderName?: string
++export function ReviewExportButton({ sessionId, coderName }: {
++  sessionId: number; coderName?: string
+ }) {
+   const [busy, setBusy] = useState(false)
+   const safe = (coderName || 'coder').replace(/[^A-Za-z0-9]+/g, '_')
+@@ -256,8 +256,7 @@ export function ReviewExportButton({ sessionId, token, coderName }: {
+     setBusy(true)
+     try {
+       const name = `PracticeReview_${safe}.xlsx`
+-      if (token) await downloadPracticeReviewByToken(token, name)
+-      else if (sessionId) await downloadPracticeReview(sessionId, name)
++      await downloadPracticeReview(sessionId, name)
+     } catch (e: any) {
+       toast.error(e?.message || 'Export failed')
+     }
+diff --git a/frontend/src/pages/AuditSession.tsx b/frontend/src/pages/AuditSession.tsx
+index 7252f0a..7481ca3 100644
+--- a/frontend/src/pages/AuditSession.tsx
++++ b/frontend/src/pages/AuditSession.tsx
+@@ -7,7 +7,7 @@ import {
+ } from 'lucide-react'
+ import {
+   AuditChart, AuditResultRow, AuditSessionData, AuditSummary, ChartWork,
+-  Finding, SectionSpec, downloadAuditSessionReviewByToken, openAuditSession, saveAuditDraft, submitAuditSession,
++  Finding, SectionSpec, openAuditSession, saveAuditDraft, submitAuditSession,
+ } from '../api/auditorApi'
+ import { ISSUE_COLORS } from './practicelab/shared'
+ import { checkField, isBlocking } from '../codeFormat'
+@@ -1151,13 +1151,6 @@ function SubmittedView({ outcome, name, token }: {
+         </div>
+       ) : null}
+       {summary?.verdict_withheld_reason && <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>}
+-      {(outcome?.results.length || 0) > 0 && token && (
+-        <button onClick={() => downloadAuditSessionReviewByToken(token, name).catch(() => {})}
+-          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff',
+-                   color: '#9333ea', border: '1.5px solid #c084fc', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+-          <Download size={14} /> Export to Excel
+-        </button>
+-      )}
+       {(outcome?.results.length || 0) > 0 && (
+         <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
+           {outcome!.results.map(r => <AuditResultCard key={r.chart_id} r={r} passLine={passLine} />)}
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index f7d5e2d..7f572b5 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -3,7 +3,7 @@ import { deviceId } from '../hooks/useDeviceId'
+ import { GradingFeedback } from '../components/GradingFeedback'
+ import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
+ import { PoaSelect } from '../components/PoaSelect'
+-import { DpoStrip, TypedNotes, SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
++import { DpoStrip, TypedNotes, SubmissionReview, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
+ import { checkCpt, checkDx, checkModifier, checkPcs } from '../codeFormat'
+ import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
+ import { CodeSuggest } from '../components/CodeSuggest'
+@@ -1819,7 +1819,6 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+               : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
+           </div>
+         </div>
+-        {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
+       </div>
+       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+         {results.map((r, i) => {
+-- 
+2.43.0
+

@@ -1,0 +1,151 @@
+From 82d5d6b8e1bc6b3e2487ab53b1de3e40e2f70556 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:17:36 +0000
+Subject: [PATCH] CR-025-Dec: No results workbook for coders or auditors
+
+The coder and auditor results screens carried an Export to Excel button
+downloading the key against their own work: a file that outlives the view
+window and travels by email. The buttons and both by-token routes are
+removed; the trainer's per-session workbook is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ frontend/src/api/auditorApi.ts               |  6 ------
+ frontend/src/api/practicelabApi.ts           | 11 -----------
+ frontend/src/components/SubmissionReview.tsx | 15 +++++++--------
+ frontend/src/pages/AuditSession.tsx          |  9 +--------
+ frontend/src/pages/PracticeSession.tsx       |  3 +--
+ 5 files changed, 9 insertions(+), 35 deletions(-)
+
+diff --git a/frontend/src/api/auditorApi.ts b/frontend/src/api/auditorApi.ts
+index f6a9a61..6448c49 100644
+--- a/frontend/src/api/auditorApi.ts
++++ b/frontend/src/api/auditorApi.ts
+@@ -459,12 +459,6 @@ export function downloadAuditSessionReview(sessionId: number, auditorName: strin
+     `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+ }
+ 
+-/** The auditor's own workbook, by access code — refused until results are released. */
+-export function downloadAuditSessionReviewByToken(token: string, auditorName: string) {
+-  return downloadFile(`/auditor/sessions/by-token/${token}/review/export`,
+-    `AuditReview_${auditorName.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`)
+-}
+-
+ /** One audit session as a PDF report. */
+ export function downloadAuditSessionReportPdf(sessionId: number, auditorName: string) {
+   return downloadFile(`/auditor/sessions/${sessionId}/report.pdf`,
+diff --git a/frontend/src/api/practicelabApi.ts b/frontend/src/api/practicelabApi.ts
+index 9b6de88..fe3502b 100644
+--- a/frontend/src/api/practicelabApi.ts
++++ b/frontend/src/api/practicelabApi.ts
+@@ -385,17 +385,6 @@ export async function downloadPracticeReview(sessionId: number, filename: string
+   }
+ }
+ 
+-/** The coder's own copy, by access code. Refused until results are released. */
+-export async function downloadPracticeReviewByToken(token: string, filename: string) {
+-  try {
+-    const res = await api.get(`/practicelab/practice-sessions/by-token/${token}/review/export`,
+-                              { responseType: 'blob' })
+-    saveBlob(res.data as Blob, filename)
+-  } catch (e) {
+-    throw new Error(await detailOf(e))
+-  }
+-}
+-
+ export async function getPLAnalyticsByCategory(f: PLFilters = {}, scope: 'formal' | 'direct' | 'all' = 'formal') {
+   const { data } = await api.get('/practicelab/analytics/by-category', { params: { ...fp(f), scope } })
+   return data as { team: any[]; coder_category: any[] }
+diff --git a/frontend/src/components/SubmissionReview.tsx b/frontend/src/components/SubmissionReview.tsx
+index 3da18e9..d511615 100644
+--- a/frontend/src/components/SubmissionReview.tsx
++++ b/frontend/src/components/SubmissionReview.tsx
+@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Download, Flag } from 'lucide-react'
+ import { REVIEW_STATUS, passFailStyle, reviewScoreColor } from '../theme'
+ import { useState } from 'react'
+ import toast from 'react-hot-toast'
+-import { downloadPracticeReview, downloadPracticeReviewByToken } from '../api/practicelabApi'
++import { downloadPracticeReview } from '../api/practicelabApi'
+ 
+ /**
+  * The post-submit review of one chart: every line the key and the coder
+@@ -243,12 +243,12 @@ function CodeCell({ code, desc, weight }: { code: string; desc?: string; weight?
+ }
+ 
+ /**
+- * Download the review as a formatted workbook. Two URLs: the trainer's by
+- * session, the coder's by their own access code (refused until results are
+- * released, as the results screen is).
++ * Download the review as a formatted workbook — trainer only. A coder or
++ * auditor never gets a file of the key against their work (CR-025-Dec): it
++ * outlives the view window and travels by email.
+  */
+-export function ReviewExportButton({ sessionId, token, coderName }: {
+-  sessionId?: number; token?: string; coderName?: string
++export function ReviewExportButton({ sessionId, coderName }: {
++  sessionId: number; coderName?: string
+ }) {
+   const [busy, setBusy] = useState(false)
+   const safe = (coderName || 'coder').replace(/[^A-Za-z0-9]+/g, '_')
+@@ -256,8 +256,7 @@ export function ReviewExportButton({ sessionId, token, coderName }: {
+     setBusy(true)
+     try {
+       const name = `PracticeReview_${safe}.xlsx`
+-      if (token) await downloadPracticeReviewByToken(token, name)
+-      else if (sessionId) await downloadPracticeReview(sessionId, name)
++      await downloadPracticeReview(sessionId, name)
+     } catch (e: any) {
+       toast.error(e?.message || 'Export failed')
+     }
+diff --git a/frontend/src/pages/AuditSession.tsx b/frontend/src/pages/AuditSession.tsx
+index 7252f0a..7481ca3 100644
+--- a/frontend/src/pages/AuditSession.tsx
++++ b/frontend/src/pages/AuditSession.tsx
+@@ -7,7 +7,7 @@ import {
+ } from 'lucide-react'
+ import {
+   AuditChart, AuditResultRow, AuditSessionData, AuditSummary, ChartWork,
+-  Finding, SectionSpec, downloadAuditSessionReviewByToken, openAuditSession, saveAuditDraft, submitAuditSession,
++  Finding, SectionSpec, openAuditSession, saveAuditDraft, submitAuditSession,
+ } from '../api/auditorApi'
+ import { ISSUE_COLORS } from './practicelab/shared'
+ import { checkField, isBlocking } from '../codeFormat'
+@@ -1151,13 +1151,6 @@ function SubmittedView({ outcome, name, token }: {
+         </div>
+       ) : null}
+       {summary?.verdict_withheld_reason && <div style={s.noteBox}>{summary.verdict_withheld_reason}</div>}
+-      {(outcome?.results.length || 0) > 0 && token && (
+-        <button onClick={() => downloadAuditSessionReviewByToken(token, name).catch(() => {})}
+-          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff',
+-                   color: '#9333ea', border: '1.5px solid #c084fc', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+-          <Download size={14} /> Export to Excel
+-        </button>
+-      )}
+       {(outcome?.results.length || 0) > 0 && (
+         <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
+           {outcome!.results.map(r => <AuditResultCard key={r.chart_id} r={r} passLine={passLine} />)}
+diff --git a/frontend/src/pages/PracticeSession.tsx b/frontend/src/pages/PracticeSession.tsx
+index f7d5e2d..7f572b5 100644
+--- a/frontend/src/pages/PracticeSession.tsx
++++ b/frontend/src/pages/PracticeSession.tsx
+@@ -3,7 +3,7 @@ import { deviceId } from '../hooks/useDeviceId'
+ import { GradingFeedback } from '../components/GradingFeedback'
+ import { ChartListItem, FlagButton, PreSubmitRow, SavedExitCard, SessionProgress, SubmittedCard } from '../components/SessionShell'
+ import { PoaSelect } from '../components/PoaSelect'
+-import { DpoStrip, TypedNotes, SubmissionReview, ReviewExportButton, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
++import { DpoStrip, TypedNotes, SubmissionReview, ReviewHeader, reviewCardStyle, type ChartDpo, type ChartReview } from '../components/SubmissionReview'
+ import { checkCpt, checkDx, checkModifier, checkPcs } from '../codeFormat'
+ import { useCodeDescriptions } from '../hooks/useCodeDescriptions'
+ import { CodeSuggest } from '../components/CodeSuggest'
+@@ -1819,7 +1819,6 @@ function ResultsView({ results, coderName, token }: { results: ReturnType<typeof
+               : results.some((r: any) => r.drg_pending) ? 'Score pending: your trainer is reviewing the DRG' : 'Average score: NA'}
+           </div>
+         </div>
+-        {token && <div style={{ marginLeft: 'auto' }}><ReviewExportButton token={token} coderName={coderName} /></div>}
+       </div>
+       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+         {results.map((r, i) => {
+-- 
+2.43.0
+

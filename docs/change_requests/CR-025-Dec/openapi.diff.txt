@@ -1,0 +1,8 @@
+Generated (request side):
+- GET /auditor/sessions/by-token/{token}/review/export
+- GET /practicelab/practice-sessions/by-token/{token}/review/export
+
+Hand-written:
+Both removed routes now answer 404. The trainer's per-session workbooks are unchanged:
+  GET /practicelab/practice-sessions/{session_id}/review/export
+  GET /auditor/sessions/{session_id}/review/export

@@ -1,0 +1,21 @@
+Generated (request side):
++ POST /auditor/batches/{batch_id}/release-results
+    body ResultsRelease: trainer_name (string, default "")
++ POST /auditor/batches/{batch_id}/withdraw-results
+    body ResultsRelease: trainer_name (string, default "")
++ POST /practicelab/practice-sessions/batch/{batch_id}/release-results
+    body ResultsRelease: trainer_name (string, default "")
++ POST /practicelab/practice-sessions/batch/{batch_id}/withdraw-results
+    body ResultsRelease: trainer_name (string, default "")
+
+Hand-written:
+POST .../release-results and .../withdraw-results (PracticeLab and Auditor)
+  200  {on_submit, released_at, released_by, submitted, not_submitted}
+  404  no such batch
+GET /practicelab/practice-sessions/batch/{batch_id}   + "results": same shape
+GET /auditor/batches/{batch_id}                        + "results": same shape
+Coder and auditor session reads (by-token, submit, by-token review export):
+  "show_results" is true when set on submit OR the batch is released.
+  A submitted code opens for 3 days from the later of submission and release (410 after).
+Schema: batches.results_released_at, results_released_by;
+        audit_batches.results_released_at, results_released_by; added at startup.

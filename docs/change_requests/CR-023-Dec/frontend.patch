@@ -1,0 +1,371 @@
+From f90975e0b3c386377cb9d438d94ec78cde90f483 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:17:35 +0000
+Subject: [PATCH] CR-023-Dec: Release assessment results after the sitting
+
+A trainer can release results from the Sessions tab at any time, whoever is
+still to submit; anyone submitting later sees theirs on submitting. A coder
+re-entering their code sees their score and, for 3 days, the questions they
+got wrong with the correct answers (option text, voids skipped, corrections
+applied). Withdraw hides them again. Both are logged. "Show score to coder"
+becomes "Release results on submit". Two columns on generated_assessments.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GAgNTxNNybv6W7GXL33G6z
+---
+ frontend/src/api/assessmentApi.ts             | 26 ++++++
+ frontend/src/components/ReleaseResults.tsx    | 88 +++++++++++++++++++
+ frontend/src/components/SessionActivity.tsx   |  2 +
+ frontend/src/pages/TakeAssessmentSession.tsx  | 63 +++++++++++--
+ .../src/pages/assessment/GenerateView.tsx     |  4 +-
+ .../src/pages/assessment/SessionsView.tsx     | 20 ++++-
+ 6 files changed, 193 insertions(+), 10 deletions(-)
+ create mode 100644 frontend/src/components/ReleaseResults.tsx
+
+diff --git a/frontend/src/api/assessmentApi.ts b/frontend/src/api/assessmentApi.ts
+index b638f4b..ea961b8 100644
+--- a/frontend/src/api/assessmentApi.ts
++++ b/frontend/src/api/assessmentApi.ts
+@@ -279,9 +279,33 @@ export async function listAssessmentSessions(assessmentId: number, params?: {
+     page: number
+     page_size: number
+     status_counts?: { pending: number; in_progress: number; submitted: number; expired: number; auto_submitted?: number }
++    results?: ResultsRelease
+   }
+ }
+ 
++/** Whether coders can see their results, and how many have submitted. */
++export interface ResultsRelease {
++  /** "Release results on submit", chosen when the paper was generated. */
++  on_submit: boolean
++  released_at: string | null
++  released_by: string | null
++  submitted: number
++  not_submitted: number
++  review_days: number
++}
++
++/** Let everyone who has submitted see their score and wrong answers; later submitters see theirs on submit. */
++export async function releaseAssessmentResults(assessmentId: number, trainerName: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/release-results`, { trainer_name: trainerName })
++  return data as { released_at: string; released_by: string; submitted: number; not_submitted: number }
++}
++
++/** Hide results again, however they were released. */
++export async function withdrawAssessmentResults(assessmentId: number, trainerName: string) {
++  const { data } = await api.post(`/assessment/${assessmentId}/withdraw-results`, { trainer_name: trainerName })
++  return data
++}
++
+ /** Per-question responses for every coder. */
+ export function downloadAssessmentResponsesXlsx(assessmentId: number) {
+   return downloadFile(`/assessment/${assessmentId}/export-responses.xlsx`,
+@@ -326,6 +350,8 @@ export interface SessionRow {
+   correct_count: number | null
+   total_questions: number | null
+   time_taken_seconds: number | null
++  /** When this coder's wrong-answer review stops showing; null while results are not released to them. */
++  review_until?: string | null
+ }
+ 
+ /** Let go of the browser holding a paper. Answers and the clock are untouched. */
+diff --git a/frontend/src/components/ReleaseResults.tsx b/frontend/src/components/ReleaseResults.tsx
+new file mode 100644
+index 0000000..34f6d46
+--- /dev/null
++++ b/frontend/src/components/ReleaseResults.tsx
+@@ -0,0 +1,88 @@
++import { useState } from 'react'
++import toast from 'react-hot-toast'
++import { CheckCircle, Send } from 'lucide-react'
++
++/**
++ * Release results after the event, or withdraw them — one control for the
++ * three modules. Always available once anyone has submitted: people who are
++ * absent must not hold back everyone else, and whoever submits later sees
++ * their results on submitting.
++ */
++export interface ReleaseState {
++  /** Results shown on submit, chosen when the codes or paper were made. */
++  on_submit: boolean
++  released_at: string | null
++  released_by: string | null
++  submitted: number
++  not_submitted: number
++}
++
++const btn = {
++  display: 'inline-flex', alignItems: 'center', gap: 5, padding: '6px 11px', borderRadius: 8,
++  background: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer',
++} as const
++
++export function ReleaseResults({ state, people, sees, onRelease, onWithdraw }: {
++  state: ReleaseState
++  /** "coder" or "auditor", for the wording. */
++  people: string
++  /** What each person sees, for the confirmation: "their score and …". */
++  sees: string
++  onRelease: () => Promise<unknown>
++  onWithdraw: () => Promise<unknown>
++}) {
++  const [busy, setBusy] = useState(false)
++
++  async function run(fn: () => Promise<unknown>, ok: string, fail: string) {
++    setBusy(true)
++    try { await fn(); toast.success(ok) }
++    catch { toast.error(fail) }
++    finally { setBusy(false) }
++  }
++
++  function release() {
++    const head = state.not_submitted > 0
++      ? `Release results to the ${state.submitted} who ${state.submitted === 1 ? 'has' : 'have'} submitted?\n\n` +
++        `${state.not_submitted} ${state.not_submitted === 1 ? 'has' : 'have'} not submitted yet. ` +
++        'They will see theirs when they submit — and anyone who has seen their results can share them with someone still to submit.'
++      : `Release results to all ${state.submitted}?`
++    if (!window.confirm(`${head}\n\nEach ${people} sees ${sees}. Withdraw hides them again.`)) return
++    run(onRelease, 'Results released', 'Could not release results')
++  }
++
++  function withdraw() {
++    if (!window.confirm(`Withdraw results? Every ${people} stops seeing them at once.`)) return
++    run(onWithdraw, 'Results withdrawn', 'Could not withdraw results')
++  }
++
++  if (state.released_at || state.on_submit) {
++    return (
++      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++        <span title={state.released_at ? `Released by ${state.released_by || 'Trainer'}`
++                                       : 'Released on submit, set when the codes were made'}
++          style={{ ...btn, cursor: 'default', background: '#ecfdf5', border: '1px solid #86efac',
++                   color: '#047857', fontWeight: 700 }}>
++          <CheckCircle size={13} />
++          {state.released_at
++            ? `Released ${new Date(state.released_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`
++            : 'Released on submit'}
++        </span>
++        <button style={{ ...btn, color: '#b91c1c', border: '1px solid #fca5a5' }}
++          onClick={withdraw} disabled={busy}>Withdraw</button>
++      </span>
++    )
++  }
++  return (
++    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
++      <button style={{ ...btn, color: '#7c3aed', border: '1px solid #c4b5fd',
++                       opacity: busy || state.submitted === 0 ? 0.55 : 1 }}
++        onClick={release} disabled={busy || state.submitted === 0}
++        title={state.submitted === 0 ? 'Nobody has submitted yet' : `Each ${people} sees ${sees}`}>
++        <Send size={13} /> Release results
++      </button>
++      <span style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap' }}>
++        {state.submitted} submitted · {state.not_submitted} not yet
++      </span>
++    </span>
++  )
++}
+diff --git a/frontend/src/components/SessionActivity.tsx b/frontend/src/components/SessionActivity.tsx
+index 6422325..d29dc34 100644
+--- a/frontend/src/components/SessionActivity.tsx
++++ b/frontend/src/components/SessionActivity.tsx
+@@ -26,6 +26,8 @@ const LABEL: Record<string, { text: string; colour: string }> = {
+   'delete-sessions': { text: 'Codes deleted', colour: '#dc2626' },
+   drg_decision: { text: 'DRG decision', colour: '#7c3aed' },
+   rescore: { text: 'Re-scored', colour: '#0f766e' },
++  'results-release': { text: 'Results released', colour: '#047857' },
++  'results-withdraw': { text: 'Results withdrawn', colour: '#b91c1c' },
+ }
+ 
+ const PAGE = 20
+diff --git a/frontend/src/pages/TakeAssessmentSession.tsx b/frontend/src/pages/TakeAssessmentSession.tsx
+index 5f3a28f..87cd9d2 100644
+--- a/frontend/src/pages/TakeAssessmentSession.tsx
++++ b/frontend/src/pages/TakeAssessmentSession.tsx
+@@ -38,9 +38,8 @@ export function TakeAssessmentSession() {
+   // is what the confirmation is really about.
+   const [confirmingFinal, setConfirmingFinal] = useState(false)
+   const saveQueueRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({})
+-  // Present only when the trainer turned "Show score to coder" on for this
+-  // paper. Null is the normal case and means the done screen says what it
+-  // always said.
++  // Present only once the trainer releases results — on submit, or later
++  // from the Sessions tab. Null means the done screen says what it always said.
+   const [result, setResult] = useState<CoderResult | null>(null)
+ 
+   type CoderResult = {
+@@ -50,6 +49,19 @@ export function TakeAssessmentSession() {
+   pass_threshold: number | null
+   // null when the paper never set a bar — rendered as NA, never as a fail.
+   passed: boolean | null
++  // The questions they got wrong, with the correct answer, while the review
++  // window is open; null once it has closed (review_closed) — the score stays.
++  review?: WrongAnswer[] | null
++  review_until?: string | null
++  review_closed?: boolean
++}
++
++type WrongAnswer = {
++  number: number
++  question_text: string
++  topic: string | null
++  your_answer: string | null
++  correct_answer: string | null
+ }
+ 
+ // ── Load session info on mount ───────────────────────────────────────────────
+@@ -249,9 +261,7 @@ export function TakeAssessmentSession() {
+             {!result && <><br />Your trainer will share your results.</>}
+           </div>
+ 
+-          {/* Only when the trainer enabled it on this paper. The mark and the
+-              bar, and nothing else — the questions are reused, so which ones
+-              were wrong is not the coder's to take away. */}
++          {/* Only once the trainer releases results. */}
+           {result && (
+             <div style={{
+               marginTop: 4, padding: '18px 26px', borderRadius: 12, textAlign: 'center',
+@@ -282,6 +292,45 @@ export function TakeAssessmentSession() {
+               </div>
+             </div>
+           )}
++          {result?.review && result.review.length > 0 && (
++            <div style={{ width: '100%', textAlign: 'left' }}>
++              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 8 }}>
++                <span style={{ fontSize: 14, fontWeight: 800, color: '#111' }}>
++                  Questions to review ({result.review.length})
++                </span>
++                {result.review_until && (
++                  <span style={{ fontSize: 11, color: '#6b7280' }}>
++                    Available until {new Date(result.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
++                  </span>
++                )}
++              </div>
++              {/* Bounded: a long paper must not grow the page. */}
++              <div style={{ maxHeight: '48vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }}>
++                {result.review.map(q => (
++                  <div key={q.number} style={{ flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: 10, padding: '12px 14px' }}>
++                    <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginBottom: 6 }}>
++                      <span style={{ fontSize: 12, fontWeight: 800, color: '#7c3aed' }}>Q{q.number}</span>
++                      {q.topic && (
++                        <span style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', background: '#f3f4f6', padding: '1px 7px', borderRadius: 999 }}>
++                          {q.topic}
++                        </span>
++                      )}
++                    </div>
++                    <div style={{ fontSize: 13, color: '#111', lineHeight: 1.5, marginBottom: 8 }}>{q.question_text}</div>
++                    <div style={{ fontSize: 12, color: '#b91c1c', marginBottom: 3 }}>
++                      <strong>Your answer:</strong> {q.your_answer ?? 'Not answered'}
++                    </div>
++                    <div style={{ fontSize: 12, color: '#15803d' }}>
++                      <strong>Correct answer:</strong> {q.correct_answer ?? '—'}
++                    </div>
++                  </div>
++                ))}
++              </div>
++            </div>
++          )}
++          {result?.review_closed && (
++            <div style={{ fontSize: 12, color: '#6b7280' }}>The review of your answers is no longer available.</div>
++          )}
+           <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>You may close this window.</div>
+         </div>
+       </div>
+@@ -544,7 +593,7 @@ const s: Record<string, React.CSSProperties> = {
+   optLetter: { width: 32, height: 32, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 14, flexShrink: 0 },
+   navBtn: { display: 'flex', alignItems: 'center', gap: 5, padding: '8px 16px', border: '1px solid #e5e7eb', borderRadius: 8, background: 'rgba(255,255,255,0.7)', cursor: 'pointer', fontSize: 13, fontWeight: 600, color: '#374151' },
+   errorCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 400, textAlign: 'center' },
+-  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 420, textAlign: 'center' },
++  doneCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '48px 40px', maxWidth: 640, textAlign: 'center' },
+   lobbyCard: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 18, background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.7)', borderRadius: 20, padding: '40px 36px', maxWidth: 460, width: '100%' },
+   logoArea: { width: 60, height: 60, borderRadius: 16, background: 'linear-gradient(135deg, #ede9fe, #dbeafe)', display: 'flex', alignItems: 'center', justifyContent: 'center' },
+   infoGrid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, width: '100%' },
+diff --git a/frontend/src/pages/assessment/GenerateView.tsx b/frontend/src/pages/assessment/GenerateView.tsx
+index fa60440..e8e7568 100644
+--- a/frontend/src/pages/assessment/GenerateView.tsx
++++ b/frontend/src/pages/assessment/GenerateView.tsx
+@@ -394,7 +394,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
+               onChange={e => setPassThreshold(Math.min(100, Math.max(1, Number(e.target.value) || 1)))} />
+           </div>
+           <div style={styles.formGroup}>
+-            <label style={styles.label}>Show score to coder</label>
++            <label style={styles.label} title="Each coder sees their score and the questions they got wrong, with the correct answers, as soon as they submit">Release results on submit</label>
+             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+               <div
+                 onClick={() => setShowResults(r => !r)}
+@@ -410,7 +410,7 @@ export function GenerateView({ initialSpecialty, onJump }: {
+                 }} />
+               </div>
+               <span style={{ fontSize: 13, color: '#6b7280' }}>
+-                {showResults ? 'Mark shown on submit' : 'Trainer shares results'}
++                {showResults ? 'On: each coder sees their results on submitting' : 'Off: release later from Sessions'}
+               </span>
+             </div>
+           </div>
+diff --git a/frontend/src/pages/assessment/SessionsView.tsx b/frontend/src/pages/assessment/SessionsView.tsx
+index 4e3ff56..841aaab 100644
+--- a/frontend/src/pages/assessment/SessionsView.tsx
++++ b/frontend/src/pages/assessment/SessionsView.tsx
+@@ -7,7 +7,8 @@ import {
+   overrideAssessmentAnswer, releaseAssessmentSession, reissueAssessmentSession, reactivateAssessmentSession, addLateCandidates,
+   downloadAssessmentResponsesXlsx,
+   exportAssessmentPDF, exportAnswerKey,
+-  SessionRow,
++  releaseAssessmentResults, withdrawAssessmentResults,
++  SessionRow, ResultsRelease,
+ } from '../../api'
+ import api from '../../api/client'
+ import { errorMessage } from '../../api/errors'
+@@ -16,6 +17,7 @@ import { getPassphrase, rememberPassphrase } from '../../api/assessmentAuth'
+ /** Whoever is signed in on this browser, for the audit trail. */
+ const trainerName = () => localStorage.getItem('trainer_name')?.trim() || 'Trainer'
+ import { AddLatePerson } from '../../components/AddLatePerson'
++import { ReleaseResults } from '../../components/ReleaseResults'
+ import { SessionActivity } from '../../components/SessionActivity'
+ import { JoinPanel } from '../../components/JoinPanel'
+ import RandomisationStatsCard, { RandomisationStats } from '../../components/RandomisationStatsCard'
+@@ -79,6 +81,7 @@ export function SessionsView() {
+   const [sessionPage, setSessionPage] = useState(1)
+   const [sessionTotal, setSessionTotal] = useState(0)
+   const [sessionCounts, setSessionCounts] = useState(EMPTY_COUNTS)
++  const [release, setRelease] = useState<ResultsRelease | null>(null)
+ 
+   /** Colour a SCORE against this paper's own mark. */
+   function scoreColour(pct: number | null): string {
+@@ -124,6 +127,7 @@ export function SessionsView() {
+       setSessionTotal(data.total ?? data.sessions.length)
+       setSessionPage(data.page ?? targetPage)
+       setSessionCounts({ ...EMPTY_COUNTS, ...(data.status_counts || {}) })
++      setRelease(data.results ?? null)
+       setLastRefreshed(new Date())
+     } catch (e) { toast.error(errorMessage(e, 'Failed to load sessions')) }
+     finally { setLoadingSessions(false) }
+@@ -370,6 +374,12 @@ export function SessionsView() {
+                   <button style={s.btnOutline} onClick={downloadResponsesExcel} title="Download full per-question breakdown as Excel">
+                     <Download size={13} /> Responses (.xlsx)
+                   </button>
++                  {release && selectedId && (
++                    <ReleaseResults state={release} people="coder"
++                      sees={`their score, and the questions they got wrong with the correct answers for ${release.review_days} days`}
++                      onRelease={async () => { await releaseAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }}
++                      onWithdraw={async () => { await withdrawAssessmentResults(selectedId as number, trainerName()); loadSessions(selectedId as number) }} />
++                  )}
+                   {/* These lived on History, which is a read-only record and
+                       the wrong place to act from. Here the assessment is
+                       already chosen and the other downloads sit alongside. */}
+@@ -539,6 +549,14 @@ export function SessionsView() {
+                             Reactivate
+                           </button>
+                         )}
++                        {row.review_until && (
++                          <div style={{ fontSize: 10, color: '#6b7280', marginTop: 3, whiteSpace: 'nowrap' }}
++                            title="The score stays visible; the review of wrong answers closes on this date">
++                            {new Date(row.review_until) > new Date()
++                              ? `Review open until ${new Date(row.review_until).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`
++                              : 'Review closed · score visible'}
++                          </div>
++                        )}
+                       </td>
+                       <td style={{ ...s.td, fontWeight: 700, color: scoreColour(row.score_pct) }}>
+                         {row.score_pct !== null ? `${row.score_pct}%` : '—'}
+-- 
+2.43.0
+

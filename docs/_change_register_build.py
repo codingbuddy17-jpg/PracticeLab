@@ -369,6 +369,45 @@ CRS.append({
                 "Re-score for OP and ED Single Path."),
 })
 
+CRS.append({
+    "id": "CR-022-Dec", "title": "E/M totals stored and judged as the same whole number",
+    "kind": "B", "module": "PracticeLab grading: E/M and ED Profee", "score_impact": "Yes",
+    "schema": "None", "commits": "5407d58", "date": "2026-12-17",
+    "order": "After CR-021-Dec; then Re-score (E/M) once",
+    "spec": "change_requests/CR-022-Dec/CR-022-Dec.md",
+    "summary": ("An E/M total is rounded half-up to a whole number before it is stored and before PASS/FAIL, "
+                "so the stored score and the verdict agree and Re-score settles."),
+})
+
+CRS.append({
+    "id": "CR-023-Dec", "title": "Release assessment results after the sitting",
+    "kind": "C", "module": "Assessment Sessions, Generate and take screens", "score_impact": "No",
+    "schema": "2 columns (generated_assessments)", "commits": "f90975e", "date": "2026-12-17",
+    "order": "After CR-022-Dec; backend first",
+    "spec": "change_requests/CR-023-Dec/CR-023-Dec.md",
+    "summary": ("Release or withdraw results from the Sessions tab at any time. Coders see their score and, "
+                "for 3 days, the questions they got wrong with the correct answers."),
+})
+
+CRS.append({
+    "id": "CR-024-Dec", "title": "Release PracticeLab and Auditor results after the batch",
+    "kind": "C", "module": "PracticeLab and Auditor batch screens", "score_impact": "No",
+    "schema": "4 columns (batches, audit_batches)", "commits": "cf164fe", "date": "2026-12-17",
+    "order": "After CR-023-Dec; backend first",
+    "spec": "change_requests/CR-024-Dec/CR-024-Dec.md",
+    "summary": ("The same Release / Withdraw on the batch screen; works on closed batches; late submitters see "
+                "results on submit; the 3-day window counts from the later of submission and release."),
+})
+
+CRS.append({
+    "id": "CR-025-Dec", "title": "No results workbook for coders or auditors",
+    "kind": "C", "module": "Coder and auditor results screens", "score_impact": "No",
+    "schema": "None", "commits": "82d5d6b", "date": "2026-12-17",
+    "order": "After CR-024-Dec",
+    "spec": "change_requests/CR-025-Dec/CR-025-Dec.md",
+    "summary": "Export to Excel removed from the coder and auditor results screens, with both routes behind it.",
+})
+
 # What a team running THIS SAME Python backend does instead of rebuilding.
 # Every CR folder carries code.patch (the complete committed change); applied
 # in order to the pre-CR-001 code, all of them reproduce the original app exactly.
@@ -406,6 +445,10 @@ SAME_BACKEND = {
     "CR-019-Dec": "git am code.patch; deploy. The E/M Re-score fills old results.",
     "CR-020-Dec": "git am code.patch; deploy.",
     "CR-021-Dec": "git am code.patch; deploy; then Re-score on the IP-DRG, OP and E/M tabs: Preview, Apply.",
+    "CR-022-Dec": "git am code.patch; deploy; then Re-score on the E/M tab: Preview, Apply; a second Preview shows 0.",
+    "CR-023-Dec": "git am code.patch; deploy (2 columns added at startup); check logs for 'Migration DDL failed'.",
+    "CR-024-Dec": "git am code.patch; deploy (4 columns added at startup); check logs for 'Migration DDL failed'.",
+    "CR-025-Dec": "git am code.patch; deploy.",
 }
 
 # Proposed and agreed in principle, NOT built. Listed so nothing raised is
@@ -692,6 +735,25 @@ CHANGES = [
     ('CR-021-Dec', 'Backend', 'backend/routers/practicelab_pkg/grading.py · services/excel_service.py', 'GET /practicelab/batches/{batch_id}/results/export', 'Modified', "Point headings use the batch specialty's weights; ED Single Path level columns; Ancillary Dx only.", 'IP or OP weights only.', 'Per specialty.', 'Implement in .NET', 'No', 'CR-021-Dec'),
     ('CR-021-Dec', 'Frontend', 'ScoringConfigView · practicelabApi', 'OP and ED Single Path rules, Re-score panel', 'Modified', 'Extra-code and 70% rules stated; Re-score on OP and ED Single Path tabs.', '—', '—', 'Apply patch', 'No', 'CR-021-Dec'),
     ('CR-021-Dec', 'Test', 'backend/tests/test_partial_credit_and_op_alignment.py', '29 tests', 'Added', 'Every rule anchored on its number.', '—', '—', 'None (reference)', 'No', 'CR-021-Dec'),
+    # ── CR-022-Dec ──
+    ('CR-022-Dec', 'Backend', 'backend/routers/practicelab_pkg/practice_sessions.py', '_grade_em_entry · submit_practice_session (E/M)', 'Modified', 'E/M and ED Profee total rounded half-up to a whole number before it is stored and before PASS/FAIL.', 'Stored 89.6, which PostgreSQL wrote as 90; PASS/FAIL judged on 89.6; Re-score never settled.', 'Stored and judged as 90.', 'Implement in .NET', 'Yes', 'CR-022-Dec'),
+    ('CR-022-Dec', 'Test', 'backend/tests/test_em_scoring_rules.py', 'test_the_total_is_a_whole_number_and_a_rescore_settles', 'Added', 'Missing one of two diagnoses stores 88; Re-score preview then shows 0 to change.', '—', '—', 'None (reference)', 'No', 'CR-022-Dec'),
+    # ── CR-023-Dec ──
+    ('CR-023-Dec', 'Schema', 'generated_assessments', 'results_released_at · results_released_by', 'Added', 'When and by whom results were released after the sitting.', '—', 'NULL = not released.', 'Added at startup', 'No', 'CR-023-Dec'),
+    ('CR-023-Dec', 'Backend', 'backend/routers/assessment_pkg/sessions.py', 'POST /assessment/{assessment_id}/release-results · /withdraw-results · GET sessions', 'Added', 'Release any time after the first submission; withdraw also turns release-on-submit off; both logged. Sessions list carries the release state and each row its review end.', '—', 'Release / Withdraw.', 'Implement in .NET', 'No', 'CR-023-Dec'),
+    ('CR-023-Dec', 'Backend', 'backend/services/assessment_release.py · routers/assessment_pkg/take.py', 'visible_from · wrong_answers · GET /assessment/take/{token}', 'Added', 'Score visible on submit or after release; wrong and unanswered questions with the correct answer (option text, voids skipped, overrides and re-keys applied) for 3 days.', 'Score only, and only if set at generation.', 'Score plus wrong-question review.', 'Implement in .NET', 'No', 'CR-023-Dec'),
+    ('CR-023-Dec', 'Frontend', 'SessionsView · GenerateView · TakeAssessmentSession · ReleaseResults · SessionActivity', 'Release results control; coder review list', 'Modified', 'Release / Withdraw in the Sessions toolbar; "Show score to coder" renamed "Release results on submit"; coder sees Questions to review.', '—', '—', 'Apply patch', 'No', 'CR-023-Dec'),
+    ('CR-023-Dec', 'Test', 'backend/tests/test_assessment_release_results.py', '13 tests', 'Added', 'Each rule broken on purpose fails a test.', '—', '—', 'None (reference)', 'No', 'CR-023-Dec'),
+    # ── CR-024-Dec ──
+    ('CR-024-Dec', 'Schema', 'batches · audit_batches', 'results_released_at · results_released_by', 'Added', 'When and by whom a batch released its results.', '—', 'NULL = not released.', 'Added at startup', 'No', 'CR-024-Dec'),
+    ('CR-024-Dec', 'Backend', 'backend/routers/practicelab_pkg/practice_sessions.py', 'POST /practicelab/practice-sessions/batch/{batch_id}/release-results · /withdraw-results · by-token · submit', 'Added', 'Batch release; results shown on submit or after release; the 3-day window counts from the later of the two; withdraw in one statement.', 'Set at code issue only.', 'Release any time.', 'Implement in .NET', 'No', 'CR-024-Dec'),
+    ('CR-024-Dec', 'Backend', 'backend/routers/auditor_pkg/batches.py · sessions.py', 'POST /auditor/batches/{batch_id}/release-results · /withdraw-results · by-token · submit', 'Added', 'The same rules for auditors.', 'Set at batch creation only.', 'Release any time.', 'Implement in .NET', 'No', 'CR-024-Dec'),
+    ('CR-024-Dec', 'Backend', 'backend/routers/practicelab_pkg/chart_grading.py', 'chart_regrade_impact', 'Modified', 'Key-edit warning counts results visible through a release.', 'On-submit only.', 'Both.', 'Implement in .NET', 'No', 'CR-024-Dec'),
+    ('CR-024-Dec', 'Frontend', 'BatchDetailView · AuditBatches · auditorApi', 'Release results control', 'Modified', 'Release / Withdraw on the sessions card of both modules; creation checkbox renamed "Release results on submit".', '—', '—', 'Apply patch', 'No', 'CR-024-Dec'),
+    ('CR-024-Dec', 'Test', 'backend/tests/test_results_release_batches.py', '13 tests', 'Added', 'Each rule broken on purpose fails a test; withdraw counted at one statement.', '—', '—', 'None (reference)', 'No', 'CR-024-Dec'),
+    # ── CR-025-Dec ──
+    ('CR-025-Dec', 'Backend', 'backend/routers/practicelab_pkg/practice_sessions.py · auditor_pkg/sessions.py', 'GET .../by-token/{token}/review/export (both)', 'Removed', "A coder or auditor no longer downloads the key against their own work.", 'Workbook once released.', '404.', 'Remove routes', 'No', 'CR-025-Dec'),
+    ('CR-025-Dec', 'Frontend', 'PracticeSession · AuditSession · SubmissionReview · practicelabApi · auditorApi', 'Export to Excel on the results screens', 'Removed', 'Button removed from both person-facing screens; the trainer workbook is unchanged.', 'Button shown.', 'No button.', 'Apply patch', 'No', 'CR-025-Dec'),
     ('CR-014-Dec', 'Test', 'backend/tests/test_ip_drg_scoring.py · test_session_view_window.py · test_em_scoring_rules.py · test_reports_dpo.py · test_auditor_reports_alignment.py · test_em_error_tables.py · test_assessment_reactivate.py', '71 tests', 'Added', 'One file per CR, 014 to 020 in that order.', '—', '—', 'None (reference)', 'No', 'CR-014-Dec to CR-020-Dec'),
     # ── CR-013-Dec ──
     ("CR-013-Dec", "Backend", "backend/routers/assessment_pkg/sessions.py", "DELETE /assessment/{assessment_id}/sessions", "Modified",

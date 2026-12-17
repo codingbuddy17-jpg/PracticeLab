@@ -1,0 +1,21 @@
+Generated (request side):
++ POST /assessment/{assessment_id}/release-results
+    body ResultsRelease: trainer_name (string, default "")
++ POST /assessment/{assessment_id}/withdraw-results
+    body ResultsRelease: trainer_name (string, default "")
+
+Hand-written:
+POST /assessment/{assessment_id}/release-results  and  /withdraw-results
+  200  {on_submit, released_at, released_by, submitted, not_submitted, review_days}
+  404  no such assessment
+GET /assessment/{assessment_id}/sessions
+  + "results": same shape as above
+  + per row "review_until" (ISO time or null)
+GET /assessment/take/{token} for a submitted paper, once results are visible
+  + "review": [{number, question_text, topic, your_answer, correct_answer}]  wrong or unanswered only;
+              option TEXT (options are shuffled per coder); voided questions left out;
+              trainer overrides and re-keys applied; your_answer null = not answered
+  + "review_until" (ISO time), "review_closed" (true after the 3 days; review then [])
+  Score fields are unchanged and stay visible after the 3 days.
+Schema: generated_assessments.results_released_at (timestamp), results_released_by (varchar 100),
+added at startup.

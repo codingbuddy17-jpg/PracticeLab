@@ -1,0 +1,7 @@
+Generated (request side):
+(no route added or removed)
+
+Hand-written:
+Grading results for E/M and ED Profee: total_score is now always a whole number,
+rounded half-up (88.3 -> 88, 89.5 -> 90), and pass_fail is decided on that number.
+No field added or removed. No schema change.
